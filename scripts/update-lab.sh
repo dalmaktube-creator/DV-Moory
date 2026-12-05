@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Update only the isolated sidecar, preserving keys, state and a rollback copy.
+set -Eeuo pipefail
+[[ $EUID -eq 0 ]] || { echo 'Run with sudo' >&2; exit 1; }
+BASE=/opt/moory-lab
+SOURCE=/opt/moory
+[[ -d $BASE/app/moory && ! -L $BASE/app/moory && -x $BASE/venv/bin/python ]] || { echo 'Lab installation is incomplete' >&2; exit 1; }
+[[ -f /etc/systemd/system/moory-lab-mcp.service && -f /etc/systemd/system/moory-lab-gateway.service ]] || { echo 'Lab services are missing' >&2; exit 1; }
+VERSION=$($BASE/venv/bin/python -c 'import importlib.metadata; print(importlib.metadata.version("mcp"))')
+[[ $VERSION == 2.1.1 ]] || { echo 'Lab SDK version mismatch; manual update required' >&2; exit 1; }
+STAGE=$(mktemp -d "$BASE/.next.XXXXXXXX")
+BACKUP=$(mktemp -d "$BASE/.backup.XXXXXXXX")
+SWAPPED=0
+rollback() {
+  if (( SWAPPED )); then
+    if [[ -d $BASE/app/moory && ! -L $BASE/app/moory ]]; then mv "$BASE/app/moory" "$STAGE/failed-moory"; fi
+    mv "$BACKUP/moory" "$BASE/app/moory"
+    systemctl restart moory-lab-mcp.service moory-lab-gateway.service || true
+  fi
+  echo "Lab update failed. Previous code was restored when possible; backup: $BACKUP" >&2
+}
+trap rollback ERR
+mkdir -p "$STAGE/moory"; chmod 755 "$STAGE" "$STAGE/moory"
+for file in __init__.py lab_protocol.py lab_queue.py lab_gateway.py lab_mcp.py; do
+  install -m 644 "$SOURCE/src/moory/$file" "$STAGE/moory/$file"
+done
+PYTHONPATH="$STAGE" "$BASE/venv/bin/python" -c 'from moory.lab_mcp import create_app; from moory.lab_gateway import Gateway'
+mv "$BASE/app/moory" "$BACKUP/moory"
+SWAPPED=1
+mv "$STAGE/moory" "$BASE/app/moory"
+systemctl restart moory-lab-mcp.service moory-lab-gateway.service
+systemctl is-active --quiet moory-lab-mcp.service
+systemctl is-active --quiet moory-lab-gateway.service
+SWAPPED=0
+trap - ERR
+printf 'Lab sidecar updated. Previous code saved in %s\n' "$BACKUP"

@@ -83,4 +83,9 @@ fi
 rm -rf "$PREVIOUS_VENV"
 VENV_SWAPPED=0
 rm -rf "$BACKUP"; trap - ERR
+if [[ -f /etc/systemd/system/moory-lab-mcp.service ]]; then
+  if ! "$SOURCE/scripts/update-lab.sh"; then
+    echo "WARNING: Moory updated, but the lab sidecar update failed. Check its logs and service status; rollback may have been attempted." >&2
+  fi
+fi
 printf '\033[38;5;82m✔ Moory updated successfully.\033[0m\n'

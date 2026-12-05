@@ -1,0 +1,33 @@
+[Unit]
+Description=Moory isolated lab MCP (separate identity)
+After=network-online.target
+[Service]
+Type=simple
+User=moory-lab-api
+Group=moory-lab
+WorkingDirectory=/opt/moory-lab/app
+Environment=PYTHONPATH=/opt/moory-lab/app
+LoadCredential=api-token:/etc/moory-lab/api.token
+ExecStart=/opt/moory-lab/venv/bin/python -m moory.lab_mcp --db /var/lib/moory-lab/queue.sqlite --token-file ${CREDENTIALS_DIRECTORY}/api-token --public-domain @LAB_DOMAIN@
+Restart=on-failure
+RestartSec=5
+UMask=0007
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/moory-lab
+MemoryMax=256M
+CPUQuota=30%
+TasksMax=64
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,33 @@
+[Unit]
+Description=Moory isolated lab worker gateway (separate identity)
+After=network-online.target
+[Service]
+Type=simple
+User=moory-lab-gw
+Group=moory-lab
+WorkingDirectory=/opt/moory-lab/app
+Environment=PYTHONPATH=/opt/moory-lab/app
+LoadCredential=worker-key:/etc/moory-lab/worker.key
+ExecStart=/opt/moory-lab/venv/bin/python -m moory.lab_gateway --db /var/lib/moory-lab/queue.sqlite --worker-key-file ${CREDENTIALS_DIRECTORY}/worker-key
+Restart=on-failure
+RestartSec=5
+UMask=0007
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/moory-lab
+MemoryMax=128M
+CPUQuota=30%
+TasksMax=64
+[Install]
+WantedBy=multi-user.target
