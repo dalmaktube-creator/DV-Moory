@@ -1,0 +1,13 @@
+# EXAMPLE ONLY. Requires a dedicated public domain and separate review before
+# adding to the active Caddy configuration. Do not replace existing sites.
+lab.example.com {
+    handle /mcp {
+        reverse_proxy 127.0.0.1:8790
+    }
+    handle /lab/v1/* {
+        reverse_proxy 127.0.0.1:8791
+    }
+    handle {
+        respond "not found" 404
+    }
+}

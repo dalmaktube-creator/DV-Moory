@@ -125,3 +125,7 @@ The public port is saved as `MOORY_HTTPS_PORT`. Existing installations without
 that setting retain port 443 until explicitly changed. The management menu,
 connection URL, and end-to-end health check all use the saved public port.
 To configure explicitly: `sudo moory-configure-caddy YOUR_DOMAIN 8787 8443`.
+
+## Optional isolated laptop lab (experimental)
+
+A separately authenticated, opt-in relay and restricted VM worker are included. They are not a host sandbox, are not enabled by default, and require manual VM and network isolation. The relay can read submitted content. Windows VM, GPU and live-server deployment remain unverified. See [the Persian operator guide](docs/laptop-lab/README-FA.md).
