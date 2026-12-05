@@ -281,7 +281,8 @@ main_menu() {
     printf "${C_WHITE}  5${C_RESET}) GitHub authentication     ${C_WHITE}11${C_RESET}) Update Moory\n"
     printf "${C_WHITE}  6${C_RESET}) Notion connection info    ${C_WHITE}12${C_RESET}) Domain, port & HTTPS\n"
     printf "${C_WHITE}  0${C_RESET}) Exit                      ${C_WHITE}13${C_RESET}) ${C_RED}Full uninstall${C_RESET}\n"
-    printf "${C_WHITE} 14${C_RESET}) Safe repository fetch\n"
+    printf "${C_WHITE} 14${C_RESET}) Safe repository fetch      ${C_WHITE}15${C_RESET}) Install isolated lab\n"
+    printf "${C_WHITE} 16${C_RESET}) Enable lab HTTPS (Caddy reload)\n"
     footer
     local choice; choice=$(ask "Choose an option")
     case "$choice" in
@@ -291,12 +292,14 @@ main_menu() {
       9) backup_restore_menu; pause;; 10) rotate_token; pause;; 11) /usr/local/lib/moory/update.sh; pause;;
       12) configure_endpoint; pause;; 13) /usr/local/lib/moory/uninstall.sh; exit 0;;
       14) safe_fetch_menu; pause;;
+      15) domain=$(ask "Lab domain (separate from Moory)"); /opt/moory/scripts/install-lab.sh "$domain"; pause;;
+      16) domain=$(ask "Lab domain"); /opt/moory/scripts/configure-lab-caddy.sh "$domain"; pause;;
       0) clear 2>/dev/null || true; exit 0;; *) warn "Invalid option"; sleep 1;;
     esac
   done
 }
 
 case ${1:-menu} in
-  menu) main_menu;; status) system_status;; add) add_project;; list) list_projects;; remove) remove_project;; logs) show_logs;; restart) restart_service;; connection) show_connection;; fetch) safe_fetch_menu;; backup) backup_config;; restore) restore_config;; rotate-token) rotate_token;;
-  *) echo "Usage: moory [menu|status|add|list|remove|logs|restart|connection|fetch|backup|restore|rotate-token]"; exit 2;;
+  menu) main_menu;; status) system_status;; add) add_project;; list) list_projects;; remove) remove_project;; logs) show_logs;; restart) restart_service;; connection) show_connection;; fetch) safe_fetch_menu;; backup) backup_config;; restore) restore_config;; rotate-token) rotate_token;; lab-install) /opt/moory/scripts/install-lab.sh "${2:-}";; lab-enable) /opt/moory/scripts/configure-lab-caddy.sh "${2:-}";;
+  *) echo "Usage: moory [menu|status|add|list|remove|logs|restart|connection|fetch|backup|restore|rotate-token|lab-install DOMAIN|lab-enable DOMAIN]"; exit 2;;
 esac
