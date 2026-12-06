@@ -224,6 +224,18 @@ show_connection() {
   else
     warn "Laptop lab is not installed or its connection details are unavailable."
   fi
+  printf "\n${C_BOLD}  LAPTOP LAB / VM WORKER KEY${C_RESET}\n\n"
+  local worker_key=/etc/moory-lab/worker.key
+  if [[ ! -r $worker_key ]]; then
+    warn "VM worker key is not available."
+  elif [[ ! -t 0 || ! -t 1 ]]; then
+    warn "VM worker key disclosure requires an interactive terminal."
+  else
+    info "Use this key only in the private VM worker form."
+    if confirm "Reveal the VM worker key locally?"; then
+      cat -- "$worker_key"
+    fi
+  fi
   printf "\n${C_DIM}  Never share tokens in chat or screenshots.${C_RESET}\n"
   footer
 }
