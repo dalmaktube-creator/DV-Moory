@@ -24,24 +24,33 @@ if [[ ${EUID} -ne 0 ]]; then
   exec sudo -- "$0" "$@"
 fi
 
-C_RESET='\033[0m'; C_BOLD='\033[1m'; C_DIM='\033[2m'
-C_BLUE='\033[38;5;39m'; C_CYAN='\033[38;5;45m'; C_GREEN='\033[38;5;82m'
-C_YELLOW='\033[38;5;220m'; C_RED='\033[38;5;203m'; C_WHITE='\033[38;5;255m'
+# Keep terminal styling subtle; honor NO_COLOR and non-interactive output.
+C_RESET=''; C_BOLD=''; C_DIM=''; C_BLUE=''; C_CYAN=''; C_GREEN=''; C_YELLOW=''; C_RED=''; C_WHITE=''
+if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-} != dumb ]]; then
+  C_RESET='\033[0m'; C_BOLD='\033[1m'; C_DIM='\033[2m'
+  C_BLUE='\033[38;5;67m'; C_CYAN='\033[38;5;80m'; C_GREEN='\033[38;5;114m'
+  C_YELLOW='\033[38;5;221m'; C_RED='\033[38;5;203m'; C_WHITE='\033[38;5;255m'
+fi
 
 need_root() { [[ ${EUID} -eq 0 ]] || { error "Run with sudo: sudo moory"; exit 1; }; }
-line() { printf "${C_BLUE}╠══════════════════════════════════════════════════════════════╣${C_RESET}\n"; }
-header() {
-  clear 2>/dev/null || true
-  printf "${C_BLUE}╔══════════════════════════════════════════════════════════════╗${C_RESET}\n"
-  printf "${C_BLUE}║${C_RESET}  ${C_BOLD}${C_CYAN}MOORY${C_RESET}  ${C_DIM}Self-hosted GitHub ↔ MCP control center${C_RESET}             ${C_BLUE}║${C_RESET}\n"
-  line
+terminal_width() {
+  local width=${COLUMNS:-}
+  if [[ ! $width =~ ^[0-9]{1,4}$ || $width == 0 ]]; then width=$(tput cols 2>/dev/null || echo 80); fi
+  [[ $width =~ ^[0-9]{1,4}$ && $width != 0 ]] || width=80
+  printf '%s' "$((10#$width))"
 }
-footer() { printf "${C_BLUE}╚══════════════════════════════════════════════════════════════╝${C_RESET}\n"; }
-line() { printf "${C_BLUE}--------------------------------------------------------------${C_RESET}\n"; }
+line() {
+  local width rule
+  width=$(terminal_width); (( width > 66 )) && width=66
+  (( width < 12 )) && width=12
+  printf -v rule '%*s' "$((width - 4))" ''
+  rule=${rule// /─}
+  printf "${C_BLUE}  %s${C_RESET}\\n" "$rule"
+}
 header() {
   clear 2>/dev/null || true
-  printf "\n  ${C_BOLD}${C_CYAN}MOORY${C_RESET}\n"
-  printf "  ${C_DIM}Self-hosted GitHub to MCP control center${C_RESET}\n\n"
+  printf "\n  ${C_BOLD}${C_CYAN}MOORY${C_RESET}  ${C_DIM}/  CONTROL CENTER${C_RESET}\n"
+  printf "  ${C_DIM}Repos · connections · laptop lab${C_RESET}\n\n"
   line
 }
 footer() { line; }
@@ -192,9 +201,30 @@ PY
 show_logs() { header; journalctl -u "$SERVICE" --no-pager -n 60; footer; }
 restart_service() { need_root; systemctl restart "$SERVICE"; sleep 2; systemctl is-active "$SERVICE"; }
 show_connection() {
-  header; printf "${C_BOLD}NOTION CONNECTION${C_RESET}\n\n"
+  need_root; header
+  printf "\n${C_BOLD}  MOORY / NOTION CONNECTION${C_RESET}\n\n"
   if [[ -n $DOMAIN ]]; then info "MCP URL: https://${AUTHORITY}/mcp"; else warn "Public domain is not configured"; fi
-  if [[ -f /etc/moory/caddy.env ]]; then info "Bearer token is stored securely. Select Reveal only when pasting it into Notion."; if confirm "Reveal token now?"; then sed -n 's/^MOORY_TOKEN=//p' /etc/moory/caddy.env; fi; else warn "Bearer token is not configured"; fi
+  if [[ -r /etc/moory/caddy.env ]]; then
+    info "The original Moory token is separate from the lab token."
+    if confirm "Reveal the Moory token locally?"; then sed -n 's/^MOORY_TOKEN=//p' /etc/moory/caddy.env; fi
+  else
+    warn "Moory token is not available."
+  fi
+  printf "\n${C_BOLD}  LAPTOP LAB / NOTION CONNECTION${C_RESET}\n\n"
+  local unit=/etc/systemd/system/moory-lab-mcp.service token=/etc/moory-lab/api.token lab_domain=''
+  if [[ -r $unit && -r $token ]]; then
+    lab_domain=$(sed -n 's/^ExecStart=.* --public-domain //p' "$unit")
+    if [[ $lab_domain =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $lab_domain == *.* && $lab_domain != *..* ]]; then
+      info "Lab MCP URL: https://${lab_domain}/mcp"
+    else
+      warn "Lab domain unavailable; check the lab service configuration."
+    fi
+    info "Use this separate Bearer token only in the private lab connection form."
+    if confirm "Reveal the lab token locally?"; then cat -- "$token"; fi
+  else
+    warn "Laptop lab is not installed or its connection details are unavailable."
+  fi
+  printf "\n${C_DIM}  Never share tokens in chat or screenshots.${C_RESET}\n"
   footer
 }
 
@@ -270,19 +300,54 @@ backup_restore_menu() {
   esac
 }
 
+menu_pair() {
+  local left_number=$1 left_text=$2 right_number=${3:-} right_text=${4:-}
+  printf "  ${C_CYAN}%2s${C_RESET}  %-27s" "$left_number" "$left_text"
+  if [[ -n $right_number ]]; then printf "  ${C_CYAN}%2s${C_RESET}  %s" "$right_number" "$right_text"; fi
+  printf '\n'
+}
+menu_single() { printf "  ${C_CYAN}%2s${C_RESET}  %s\n" "$1" "$2"; }
+menu_heading() { printf "\n  ${C_BOLD}${C_BLUE}%s${C_RESET}\n" "$1"; }
+render_menu() {
+  local width
+  width=$(terminal_width)
+  if (( width >= 70 )); then
+    printf "\n  ${C_BOLD}${C_BLUE}%-31s %s${C_RESET}\n" 'SYSTEM & MAINTENANCE' 'REPOSITORIES'
+    menu_pair 1 'System status'          2 'Add repository'
+    menu_pair 7 'Restart MCP service'    3 'List repositories'
+    menu_pair 8 'View service logs'      4 'Remove repository'
+    menu_pair 9 'Backup & restore'      14 'Safe repository fetch'
+    menu_pair 11 'Update Moory'
+    printf "\n  ${C_BOLD}${C_BLUE}%-31s %s${C_RESET}\n" 'CONNECTION & SECURITY' 'LAPTOP LAB'
+    menu_pair 5 'GitHub authentication' 15 'Install isolated lab'
+    menu_pair 6 'Notion connection info' 16 'Enable lab HTTPS (reload)'
+    menu_pair 10 'Rotate Bearer token'
+    menu_pair 12 'Domain, port & HTTPS'
+  else
+    menu_heading 'SYSTEM & MAINTENANCE'
+    menu_single 1 'System status'; menu_single 7 'Restart MCP service'; menu_single 8 'View service logs'; menu_single 9 'Backup & restore'; menu_single 11 'Update Moory'
+    menu_heading 'REPOSITORIES'
+    menu_single 2 'Add repository'; menu_single 3 'List repositories'; menu_single 4 'Remove repository'; menu_single 14 'Safe repository fetch'
+    menu_heading 'CONNECTION & SECURITY'
+    menu_single 5 'GitHub authentication'; menu_single 6 'Notion connection info'; menu_single 10 'Rotate Bearer token'; menu_single 12 'Domain, port & HTTPS'
+    menu_heading 'LAPTOP LAB'
+    menu_single 15 'Install isolated lab'; menu_single 16 'Enable lab HTTPS (reload)'
+  fi
+  printf '\n'
+  if (( width >= 70 )); then
+    printf "  ${C_RED}%2s${C_RESET}  %-27s  ${C_CYAN}%2s${C_RESET}  %s\n\n" 13 'Full uninstall' 0 'Exit'
+  else
+    printf "  ${C_RED}%2s${C_RESET}  %s\n" 13 'Full uninstall'
+    menu_single 0 'Exit'
+    printf '\n'
+  fi
+}
+
 main_menu() {
   need_root; ensure_layout
   while true; do
     header
-    printf "${C_WHITE}  1${C_RESET}) ${C_GREEN}System status${C_RESET}             ${C_WHITE}7${C_RESET}) Restart MCP service\n"
-    printf "${C_WHITE}  2${C_RESET}) Add repository             ${C_WHITE}8${C_RESET}) View service logs\n"
-    printf "${C_WHITE}  3${C_RESET}) List repositories          ${C_WHITE}9${C_RESET}) Backup & restore\n"
-    printf "${C_WHITE}  4${C_RESET}) Remove repository         ${C_WHITE}10${C_RESET}) Rotate Bearer token\n"
-    printf "${C_WHITE}  5${C_RESET}) GitHub authentication     ${C_WHITE}11${C_RESET}) Update Moory\n"
-    printf "${C_WHITE}  6${C_RESET}) Notion connection info    ${C_WHITE}12${C_RESET}) Domain, port & HTTPS\n"
-    printf "${C_WHITE}  0${C_RESET}) Exit                      ${C_WHITE}13${C_RESET}) ${C_RED}Full uninstall${C_RESET}\n"
-    printf "${C_WHITE} 14${C_RESET}) Safe repository fetch      ${C_WHITE}15${C_RESET}) Install isolated lab\n"
-    printf "${C_WHITE} 16${C_RESET}) Enable lab HTTPS (Caddy reload)\n"
+    render_menu
     footer
     local choice; choice=$(ask "Choose an option")
     case "$choice" in

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh the Moory terminal menu with grouped, adaptive color styling while preserving option numbers. Show the separate laptop lab connection URL and optionally reveal its token locally in option 6.
+
 - Add an opt-in experimental isolated laptop lab: independently authenticated MCP and relay, restricted VM worker, guarded file operations and optional Python test execution. This is not host isolation and has not yet been validated on a Windows VM or production Ubuntu; the relay sees task data. Existing services are not automatically configured.
 
 - Remove repetitive user-facing magic-phrase challenges: for an explicitly requested operation the agent supplies the technical marker itself. Clarify this in served MCP instructions, capabilities, tool descriptions and repository guidance; retain every operation-marker check, permission, read-only restriction, validator and audit boundary.
