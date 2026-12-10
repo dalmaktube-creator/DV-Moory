@@ -129,7 +129,7 @@ internal sealed class WorkerForm:Form {
         var head=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};head.Controls.Add(Theme.Label("Moory Lab Worker",Theme.Title));head.Controls.Add(Theme.Label("نسخهٔ توسعه • وضعیت، فعالیت و دسترسی امضاشدهٔ اختصاصی VM",Theme.Small,Theme.Dim));layout.Controls.Add(head,0,0);
         var box=Theme.Panel();box.Dock=DockStyle.Fill;var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=6};form.ColumnStyles.Add(new(SizeType.Absolute,155));form.ColumnStyles.Add(new(SizeType.Percent,100));form.ColumnStyles.Add(new(SizeType.Absolute,110));
         for(int i=0;i<4;i++)form.RowStyles.Add(new(SizeType.Absolute,39));form.RowStyles.Add(new(SizeType.Absolute,33));form.RowStyles.Add(new(SizeType.Percent,100));
-        AddField(form,"آدرس HTTPS موری",origin,0);AddField(form,"کلید Worker",key,1);AddField(form,"پوشهٔ کار داخل VM",workspace,2);choose.Dock=DockStyle.Fill;choose.Margin=new Padding(5);form.Controls.Add(choose,2,2);var adapterLabel=Theme.Label("آداپتور شبکه",Theme.Small,Theme.Dim);adapterLabel.Anchor=AnchorStyles.Right;form.Controls.Add(adapterLabel,0,3);form.Controls.Add(adapter,1,3);form.SetColumnSpan(adapter,2);
+        AddField(form,"آدرس HTTPS موری",origin,0);AddField(form,"کلید Worker",key,1);AddField(form,"پوشهٔ کار داخل VM",workspace,2);choose.Dock=DockStyle.Fill;choose.Padding=new Padding(0);choose.Margin=new Padding(3);form.Controls.Add(choose,2,2);var adapterLabel=Theme.Label("آداپتور شبکه",Theme.Small,Theme.Dim);adapterLabel.Anchor=AnchorStyles.Right;form.Controls.Add(adapterLabel,0,3);form.Controls.Add(adapter,1,3);form.SetColumnSpan(adapter,2);
         var options=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};options.Controls.Add(remember);options.Controls.Add(allowTests);form.Controls.Add(options,1,4);form.SetColumnSpan(options,2);
         var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};actions.Controls.Add(start);actions.Controls.Add(stop);actions.Controls.Add(security);actions.Controls.Add(state);form.Controls.Add(actions,1,5);form.SetColumnSpan(actions,2);box.Controls.Add(form);layout.Controls.Add(box,0,1);
         var cards=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3};for(int i=0;i<3;i++)cards.ColumnStyles.Add(new(SizeType.Percent,33.333f));
@@ -142,7 +142,7 @@ internal sealed class WorkerForm:Form {
         start.Click+=async (_,_)=>await StartWorker();stop.Click+=async (_,_)=>await StopWorker();security.Click+=(_,_)=>ShowSecurity();
         FormClosing+=OnClosing;
     }
-    readonly Label connectionCard=Theme.Label("آماده",Theme.Bold,Theme.Gold);
+    readonly Label connectionCard=Theme.Label("متوقف",Theme.Bold,Theme.Gold);
     static Control Card(string title,bool state,Func<Label> label){var p=Theme.Panel(10);p.Dock=DockStyle.Fill;var f=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};f.Controls.Add(Theme.Label(title,Theme.Small,Theme.Dim));f.Controls.Add(label());p.Controls.Add(f);return p;}
     static void AddField(TableLayoutPanel t,string label,TextBox b,int row){var l=Theme.Label(label,Theme.Small,Theme.Dim);l.Anchor=AnchorStyles.Right;t.Controls.Add(l,0,row);b.Dock=DockStyle.Fill;t.Controls.Add(b,1,row);}
     sealed class AdapterChoice{public required NetworkInterface Interface; public override string ToString()=>Interface.Name+"  ("+Interface.NetworkInterfaceType+")";}
