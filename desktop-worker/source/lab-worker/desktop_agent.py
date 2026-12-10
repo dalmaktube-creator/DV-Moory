@@ -150,7 +150,7 @@ def run(config,require_vm=True):
     if not isinstance(recipient,str) or not signed_exec._ID.fullmatch(recipient):raise ValueError('invalid installation identity')
     exec_config={'recipient':recipient,'enabled':bool(config.get('allow_signed_exec',False))}
     if exec_config['enabled']:
-        public_path=Path(__file__).resolve().parent/'controller-public.json'
+        public_path=state/'controller-public.json'
         exec_config['public']=json.loads(public_path.read_text(encoding='utf-8'))
     adapter=config.get('network_adapter','');stats=Stats(state/'worker-history.sqlite3');stats.snapshot();stats.adapter_snapshot(adapter);stats.event('info','ورکر شروع شد؛ منتظر اتصال')
     if exec_config['enabled']:stats.event('info','اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است')

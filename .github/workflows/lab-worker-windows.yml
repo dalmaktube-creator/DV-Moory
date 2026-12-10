@@ -28,7 +28,18 @@ jobs:
         shell: pwsh
         run: |
           $env:MOORY_CI_SELFTEST='1'
+          $env:MOORY_CI_CAPTURE='1'
+          $env:MOORY_CI_CAPTURE_DIR=Join-Path $env:RUNNER_TEMP 'moory-captures'
           $exe = Join-Path $PWD 'desktop-worker/publish/MooryLabWorkerSetup.exe'
           $p = Start-Process -FilePath $exe -ArgumentList '--ci-selftest' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer/GUI smoke test failed: $($p.ExitCode)" }
           Write-Host 'Installer, bundled Python, and GUI startup smoke test passed.'
+          foreach ($name in @('setup.png','worker.png')) {
+            $path = Join-Path $env:MOORY_CI_CAPTURE_DIR $name
+            if (-not (Test-Path $path)) { throw "Capture not produced: $name" }
+            $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+            for ($i=0; $i -lt $encoded.Length; $i+=500) {
+              $chunk=$encoded.Substring($i,[Math]::Min(500,$encoded.Length-$i))
+              Write-Host ("CAPTURE_{0}_{1:D4}:{2}" -f $name,($i/500),$chunk)
+            }
+          }

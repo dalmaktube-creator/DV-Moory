@@ -1,8 +1,9 @@
 """CI-only reproducible payload. Public key is fake; never deploy CI builds."""
 from pathlib import Path,PurePosixPath
 from zipfile import ZipFile,ZIP_DEFLATED
-import hashlib,json,urllib.request
+import hashlib,json,urllib.request,base64
 base=Path(__file__).resolve().parents[1];nupkg=base/'ci'/'python.nupkg'
+(base/'app'/'worker-icon.ico').write_bytes(base64.b64decode((base/'app'/'worker-icon.b64').read_text()))
 url='https://api.nuget.org/v3-flatcontainer/python/3.13.11/python.3.13.11.nupkg'
 with urllib.request.urlopen(url,timeout=120) as r,nupkg.open('wb') as out:
  while True:

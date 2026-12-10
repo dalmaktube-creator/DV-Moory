@@ -14,6 +14,7 @@ internal static class Program {
     [STAThread] static void Main(string[] args) {
         ApplicationConfiguration.Initialize();
         if(args.Length==1&&args[0]=="--ci-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){Environment.ExitCode=SelfTest.Run();return;}
+        if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");System.Threading.Thread.Sleep(6000);return;}
         string exe = Environment.ProcessPath ?? "";
         if (Path.GetFileName(exe).Equals("MooryLabWorker.exe",StringComparison.OrdinalIgnoreCase))
             RunSingleWorker();
@@ -34,7 +35,7 @@ internal static class Theme {
     public static Label Label(string text, Font? font=null, Color? color=null) => new() {Text=text, AutoSize=true, Font=font??Body, ForeColor=color??Text, BackColor=Color.Transparent, Margin=new Padding(4)};
     public static TextBox Field(bool secret=false) => new() {BorderStyle=BorderStyle.FixedSingle, BackColor=Raised, ForeColor=Text, Font=Body, Width=430, UseSystemPasswordChar=secret, Margin=new Padding(5)};
     public static Panel Panel(int pad=16) => new() {BackColor=Surface, Padding=new Padding(pad), Margin=new Padding(7)};
-    public static void Apply(Form f) { f.BackColor=Bg; f.ForeColor=Text; f.Font=Body; f.StartPosition=FormStartPosition.CenterScreen; f.RightToLeft=RightToLeft.Yes; f.RightToLeftLayout=true; }
+    public static void Apply(Form f) { f.BackColor=Bg; f.ForeColor=Text; f.Font=Body; f.StartPosition=FormStartPosition.CenterScreen; f.RightToLeft=RightToLeft.Yes; f.RightToLeftLayout=true; try{f.Icon=Icon.ExtractAssociatedIcon(Environment.ProcessPath!);}catch{} }
 }
 internal sealed class InstallForm:Form {
     readonly TextBox folder=Theme.Field(); readonly Label message=Theme.Label("برای نصب روی ماشین مجازی اختصاصی، مسیر را انتخاب کنید.",null,Theme.Dim);
@@ -64,7 +65,9 @@ internal sealed class InstallForm:Form {
     }
 }
 internal static class SelfTest {
+    public static void Capture(Form form,string name){try{string dir=Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE_DIR")??Path.GetTempPath();Directory.CreateDirectory(dir);using(form){form.Show();Application.DoEvents();using var image=new Bitmap(form.Width,form.Height);form.DrawToBitmap(image,new Rectangle(0,0,image.Width,image.Height));image.Save(Path.Combine(dir,name),System.Drawing.Imaging.ImageFormat.Png);form.Hide();}}catch{}}
     public static int Run(){
+        if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1")Capture(new InstallForm(),"setup.png");
         string root=Path.Combine(Path.GetTempPath(),"moory-selftest-"+Guid.NewGuid().ToString("N"));bool shortcut=false;
         try{
             shortcut=Setup.Install(root);
@@ -72,7 +75,7 @@ internal static class SelfTest {
                 if(!File.Exists(Path.Combine(root,f.Replace('/',Path.DirectorySeparatorChar))))throw new FileNotFoundException(f);
             var info=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};info.ArgumentList.Add("-c");info.ArgumentList.Add("import ssl,sqlite3; print('RUNTIME_OK')");
             using var p=Process.Start(info)??throw new InvalidOperationException();string output=p.StandardOutput.ReadToEnd();string err=p.StandardError.ReadToEnd();if(!p.WaitForExit(30000)||p.ExitCode!=0||!output.Contains("RUNTIME_OK"))throw new InvalidOperationException("Bundled Python failed: "+err);
-            var guiInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};guiInfo.Environment.Remove("MOORY_CI_SELFTEST");using var gui=Process.Start(guiInfo)??throw new InvalidOperationException();
+            var guiInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};guiInfo.Environment.Remove("MOORY_CI_SELFTEST");if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1")guiInfo.ArgumentList.Add("--ci-capture");using var gui=Process.Start(guiInfo)??throw new InvalidOperationException();
             if(gui.WaitForExit(4000))throw new InvalidOperationException("Worker window exited during startup");gui.Kill(true);gui.WaitForExit(10000);return 0;
         }catch{return 1;}
         finally{try{if(shortcut)File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),"Moory Lab Worker.lnk"));}catch{}try{if(Directory.Exists(root))Directory.Delete(root,true);}catch{}}
@@ -100,7 +103,7 @@ internal static class Setup {
             string link=Path.Combine(desktop,"Moory Lab Worker.lnk");
             if(File.Exists(link))return false; // never overwrite an existing shortcut
             var shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
-            dynamic d=shell;dynamic shortcut=d.CreateShortcut(link);shortcut.TargetPath=Path.Combine(dest,"MooryLabWorker.exe");shortcut.WorkingDirectory=dest;shortcut.Description="Moory Lab Worker";shortcut.Save();
+            dynamic d=shell;dynamic shortcut=d.CreateShortcut(link);shortcut.TargetPath=Path.Combine(dest,"MooryLabWorker.exe");shortcut.WorkingDirectory=dest;shortcut.Description="Moory Lab Worker";shortcut.IconLocation=Path.Combine(dest,"MooryLabWorker.exe");shortcut.Save();
             Marshal.FinalReleaseComObject(shortcut);Marshal.FinalReleaseComObject(shell);return true;
         }catch{return false;}
     }
@@ -120,7 +123,7 @@ internal sealed class WorkerForm:Form {
     Process? agent; bool closing, allowSignedExec; string recipient="";
     public WorkerForm(){
         Text="Moory Lab Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
-        Directory.CreateDirectory(data); recipient=LoadIdentity(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
+        Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Padding=new Padding(18),BackColor=Theme.Bg};
         layout.RowStyles.Add(new(SizeType.Absolute,80));layout.RowStyles.Add(new(SizeType.Absolute,295));layout.RowStyles.Add(new(SizeType.Absolute,100));layout.RowStyles.Add(new(SizeType.Percent,100));layout.RowStyles.Add(new(SizeType.Absolute,38));Controls.Add(layout);
         var head=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};head.Controls.Add(Theme.Label("Moory Lab Worker",Theme.Title));head.Controls.Add(Theme.Label("نسخهٔ توسعه • وضعیت، فعالیت و دسترسی امضاشدهٔ اختصاصی VM",Theme.Small,Theme.Dim));layout.Controls.Add(head,0,0);
@@ -154,14 +157,22 @@ internal sealed class WorkerForm:Form {
         if(File.Exists(path)){string value=File.ReadAllText(path).Trim();if(value.Length==32&&value.All(c=>char.IsAsciiHexDigit(c)))return value.ToLowerInvariant();throw new InvalidDataException("Invalid installation identity");}
         string id=Guid.NewGuid().ToString("N");using(var f=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))using(var w=new StreamWriter(f,Encoding.ASCII))w.Write(id);return id;
     }
+    void EnsurePublicKey(){string dest=Path.Combine(data,"controller-public.json");if(!File.Exists(dest))File.Copy(Path.Combine(AppContext.BaseDirectory,"lab-worker","controller-public.json"),dest,false);}
     void ShowSecurity(){
-        string publicPath=Path.Combine(AppContext.BaseDirectory,"lab-worker","controller-public.json");
+        string publicPath=Path.Combine(data,"controller-public.json");
         string fingerprint=File.Exists(publicPath)?Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(publicPath))).Substring(0,24):"ناموجود";
-        using var dialog=new Form{Text="امنیت و دسترسی",ClientSize=new Size(700,430),MinimumSize=new Size(700,430)};Theme.Apply(dialog);
+        using var dialog=new Form{Text="امنیت و دسترسی",ClientSize=new Size(730,520),MinimumSize=new Size(730,520)};Theme.Apply(dialog);
         var flow=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,Padding=new Padding(24),AutoScroll=true};dialog.Controls.Add(flow);
         flow.Controls.Add(Theme.Label("دسترسی اجرایی کنترلگر",Theme.Title));
         var info=Theme.Label("فقط برای VM اختصاصی. با فعال‌سازی، کنترلگرِ دارای کلید خصوصی می‌تواند با سطح دسترسی همین حساب ویندوز برنامه اجرا کند و فایل‌ها و شبکهٔ VM را در اختیار بگیرد. محتوای فرمان و خروجی برای سرور موری قابل مشاهده است. این قابلیت جایگزین ایزولاسیون VM نیست.",Theme.Body,Theme.Text);info.MaximumSize=new Size(625,0);flow.Controls.Add(info);
-        flow.Controls.Add(Theme.Label("شناسهٔ این نصب: "+recipient,Theme.Small,Theme.Dim));flow.Controls.Add(Theme.Label("اثر انگشت کلید کنترلگر: "+fingerprint,Theme.Small,Theme.Dim));
+        flow.Controls.Add(Theme.Label("شناسهٔ این نصب: "+recipient,Theme.Small,Theme.Dim));var finger=Theme.Label("اثر انگشت کلید کنترلگر: "+fingerprint,Theme.Small,Theme.Dim);flow.Controls.Add(finger);
+        var changeKey=Theme.Button("تعویض کلید عمومی کنترلگر",Theme.Blue);flow.Controls.Add(changeKey);
+        changeKey.Click+=(_,_)=>{using var picker=new OpenFileDialog{Filter="Public key JSON|*.json",Title="فقط کلید عمومی کنترلگر"};if(picker.ShowDialog(dialog)!=DialogResult.OK)return;try{
+            byte[] bytes=File.ReadAllBytes(picker.FileName);if(bytes.Length>5000)throw new InvalidDataException();using var doc=JsonDocument.Parse(bytes);var root=doc.RootElement;
+            string? n=root.GetProperty("n").GetString();if(root.EnumerateObject().Count()!=3||root.GetProperty("algorithm").GetString()!="RSA3072-PKCS1v15-SHA256"||root.GetProperty("e").GetInt32()!=65537||n?.Length!=768||!n.All(Uri.IsHexDigit))throw new InvalidDataException();
+            string print=Convert.ToHexString(SHA256.HashData(bytes)).Substring(0,24);if(MessageBox.Show("کنترلگر دارای کلید خصوصی متناظر می‌تواند این VM را کنترل کند. اثر انگشت: "+print+"\nکلید را جایگزین می‌کنید؟","تأیید کلید عمومی",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;
+            File.WriteAllBytes(publicPath+".tmp",bytes);File.Move(publicPath+".tmp",publicPath,true);finger.Text="اثر انگشت کلید کنترلگر: "+print;
+        }catch{MessageBox.Show("کلید عمومی معتبر نیست یا ذخیره نشد.");}};
         var allow=new CheckBox{Text="اجازهٔ اجرای فرمان‌های امضاشده در این VM",Checked=allowSignedExec,AutoSize=true,ForeColor=Theme.Text,Margin=new Padding(6,14,6,14)};flow.Controls.Add(allow);
         var ok=Theme.Button("ثبت انتخاب",Theme.Accent);var cancel=Theme.Button("انصراف",Theme.Blue);var buttons=new FlowLayoutPanel{AutoSize=true,WrapContents=false};buttons.Controls.Add(ok);buttons.Controls.Add(cancel);flow.Controls.Add(buttons);
         ok.Click+=(_,_)=>{if(allow.Checked&&!allowSignedExec&&MessageBox.Show("کنترلگر می‌تواند برنامه اجرا و فایل‌های VM را تغییر دهد. فقط در VM اختصاصی ادامه دهید.","تأیید دسترسی",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;allowSignedExec=allow.Checked;dialog.DialogResult=DialogResult.OK;dialog.Close();};cancel.Click+=(_,_)=>dialog.Close();dialog.ShowDialog(this);
