@@ -127,7 +127,7 @@ internal sealed class WorkerForm:Form {
         Text="Moory Lab Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
         Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Padding=new Padding(18),BackColor=Theme.Bg};
-        layout.RowStyles.Add(new(SizeType.Absolute,80));layout.RowStyles.Add(new(SizeType.Absolute,295));layout.RowStyles.Add(new(SizeType.Absolute,120));layout.RowStyles.Add(new(SizeType.Percent,100));layout.RowStyles.Add(new(SizeType.Absolute,38));Controls.Add(layout);
+        layout.RowStyles.Add(new(SizeType.Absolute,80));layout.RowStyles.Add(new(SizeType.Absolute,295));layout.RowStyles.Add(new(SizeType.Absolute,150));layout.RowStyles.Add(new(SizeType.Percent,100));layout.RowStyles.Add(new(SizeType.Absolute,38));Controls.Add(layout);
         var head=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};head.Controls.Add(Theme.Label("Moory Lab Worker",Theme.Title));head.Controls.Add(Theme.Label("نسخهٔ توسعه • وضعیت، فعالیت و دسترسی امضاشدهٔ اختصاصی VM",Theme.Small,Theme.Dim));layout.Controls.Add(head,0,0);
         var box=Theme.Panel();box.Dock=DockStyle.Fill;var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=6};form.ColumnStyles.Add(new(SizeType.Absolute,155));form.ColumnStyles.Add(new(SizeType.Percent,100));form.ColumnStyles.Add(new(SizeType.Absolute,110));
         for(int i=0;i<4;i++)form.RowStyles.Add(new(SizeType.Absolute,39));form.RowStyles.Add(new(SizeType.Absolute,33));form.RowStyles.Add(new(SizeType.Percent,100));
