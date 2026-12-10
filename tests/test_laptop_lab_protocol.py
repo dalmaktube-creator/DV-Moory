@@ -18,6 +18,15 @@ class LaptopLabProtocolTests(unittest.TestCase):
             with self.subTest(raw=raw[:80]), self.assertRaises(ProtocolError):
                 decode_job(raw)
 
+    def test_signed_execution_transport_is_strictly_shaped(self):
+        job={'id':'b'*32,'action':'exec_signed','payload':'{}','signature':'a'*768}
+        self.assertEqual(decode_job(json.dumps(job).encode()),job)
+        for key,value in [('signature','xyz'),('payload','x'*16001),('signature','0'*766)]:
+            invalid=dict(job);invalid[key]=value
+            with self.assertRaises(ProtocolError):decode_job(json.dumps(invalid).encode())
+        invalid=dict(job);invalid['extra']=1
+        with self.assertRaises(ProtocolError):decode_job(json.dumps(invalid).encode())
+
     def test_signature_binds_request_and_prevents_replay(self):
         guard = ReplayGuard()
         sig = sign_request(KEY, 'POST', '/lab/v1/result', 1000, NONCE, BODY)
