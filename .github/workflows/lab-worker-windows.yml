@@ -1,7 +1,9 @@
 name: Lab worker Windows smoke
 on:
   push:
-    branches: [feat/signed-lab-execution]
+    branches: [main, feat/signed-lab-execution]
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 jobs:
