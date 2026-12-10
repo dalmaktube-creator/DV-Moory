@@ -1,7 +1,7 @@
 name: Lab worker Windows smoke
 on:
   push:
-    branches: [main, feat/signed-lab-execution, feat/signed-lab-release]
+    branches: [main, feat/signed-lab-execution, feat/signed-lab-release, feat/worker-connection-status]
   pull_request:
     branches: [main]
 permissions:
@@ -36,7 +36,7 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList '--ci-selftest' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer/GUI smoke test failed: $($p.ExitCode)" }
           Write-Host 'Installer, bundled Python, and GUI startup smoke test passed.'
-          foreach ($name in @('setup.png','worker.png')) {
+          foreach ($name in @('setup.png','worker.png','worker-connected.png')) {
             $path = Join-Path $env:MOORY_CI_CAPTURE_DIR $name
             if (-not (Test-Path $path)) { throw "Capture not produced: $name" }
             $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
