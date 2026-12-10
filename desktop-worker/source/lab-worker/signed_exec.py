@@ -6,7 +6,7 @@ The local receipt database prevents rerunning an accepted request ID; a crash
 can leave its final outcome unknown. Do not run this on a personal host.
 """
 from __future__ import annotations
-import hashlib, hmac, json, os, re, sqlite3, subprocess, sys, threading, time
+import codecs, hashlib, hmac, json, os, re, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 from process_job import WindowsJob, kill_tree
 from moory.lab_protocol import _unique_pairs
@@ -44,7 +44,7 @@ def validate(payload,signature,public,recipient,now=None):
     if not isinstance(obj['cwd'],str) or not obj['cwd'] or '\x00' in obj['cwd'] or len(obj['cwd'])>2000 or not Path(obj['cwd']).is_absolute():raise SignedExecError('invalid cwd')
     return obj
 
-def run_process(argv,cwd,timeout):
+def run_process(argv,cwd,timeout,on_output=None):
     # A waiting bootstrap is assigned to a Windows job BEFORE starting the target.
     # Job-close kills descendants. This is defense-in-depth, not an OS sandbox.
     bootstrap="import json,subprocess,sys; a=json.loads(sys.stdin.readline()); r=subprocess.run(a,stdin=subprocess.DEVNULL); sys.exit(r.returncode)"
@@ -53,11 +53,18 @@ def run_process(argv,cwd,timeout):
     p=None; reader=None; buf=bytearray();truncated=False
     def consume():
         nonlocal truncated
+        decoder=codecs.getincrementaldecoder('utf-8')('replace')
         while True:
-            data=p.stdout.read(4096)
+            data=os.read(p.stdout.fileno(),4096)
             if not data:break
-            left=max(0,16000-len(buf));buf.extend(data[:left])
+            left=max(0,16000-len(buf));part=data[:left];buf.extend(part)
             if len(data)>left:truncated=True
+            if part and on_output:
+                text=decoder.decode(part)
+                text=''.join(c if c.isprintable() or c in '\n\t' else ' ' for c in text)
+                if text:
+                    try:on_output(text)
+                    except Exception:pass # never block draining the child output
     try:
         p=subprocess.Popen([sys.executable,'-I','-u','-c',bootstrap],cwd=cwd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=flags,start_new_session=os.name!='nt')
         if job:job.assign(p)

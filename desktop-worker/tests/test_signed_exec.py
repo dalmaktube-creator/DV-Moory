@@ -50,6 +50,11 @@ class SignedExecution(unittest.TestCase):
   self.assertTrue(a['ok']);self.assertTrue(a['data']['timed_out'])
   a=signed_exec.execute(self.db,self.request(argv=[sys.executable,'-c','print("x"*30000)']),self.public,self.recipient)
   self.assertTrue(a['data']['truncated']);self.assertLessEqual(len(a['data']['output'].encode()),16000)
+ def test_output_is_streamed_before_process_finishes(self):
+  observed=[]
+  result=signed_exec.run_process([sys.executable,'-u','-c','import time; print("LIVE",flush=True); time.sleep(1.5)'],self.tmp.name,5,on_output=lambda text:observed.append((time.monotonic(),text)))
+  finished=time.monotonic()
+  self.assertEqual(result['exit_code'],0);self.assertTrue(any('LIVE' in t for _,t in observed));self.assertGreater(finished-observed[0][0],0.5)
  def test_protocol_validates_signature_length_and_fields(self):
   job=self.request();self.assertEqual(decode_job(json.dumps(job).encode())['action'],'exec_signed')
   job['signature']='123'

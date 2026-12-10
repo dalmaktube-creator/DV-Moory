@@ -15,9 +15,12 @@ import signed_exec
 
 stop=threading.Event()
 sample_lock=threading.Lock()
+emit_lock=threading.Lock()
+sample_ready=threading.Event()
 latest_sample=None
 def emit(kind,**data):
-    print(json.dumps({'kind':kind,**data},ensure_ascii=True,separators=(',',':')),flush=True)
+    with emit_lock:
+        print(json.dumps({'kind':kind,**data},ensure_ascii=True,separators=(',',':')),flush=True)
 
 class Stats:
     def __init__(self,db):
@@ -102,7 +105,7 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
             if action=='exec_signed':
                 if not exec_config or not exec_config.get('enabled'): raise WorkerError('signed execution disabled')
                 if set(job)!={'id','action','payload','signature'}: raise WorkerError('invalid execution job')
-                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'])
+                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t:signed_exec.run_process(a,c,t,on_output=lambda text:emit('process_output',message=text)))
             else:
                 result=execute(root,job,allow_tests=allow_tests)
                 if action=='device_info' and exec_config:
@@ -124,17 +127,32 @@ def listen():
         if len(line)>16384:continue
         try:
             message=json.loads(line);command=message.get('command')
-            if command=='stop':stop.set();return
+            if command=='stop':stop.set();sample_ready.set();return
             if command=='adapter_sample':
                 with sample_lock:latest_sample=message
+                sample_ready.set()
         except (ValueError,AttributeError):pass
-    stop.set()
+    stop.set();sample_ready.set()
 
 def take_sample():
     global latest_sample
     with sample_lock:
         value=latest_sample;latest_sample=None
     return value
+
+def network_monitor(db_path,adapter):
+    try:
+        stats=Stats(db_path)
+        try:
+            stats.adapter_snapshot(adapter)
+            while True:
+                sample_ready.wait(1);sample_ready.clear()
+                sample=take_sample()
+                if sample is not None:stats.adapter_sample(sample,adapter)
+                if stop.is_set():break
+        finally:stats.close()
+    except Exception:
+        emit('adapter_error')
 
 def run(config,require_vm=True):
     origin=base_url(config['origin']); key=bytes.fromhex(config['key'])
@@ -152,12 +170,12 @@ def run(config,require_vm=True):
     if exec_config['enabled']:
         public_path=state/'controller-public.json'
         exec_config['public']=json.loads(public_path.read_text(encoding='utf-8'))
-    adapter=config.get('network_adapter','');stats=Stats(state/'worker-history.sqlite3');stats.snapshot();stats.adapter_snapshot(adapter);stats.event('info','ورکر شروع شد؛ منتظر اتصال')
+    adapter=config.get('network_adapter','');stats=Stats(state/'worker-history.sqlite3');stats.snapshot();stats.event('info','ورکر شروع شد؛ منتظر اتصال')
+    network=threading.Thread(target=network_monitor,args=(state/'worker-history.sqlite3',adapter),daemon=True);network.start()
     if exec_config['enabled']:stats.event('info','اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است')
     emit('status',value='connecting');connected=False
     try:
         while not stop.is_set():
-            stats.adapter_sample(take_sample(),adapter)
             try:
                 did=serve_once(origin,key,root,stats,bool(config.get('allow_tests',False)),exec_config)
                 if not connected:
@@ -170,7 +188,7 @@ def run(config,require_vm=True):
                     stats.event('error','اتصال یا کار ناموفق؛ تلاش مجدد ('+status+')');emit('status',value='retrying')
                 stop.wait(10)
     finally:
-        stats.adapter_sample(take_sample(),adapter)
+        stop.set();sample_ready.set();network.join(timeout=5)
         stats.event('info','ورکر متوقف شد');emit('status',value='stopped');stats.close()
 
 def main():
