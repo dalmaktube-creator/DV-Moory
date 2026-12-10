@@ -14,7 +14,8 @@ internal static class Program {
     [STAThread] static void Main(string[] args) {
         ApplicationConfiguration.Initialize();
         if(args.Length==1&&args[0]=="--ci-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){Environment.ExitCode=SelfTest.Run();return;}
-        if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");System.Threading.Thread.Sleep(6000);return;}
+        if(args.Length==1&&args[0]=="--ci-indicator-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){try{using var w=new WorkerForm();w.CiValidateIndicator();Environment.ExitCode=0;}catch{Environment.ExitCode=1;}return;}
+        if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");var connected=new WorkerForm();connected.CiPreviewConnected();SelfTest.Capture(connected,"worker-connected.png");System.Threading.Thread.Sleep(6000);return;}
         string exe = Environment.ProcessPath ?? "";
         if (Path.GetFileName(exe).Equals("MooryLabWorker.exe",StringComparison.OrdinalIgnoreCase))
             RunSingleWorker();
@@ -71,6 +72,7 @@ internal static class SelfTest {
         string root=Path.Combine(Path.GetTempPath(),"moory-selftest-"+Guid.NewGuid().ToString("N"));bool shortcut=false;
         try{
             shortcut=Setup.Install(root);
+            var checkInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};checkInfo.ArgumentList.Add("--ci-indicator-selftest");using(var check=Process.Start(checkInfo)??throw new InvalidOperationException()){if(!check.WaitForExit(30000)||check.ExitCode!=0)throw new InvalidOperationException("Indicator selftest failed");}
             foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
                 if(!File.Exists(Path.Combine(root,f.Replace('/',Path.DirectorySeparatorChar))))throw new FileNotFoundException(f);
             var info=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};info.ArgumentList.Add("-c");info.ArgumentList.Add("import ssl,sqlite3; print('RUNTIME_OK')");
@@ -111,7 +113,7 @@ internal static class Setup {
 internal sealed class WorkerForm:Form {
     readonly TextBox origin=Theme.Field(), key=Theme.Field(true), workspace=Theme.Field();
     readonly ComboBox adapter=new(){DropDownStyle=ComboBoxStyle.DropDownList,BackColor=Theme.Raised,ForeColor=Theme.Text,Font=Theme.Body,Dock=DockStyle.Fill,Margin=new Padding(5)};
-    readonly System.Windows.Forms.Timer networkTimer=new(){Interval=3000};
+    readonly System.Windows.Forms.Timer networkTimer=new(){Interval=3000}, connectionTimer=new(){Interval=2000};
     readonly System.Threading.SemaphoreSlim stdinGate=new(1,1);
     readonly CheckBox remember=new(){Text="یادآوری امن کلید در حساب ویندوز",ForeColor=Theme.Dim,AutoSize=true};
     readonly CheckBox allowTests=new(){Text="اجازهٔ اجرای تست پروژه (اختیاری)",ForeColor=Theme.Dim,AutoSize=true};
@@ -120,7 +122,7 @@ internal sealed class WorkerForm:Form {
     readonly ListView log=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.Nonclickable,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.Body};
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.Nonclickable,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.Body};
     readonly string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MooryLabWorker");
-    Process? agent; bool closing, allowSignedExec; string recipient="";
+    Process? agent; bool closing, allowSignedExec, contactFresh; long lastContactTick; string recipient="";
     public WorkerForm(){
         Text="Moory Lab Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
         Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
@@ -133,16 +135,31 @@ internal sealed class WorkerForm:Form {
         var options=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};options.Controls.Add(remember);options.Controls.Add(allowTests);form.Controls.Add(options,1,4);form.SetColumnSpan(options,2);
         var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};actions.Controls.Add(start);actions.Controls.Add(stop);actions.Controls.Add(security);actions.Controls.Add(state);form.Controls.Add(actions,1,5);form.SetColumnSpan(actions,2);box.Controls.Add(form);layout.Controls.Add(box,0,1);
         var cards=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3};for(int i=0;i<3;i++)cards.ColumnStyles.Add(new(SizeType.Percent,33.333f));
-        cards.Controls.Add(Card("وضعیت",state: false, label:()=>connectionCard),0,0);cards.Controls.Add(Card("ترافیک امروز",false,()=>today),1,0);cards.Controls.Add(Card("ترافیک این نشست",false,()=>session),2,0);layout.Controls.Add(cards,0,2);
+        cards.Controls.Add(ConnectionStatusCard(),0,0);cards.Controls.Add(Card("ترافیک امروز",false,()=>today),1,0);cards.Controls.Add(Card("ترافیک این نشست",false,()=>session),2,0);layout.Controls.Add(cards,0,2);
         var tabs=new TabControl{Dock=DockStyle.Fill,Font=Theme.Body};var logTab=new TabPage("فعالیت زنده") {BackColor=Theme.Surface};var histTab=new TabPage("تاریخچهٔ ترافیک") {BackColor=Theme.Surface};
         log.Columns.Add("زمان",170);log.Columns.Add("سطح",90);log.Columns.Add("رویداد",700);history.Columns.Add("روز",220);history.Columns.Add("ارسال",200);history.Columns.Add("دریافت",200);logTab.Controls.Add(log);histTab.Controls.Add(history);tabs.TabPages.Add(logTab);tabs.TabPages.Add(histTab);layout.Controls.Add(tabs,0,3);
         measure.Dock=DockStyle.Fill;layout.Controls.Add(measure,0,4);stop.Enabled=false;
-        LoadConfig();Shown+=async (_,_)=>await LoadHistory();adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};networkTimer.Tick+=async (_,_)=>await SampleAdapter();
+        LoadConfig();Shown+=async (_,_)=>await LoadHistory();adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();
         choose.Click+=(_,_)=>{using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;};
         start.Click+=async (_,_)=>await StartWorker();stop.Click+=async (_,_)=>await StopWorker();security.Click+=(_,_)=>ShowSecurity();
         FormClosing+=OnClosing;
     }
-    readonly Label connectionCard=Theme.Label("متوقف",Theme.Bold,Theme.Gold);
+    readonly Label connectionCard=Theme.Label("متوقف",Theme.Bold,Theme.Dim), connectionDot=Theme.Label("●",new Font("Segoe UI",13f,FontStyle.Bold),Theme.Dim);
+    Control ConnectionStatusCard(){
+        var p=Theme.Panel(10);p.Dock=DockStyle.Fill;var f=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};
+        f.Controls.Add(Theme.Label("درگاه آزمایشگاه موری",Theme.Small,Theme.Dim));
+        var row=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0)};row.Controls.Add(connectionDot);row.Controls.Add(connectionCard);f.Controls.Add(row);
+        f.Controls.Add(Theme.Label("فقط ارتباط VM با درگاه",Theme.Small,Theme.Dim));p.Controls.Add(f);return p;
+    }
+    internal void CiPreviewConnected(){if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")!="1")return;using var doc=JsonDocument.Parse("{\"kind\":\"contact\"}");ApplyEvent(doc.RootElement);}
+    internal void CiValidateIndicator(){
+        if(Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")!="1")throw new InvalidOperationException();
+        ContactSucceeded();if(connectionCard.Text!="متصل به موری"||connectionDot.ForeColor!=Theme.Accent)throw new InvalidOperationException("connected indicator");
+        lastContactTick=Environment.TickCount64-21000;CheckContactFreshness();if(connectionCard.Text!="ارتباط نامشخص"||connectionDot.ForeColor!=Theme.Gold)throw new InvalidOperationException("stale indicator");
+        using var err=JsonDocument.Parse("{\"kind\":\"status\",\"value\":\"retrying\"}");ApplyEvent(err.RootElement);if(connectionCard.Text!="اتصال قطع شد"||connectionDot.ForeColor!=Theme.Red)throw new InvalidOperationException("failed indicator");
+    }
+    void CheckContactFreshness(){if(contactFresh && Environment.TickCount64-lastContactTick>20000){contactFresh=false;SetStatus("ارتباط نامشخص",Theme.Gold);}}
+    void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;SetStatus("متصل به موری",Theme.Accent);}
     static Control Card(string title,bool state,Func<Label> label){var p=Theme.Panel(10);p.Dock=DockStyle.Fill;var f=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};f.Controls.Add(Theme.Label(title,Theme.Small,Theme.Dim));f.Controls.Add(label());p.Controls.Add(f);return p;}
     static void AddField(TableLayoutPanel t,string label,TextBox b,int row){var l=Theme.Label(label,Theme.Small,Theme.Dim);l.Anchor=AnchorStyles.Right;t.Controls.Add(l,0,row);b.Dock=DockStyle.Fill;t.Controls.Add(b,1,row);}
     sealed class AdapterChoice{public required NetworkInterface Interface; public override string ToString()=>Interface.Name+"  ("+Interface.NetworkInterfaceType+")";}
@@ -208,21 +225,22 @@ internal sealed class WorkerForm:Form {
             SaveConfig();
             var info=new ProcessStartInfo(py){UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true,WorkingDirectory=root,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
             info.ArgumentList.Add("-u");info.ArgumentList.Add(script);info.Environment.Remove("PYTHONPATH");info.Environment.Remove("PYTHONHOME");info.Environment["PYTHONNOUSERSITE"]="1";info.Environment["PYTHONUTF8"]="1";
+            contactFresh=false;SetStatus("در حال اتصال",Theme.Gold);
             var p=new Process{StartInfo=info,EnableRaisingEvents=true};if(!p.Start())throw new InvalidOperationException();agent=p;
             string setup=JsonSerializer.Serialize(new{origin=u.GetLeftPart(UriPartial.Authority),key=hex,workspace=folder,state=data,allow_tests=allowTests.Checked,recipient,allow_signed_exec=allowSignedExec,network_adapter=AdapterId});
             await p.StandardInput.WriteLineAsync(setup);await p.StandardInput.FlushAsync();key.Clear();hex="";setup="";
-            start.Enabled=false;stop.Enabled=true;origin.Enabled=workspace.Enabled=key.Enabled=remember.Enabled=allowTests.Enabled=choose.Enabled=security.Enabled=adapter.Enabled=false;networkTimer.Start();await SampleAdapter();
-            SetStatus("در حال اتصال",Theme.Gold);
+            start.Enabled=false;stop.Enabled=true;origin.Enabled=workspace.Enabled=key.Enabled=remember.Enabled=allowTests.Enabled=choose.Enabled=security.Enabled=adapter.Enabled=false;networkTimer.Start();connectionTimer.Start();await SampleAdapter();
             _=ReadOutput(p);_=ReadErrors(p);_=ObserveExit(p);
         }catch(Exception e){if(agent is Process failed){try{failed.Kill(true);}catch{}failed.Dispose();}agent=null;SetStatus("خطا",Theme.Red);MessageBox.Show("شروع ورکر ناموفق بود: "+e.GetType().Name);}
     }
     async Task ReadOutput(Process p){try{while(await p.StandardOutput.ReadLineAsync() is string line){if(line.Length>250000)continue;try{using var doc=JsonDocument.Parse(line);ApplyEvent(doc.RootElement);}catch(JsonException){}}}catch(ObjectDisposedException){}catch(IOException){}}
     async Task ReadErrors(Process p){try{while(await p.StandardError.ReadLineAsync() is string _){} }catch(ObjectDisposedException){}catch(IOException){}}
-    async Task ObserveExit(Process p){try{await p.WaitForExitAsync();}catch{} if(agent==p){agent=null;if(!closing){start.Enabled=true;stop.Enabled=false;origin.Enabled=workspace.Enabled=key.Enabled=remember.Enabled=allowTests.Enabled=choose.Enabled=security.Enabled=adapter.Enabled=true;networkTimer.Stop();SetStatus("متوقف",Theme.Gold);if(remember.Checked)LoadSavedKey();}}p.Dispose();}
+    async Task ObserveExit(Process p){try{await p.WaitForExitAsync();}catch{} if(agent==p){agent=null;if(!closing){start.Enabled=true;stop.Enabled=false;origin.Enabled=workspace.Enabled=key.Enabled=remember.Enabled=allowTests.Enabled=choose.Enabled=security.Enabled=adapter.Enabled=true;networkTimer.Stop();connectionTimer.Stop();contactFresh=false;SetStatus("متوقف",Theme.Dim);if(remember.Checked)LoadSavedKey();}}p.Dispose();}
     async Task StopWorker(){var p=agent;if(p==null)return;stop.Enabled=false;SetStatus("در حال توقف",Theme.Gold);try{networkTimer.Stop();await SampleAdapter();await SendControl(new{command="stop"});}catch{}}
     void ApplyEvent(JsonElement e){
         if(!e.TryGetProperty("kind",out var k))return;string kind=k.GetString()??"";
-        if(kind=="status") {switch(e.GetProperty("value").GetString()){case "connecting":SetStatus("در حال اتصال",Theme.Gold);break;case "connected":SetStatus("متصل",Theme.Accent);break;case "retrying":SetStatus("تلاش مجدد",Theme.Red);break;case "stopped":SetStatus("متوقف",Theme.Gold);break;}}
+        if(kind=="contact")ContactSucceeded();
+        else if(kind=="status") {switch(e.GetProperty("value").GetString()){case "connecting":contactFresh=false;SetStatus("در حال اتصال",Theme.Gold);break;case "connected":CheckContactFreshness();break;case "retrying":contactFresh=false;SetStatus("اتصال قطع شد",Theme.Red);break;case "stopped":contactFresh=false;SetStatus("متوقف",Theme.Dim);break;}}
         else if(kind=="adapter_traffic"){long a=e.GetProperty("today_sent").GetInt64(),b=e.GetProperty("today_received").GetInt64();today.Text=SizeText(a+b)+"  ·  ↑ "+SizeText(a)+"  ↓ "+SizeText(b);a=e.GetProperty("session_sent").GetInt64();b=e.GetProperty("session_received").GetInt64();session.Text=SizeText(a+b)+"  ·  ↑ "+SizeText(a)+"  ↓ "+SizeText(b);}
         else if(kind=="adapter_error"){var item=new ListViewItem(DateTime.Now.ToString("HH:mm:ss"));item.SubItems.Add("خطا");item.SubItems.Add("ثبت ترافیک آداپتور متوقف شد؛ تنظیمات شبکه را بررسی کنید.");item.ForeColor=Theme.Red;log.Items.Add(item);item.EnsureVisible();}
         else if(kind=="process_output"){string text=(e.GetProperty("message").GetString()??"").Replace("\r"," ").Replace("\n","  ");var item=new ListViewItem(DateTime.Now.ToString("HH:mm:ss"));item.SubItems.Add("خروجی");item.SubItems.Add(text);item.ForeColor=Theme.Blue;log.Items.Add(item);if(log.Items.Count>1200)log.Items.RemoveAt(0);item.EnsureVisible();}
@@ -231,6 +249,6 @@ internal sealed class WorkerForm:Form {
         else if(kind=="fatal"){SetStatus("خطا",Theme.Red);MessageBox.Show(e.GetProperty("message").GetString()??"خطای ورکر");}
     }
     static string SizeText(long n){double d=n;string[] u={"B","KiB","MiB","GiB","TiB"};int i=0;while(d>=1024&&i<u.Length-1){d/=1024;i++;}return d.ToString("0.##")+" "+u[i];}
-    void SetStatus(string text,Color color){state.Text=text;state.ForeColor=color;connectionCard.Text=text;connectionCard.ForeColor=color;}
+    void SetStatus(string text,Color color){state.Text=text;state.ForeColor=color;connectionCard.Text=text;connectionCard.ForeColor=color;connectionDot.ForeColor=color;}
     void OnClosing(object? sender,FormClosingEventArgs e){if(agent is not null){if(MessageBox.Show("با بستن پنجره، ورکر و کار فعال آن متوقف می‌شود. ادامه می‌دهید؟","توقف ورکر",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes){e.Cancel=true;return;}closing=true;try{agent.Kill(true);}catch{}}}
 }

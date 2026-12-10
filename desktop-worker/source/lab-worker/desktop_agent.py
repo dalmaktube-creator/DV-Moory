@@ -81,6 +81,8 @@ def send(origin,key,path,obj,stats):
     if len(raw)>MAX_MESSAGE_BYTES:raise ValueError('oversize response')
     parsed=json.loads(raw.decode('utf-8'))
     if not isinstance(parsed,dict):raise ValueError('invalid response')
+    # A successful authenticated HTTPS exchange confirms only the VM-to-gateway leg.
+    emit('contact')
     return parsed
 
 def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
