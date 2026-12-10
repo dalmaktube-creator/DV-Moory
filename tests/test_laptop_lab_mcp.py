@@ -52,7 +52,10 @@ class MCPFunctionalTests(unittest.IsolatedAsyncioTestCase):
                         async with ClientSession(read,write) as session:
                             await session.initialize()
                             tools=await session.list_tools()
-                            self.assertEqual({t.name for t in tools.tools},{'lab_submit','lab_result'})
+                            self.assertEqual({t.name for t in tools.tools},{'lab_submit','lab_result','lab_execute_signed'})
+                            bad=await session.call_tool('lab_execute_signed', {'payload':'{}','signature':'bad'})
+                            bad_obj=bad.structured_content or __import__('json').loads(bad.content[0].text)
+                            self.assertFalse(bad_obj['ok'])
                             result=await session.call_tool('lab_submit', {'action':'device_info'})
                             obj=result.structured_content or __import__('json').loads(result.content[0].text)
                             self.assertTrue(obj['ok']); self.assertEqual(LabQueue(db).get(obj['job_id'])['state'],'pending')

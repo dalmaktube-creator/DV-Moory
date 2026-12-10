@@ -48,7 +48,8 @@ def decode_job(raw: bytes) -> dict[str, Any]:
         raise ProtocolError("invalid action")
     fields = {"device_info": {"id", "action"}, "run_tests": {"id", "action"}, "list_files": {"id", "action", "path"},
               "read_text": {"id", "action", "path"},
-              "write_text": {"id", "action", "path", "text", "expected_sha256"}}
+              "write_text": {"id", "action", "path", "text", "expected_sha256"},
+              "exec_signed": {"id", "action", "payload", "signature"}}
     if action not in fields or set(job) != fields[action]:
         raise ProtocolError("unsupported action or fields")
     if action in ("list_files", "read_text", "write_text") and (not isinstance(job["path"], str) or len(job["path"]) > 512):
@@ -59,6 +60,11 @@ def decode_job(raw: bytes) -> dict[str, Any]:
         expected = job["expected_sha256"]
         if not isinstance(expected, str) or not (expected == "new" or _HEX_MAC.fullmatch(expected)):
             raise ProtocolError("invalid expected hash")
+    if action == "exec_signed":
+        if not isinstance(job["payload"], str) or len(job["payload"].encode("utf-8")) > 16000:
+            raise ProtocolError("invalid execution payload")
+        if not isinstance(job["signature"], str) or not re.fullmatch(r"[a-f0-9]{768}", job["signature"]):
+            raise ProtocolError("invalid execution signature")
     return job
 
 

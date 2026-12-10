@@ -1,0 +1,211 @@
+"""Desktop worker backend: bounded lab actions plus optional signed execution.
+The JSON payload byte counters exclude TLS, HTTP headers, VPN overhead, failed
+partial transfers, and unrelated application downloads. This is not a sandbox.
+"""
+from __future__ import annotations
+import datetime as dt, hashlib, json, os, sqlite3, sys, threading, time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener
+from worker import NoRedirect, base_url
+from worker_core import execute, WorkerError, looks_like_windows_vm
+from moory.lab_protocol import sign_request, MAX_MESSAGE_BYTES
+import secrets
+import signed_exec
+
+stop=threading.Event()
+sample_lock=threading.Lock()
+emit_lock=threading.Lock()
+sample_ready=threading.Event()
+latest_sample=None
+def emit(kind,**data):
+    with emit_lock:
+        print(json.dumps({'kind':kind,**data},ensure_ascii=True,separators=(',',':')),flush=True)
+
+class Stats:
+    def __init__(self,db):
+        self.db=sqlite3.connect(str(db))
+        self.db.execute('CREATE TABLE IF NOT EXISTS traffic(day TEXT PRIMARY KEY, sent INTEGER NOT NULL, received INTEGER NOT NULL)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS adapter_traffic(day TEXT NOT NULL, adapter TEXT NOT NULL, sent INTEGER NOT NULL, received INTEGER NOT NULL, PRIMARY KEY(day,adapter))')
+        self.db.commit(); self.sent=0; self.received=0; self.pending_results={}; self.adapter_previous=None; self.adapter_sent=0; self.adapter_received=0
+    def event(self,level,message):
+        now=dt.datetime.now().astimezone().isoformat(timespec='seconds')
+        # Messages are fixed application strings, not remote payloads or keys.
+        self.db.execute('INSERT INTO events(at,level,message) VALUES(?,?,?)',(now,level,message))
+        self.db.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 10000)')
+        self.db.commit();emit('log',at=now,level=level,message=message)
+    def traffic(self,sent,received):
+        if min(sent,received)<0:raise ValueError('invalid byte counts')
+        day=dt.date.today().isoformat();self.sent+=sent;self.received+=received
+        self.db.execute('INSERT INTO traffic VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET sent=sent+excluded.sent,received=received+excluded.received',(day,sent,received));self.db.commit()
+        row=self.db.execute('SELECT sent,received FROM traffic WHERE day=?',(day,)).fetchone()
+        emit('traffic',session_sent=self.sent,session_received=self.received,today_sent=row[0],today_received=row[1])
+        rows=self.db.execute('SELECT day,sent,received FROM traffic ORDER BY day DESC LIMIT 30').fetchall()
+        emit('history',rows=[{'day':d,'sent':s,'received':r} for d,s,r in rows])
+    def snapshot(self):
+        day=dt.date.today().isoformat();row=self.db.execute('SELECT sent,received FROM traffic WHERE day=?',(day,)).fetchone() or (0,0)
+        emit('traffic',session_sent=self.sent,session_received=self.received,today_sent=row[0],today_received=row[1])
+        for at,level,message in reversed(self.db.execute('SELECT at,level,message FROM events ORDER BY id DESC LIMIT 200').fetchall()): emit('log',at=at,level=level,message=message)
+        rows=self.db.execute('SELECT day,sent,received FROM traffic ORDER BY day DESC LIMIT 30').fetchall()
+        emit('history',rows=[{'day':d,'sent':s,'received':r} for d,s,r in rows])
+    def adapter_snapshot(self,adapter):
+        if not isinstance(adapter,str) or len(adapter)>200:return
+        day=dt.date.today().isoformat()
+        row=self.db.execute('SELECT sent,received FROM adapter_traffic WHERE day=? AND adapter=?',(day,adapter)).fetchone() or (0,0)
+        emit('adapter_traffic',session_sent=self.adapter_sent,session_received=self.adapter_received,today_sent=row[0],today_received=row[1])
+        rows=self.db.execute('SELECT day,sent,received FROM adapter_traffic WHERE adapter=? ORDER BY day DESC LIMIT 30',(adapter,)).fetchall()
+        emit('adapter_history',rows=[{'day':d,'sent':s,'received':r} for d,s,r in rows])
+    def adapter_sample(self,sample,adapter):
+        if not isinstance(sample,dict) or sample.get('adapter')!=adapter:return
+        sent,received=sample.get('sent'),sample.get('received')
+        if type(sent) is not int or type(received) is not int or not 0<=sent<2**63 or not 0<=received<2**63:return
+        previous=self.adapter_previous;self.adapter_previous=(sent,received)
+        if previous is not None and sent>=previous[0] and received>=previous[1]:
+            ds,dr=sent-previous[0],received-previous[1];self.adapter_sent+=ds;self.adapter_received+=dr
+            day=dt.date.today().isoformat();self.db.execute('INSERT INTO adapter_traffic VALUES(?,?,?,?) ON CONFLICT(day,adapter) DO UPDATE SET sent=sent+excluded.sent,received=received+excluded.received',(day,adapter,ds,dr));self.db.commit()
+        self.adapter_snapshot(adapter)
+    def close(self):self.db.close()
+
+def send(origin,key,path,obj,stats):
+    body=json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+    if len(body)>MAX_MESSAGE_BYTES:raise ValueError('oversize request')
+    timestamp=int(time.time());nonce=secrets.token_hex(16);signature=sign_request(key,'POST',path,timestamp,nonce,body)
+    req=Request(origin+path,body,{'Content-Type':'application/json','X-Lab-Timestamp':str(timestamp),'X-Lab-Nonce':nonce,'X-Lab-Signature':signature},method='POST')
+    # Count JSON bodies only once a response is obtained; partial failures are excluded.
+    try:
+        with build_opener(NoRedirect()).open(req,timeout=30) as r: raw=r.read(MAX_MESSAGE_BYTES+1)
+    except HTTPError as e:
+        raw=e.read(MAX_MESSAGE_BYTES+1);stats.traffic(len(body),len(raw));raise
+    stats.traffic(len(body),len(raw))
+    if len(raw)>MAX_MESSAGE_BYTES:raise ValueError('oversize response')
+    parsed=json.loads(raw.decode('utf-8'))
+    if not isinstance(parsed,dict):raise ValueError('invalid response')
+    return parsed
+
+def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
+    response=send(origin,key,'/lab/v1/poll',{},stats)
+    claim=response.get('claim')
+    if claim is None:return False
+    if not isinstance(claim,dict) or set(claim)!={'job','lease_id'}:raise ValueError('invalid claim')
+    job,lease=claim['job'],claim['lease_id']
+    if not isinstance(job,dict) or not isinstance(job.get('id'),str) or not isinstance(lease,str):raise ValueError('invalid claim')
+    action=job.get('action','unknown')
+    if action not in ('device_info','list_files','read_text','write_text','run_tests','exec_signed'): action='unknown'
+    identity=hashlib.sha256(json.dumps(job,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
+    cached=stats.pending_results.get(job['id'])
+    if cached:
+        if cached[0]!=identity:raise ValueError('job identity mismatch')
+        output=cached[1];succeeded=output.get('ok') is True
+        stats.event('info','ارسال مجدد نتیجهٔ کار: '+action)
+    else:
+        if len(stats.pending_results)>=128:raise ValueError('too many unresolved results')
+        stats.event('info','شروع کار: '+action)
+        try:
+            if action=='exec_signed':
+                if not exec_config or not exec_config.get('enabled'): raise WorkerError('signed execution disabled')
+                if set(job)!={'id','action','payload','signature'}: raise WorkerError('invalid execution job')
+                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t:signed_exec.run_process(a,c,t,on_output=lambda text:emit('process_output',message=text)))
+            else:
+                result=execute(root,job,allow_tests=allow_tests)
+                if action=='device_info' and exec_config:
+                    result['worker_instance_id']=exec_config['recipient']
+                    result['signed_exec_enabled']=bool(exec_config.get('enabled'))
+                output={'ok':True,'data':result}
+            succeeded=output.get('ok') is True
+        except (WorkerError,OSError,ValueError,TypeError):
+            output={'ok':False,'error':'workspace operation failed'};succeeded=False
+        stats.pending_results[job['id']]=(identity,output)
+    send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
+    del stats.pending_results[job['id']]
+    stats.event('success' if succeeded else 'error',('کار انجام شد: ' if succeeded else 'کار ناموفق بود: ')+action)
+    return True
+
+def listen():
+    global latest_sample
+    for line in sys.stdin:
+        if len(line)>16384:continue
+        try:
+            message=json.loads(line);command=message.get('command')
+            if command=='stop':stop.set();sample_ready.set();return
+            if command=='adapter_sample':
+                with sample_lock:latest_sample=message
+                sample_ready.set()
+        except (ValueError,AttributeError):pass
+    stop.set();sample_ready.set()
+
+def take_sample():
+    global latest_sample
+    with sample_lock:
+        value=latest_sample;latest_sample=None
+    return value
+
+def network_monitor(db_path,adapter):
+    try:
+        stats=Stats(db_path)
+        try:
+            stats.adapter_snapshot(adapter)
+            while True:
+                sample_ready.wait(1);sample_ready.clear()
+                sample=take_sample()
+                if sample is not None:stats.adapter_sample(sample,adapter)
+                if stop.is_set():break
+        finally:stats.close()
+    except Exception:
+        emit('adapter_error')
+
+def run(config,require_vm=True):
+    origin=base_url(config['origin']); key=bytes.fromhex(config['key'])
+    if len(key)!=32:raise ValueError('invalid key length')
+    root=Path(config['workspace']).resolve(strict=True)
+    if not root.is_dir() or root==Path(root.anchor):raise ValueError('invalid workspace')
+    if require_vm and not looks_like_windows_vm():raise ValueError('VM not detected')
+    state=Path(config['state']).resolve();state.mkdir(parents=True,exist_ok=True)
+    installed=Path(__file__).resolve().parent.parent
+    if root==state or state.is_relative_to(root) or root==installed or installed.is_relative_to(root) or root.is_relative_to(installed):
+        raise ValueError('workspace overlaps protected program or settings')
+    recipient=config.get('recipient','')
+    if not isinstance(recipient,str) or not signed_exec._ID.fullmatch(recipient):raise ValueError('invalid installation identity')
+    exec_config={'recipient':recipient,'enabled':bool(config.get('allow_signed_exec',False))}
+    if exec_config['enabled']:
+        public_path=state/'controller-public.json'
+        exec_config['public']=json.loads(public_path.read_text(encoding='utf-8'))
+    adapter=config.get('network_adapter','');stats=Stats(state/'worker-history.sqlite3');stats.snapshot();stats.event('info','ورکر شروع شد؛ منتظر اتصال')
+    network=threading.Thread(target=network_monitor,args=(state/'worker-history.sqlite3',adapter),daemon=True);network.start()
+    if exec_config['enabled']:stats.event('info','اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است')
+    emit('status',value='connecting');connected=False
+    try:
+        while not stop.is_set():
+            try:
+                did=serve_once(origin,key,root,stats,bool(config.get('allow_tests',False)),exec_config)
+                if not connected:
+                    connected=True;stats.event('success','اتصال به درگاه برقرار شد');emit('status',value='connected')
+                stop.wait(2 if did else 5)
+            except Exception as e:
+                if connected or not getattr(run,'_reported_initial_error',False):
+                    connected=False;run._reported_initial_error=True
+                    status=('HTTP '+str(e.code)) if isinstance(e,HTTPError) else type(e).__name__
+                    stats.event('error','اتصال یا کار ناموفق؛ تلاش مجدد ('+status+')');emit('status',value='retrying')
+                stop.wait(10)
+    finally:
+        stop.set();sample_ready.set();network.join(timeout=5)
+        stats.event('info','ورکر متوقف شد');emit('status',value='stopped');stats.close()
+
+def main():
+    try:
+        line=sys.stdin.readline()
+        if len(line)>16384:raise ValueError('configuration too large')
+        config=json.loads(line)
+        if len(sys.argv)>1 and sys.argv[1]=='--history':
+            state=Path(config['state']).resolve();state.mkdir(parents=True,exist_ok=True)
+            stats=Stats(state/'worker-history.sqlite3')
+            try: stats.snapshot();stats.adapter_snapshot(config.get('network_adapter',''))
+            finally: stats.close()
+            return 0
+        threading.Thread(target=listen,daemon=True).start()
+        run(config)
+    except Exception as e:
+        emit('fatal',message='تنظیمات یا اجرای ورکر ناموفق بود: '+type(e).__name__)
+        return 1
+    return 0
+if __name__=='__main__':raise SystemExit(main())

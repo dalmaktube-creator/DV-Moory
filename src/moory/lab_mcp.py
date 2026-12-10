@@ -43,6 +43,22 @@ def create_app(db_path: Path, token: str, public_domain: str = "localhost"):
             return {'ok':False,'error':'Invalid request or queue unavailable'}
 
     @mcp.tool()
+    def lab_execute_signed(payload: str, signature: str) -> dict:
+        """Submit a controller-signed process request to an explicitly enabled dedicated VM.
+
+        The worker verifies its controller key, recipient, expiry and replay state.
+        The relay cannot create valid signatures; submitted payloads and results
+        are visible to the server. Never include credentials in commands or output.
+        """
+        try:
+            job={'id':secrets.token_hex(16),'action':'exec_signed','payload':payload,'signature':signature}
+            queue.submit(json.dumps(job,ensure_ascii=False,separators=(',',':')).encode())
+            audit('submit_exec_signed',job['id'],'accepted')
+            return {'ok':True,'job_id':job['id'],'state':'pending'}
+        except (ProtocolError,ValueError):
+            return {'ok':False,'error':'Invalid request or queue unavailable'}
+
+    @mcp.tool()
     def lab_result(job_id: str) -> dict:
         """Read the status and, when available, the result of a lab job."""
         if not re.fullmatch(r'[a-f0-9]{32}', job_id): return {'ok':False,'error':'Invalid job id'}
