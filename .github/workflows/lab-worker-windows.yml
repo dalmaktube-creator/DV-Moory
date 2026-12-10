@@ -40,6 +40,12 @@ jobs:
             $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
             for ($i=0; $i -lt $encoded.Length; $i+=500) {
               $chunk=$encoded.Substring($i,[Math]::Min(500,$encoded.Length-$i))
-              Write-Host ("CAPTURE_{0}_{1:D4}:{2}" -f $name,($i/500),$chunk)
+              Write-Host ("CAPTURE_{0}_{1:D4}:{2}" -f $name,([int]($i/500)),$chunk)
             }
           }
+      - name: Upload test-only captures
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-worker-test-captures
+          path: ${{ runner.temp }}/moory-captures/*.png
+          retention-days: 1
