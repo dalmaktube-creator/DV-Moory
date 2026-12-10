@@ -1,7 +1,7 @@
 name: Lab worker Windows smoke
 on:
   push:
-    branches: [main, feat/signed-lab-execution, feat/signed-lab-release, feat/worker-connection-status]
+    branches: [main, feat/signed-lab-execution, feat/signed-lab-release, feat/worker-connection-status, feat/worker-mcp-reachability]
   pull_request:
     branches: [main]
 permissions:
