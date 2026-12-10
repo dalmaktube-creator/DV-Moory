@@ -156,6 +156,30 @@ def network_monitor(db_path,adapter):
     except Exception:
         emit('adapter_error')
 
+def probe_mcp(origin):
+    # An unauthenticated 401 with the expected JSON proves only that the lab MCP
+    # endpoint answers, not that Notion is connected or its credentials work.
+    request=Request(origin+'/mcp',headers={'Accept':'application/json'},method='GET')
+    try:
+        with build_opener(NoRedirect()).open(request,timeout=5) as response:
+            response.read(1025)
+        return False
+    except HTTPError as error:
+        try:
+            if error.code!=401:return False
+            raw=error.read(1025)
+            return len(raw)<=1024 and json.loads(raw.decode('utf-8'))=={'error':'unauthorized'}
+        except (ValueError,UnicodeError,OSError):return False
+        finally:error.close()
+    except (OSError,ValueError):return False
+
+def mcp_monitor(origin):
+    while not stop.is_set():
+        available=probe_mcp(origin)
+        if stop.is_set():break
+        emit('mcp_status',value='available' if available else 'unavailable')
+        stop.wait(15)
+
 def run(config,require_vm=True):
     origin=base_url(config['origin']); key=bytes.fromhex(config['key'])
     if len(key)!=32:raise ValueError('invalid key length')
@@ -174,6 +198,7 @@ def run(config,require_vm=True):
         exec_config['public']=json.loads(public_path.read_text(encoding='utf-8'))
     adapter=config.get('network_adapter','');stats=Stats(state/'worker-history.sqlite3');stats.snapshot();stats.event('info','ورکر شروع شد؛ منتظر اتصال')
     network=threading.Thread(target=network_monitor,args=(state/'worker-history.sqlite3',adapter),daemon=True);network.start()
+    mcp=threading.Thread(target=mcp_monitor,args=(origin,),daemon=True);mcp.start()
     if exec_config['enabled']:stats.event('info','اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است')
     emit('status',value='connecting');connected=False
     try:
@@ -190,7 +215,7 @@ def run(config,require_vm=True):
                     stats.event('error','اتصال یا کار ناموفق؛ تلاش مجدد ('+status+')');emit('status',value='retrying')
                 stop.wait(10)
     finally:
-        stop.set();sample_ready.set();network.join(timeout=5)
+        stop.set();sample_ready.set();network.join(timeout=5);mcp.join(timeout=6)
         stats.event('info','ورکر متوقف شد');emit('status',value='stopped');stats.close()
 
 def main():
