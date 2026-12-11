@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Incremental validation: parse results cached by content hash, `validate_project` gains `scope=changed`, and `apply_change_set` rolls back only for the patch's own findings while reporting pre-existing unrelated breakage separately.
+
 - `inspect_ci_failure` summary now includes up to 3 parsed root causes (pytest, Kotlin/Java compile, Gradle task) with parser/confidence labels, a 3000-character budget and exact evidence offsets into the full log; unknown logs fall back to generic grouping.
 
 - Add deterministic `review_diff` (block: sensitive path, secret in added lines, unsafe path, symlink; warn: deleted/shrunk tests, workflow/lockfile/config, large/binary/executable, new TODO/FIXME, code without test change) and make `apply_change_set` check_only syntax-check the patched post-image in a temp dir without applying or executing repo code.
