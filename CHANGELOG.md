@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Auth phase C preparation (not executed): migration runbook in `docs/AUTH-MIGRATION-FA.md`, `moory oauth report` for legacy-token usage and failed-auth counts, and preservation of `MOORY_LEGACY_TOKEN_DISABLED` across Caddy reconfiguration. The legacy token stays enabled until the owner updates the server, enrolls a passkey and proves the new connections live.
+
 - Auth phase B: small OAuth 2.1 authorization server inside Moory on the same domain/port for ChatGPT and Claude connectors — Protected Resource and Authorization Server metadata, CIMD and DCR with domain/redirect allowlists, passkey owner login and consent (ChatGPT read-only by default), PKCE S256, resource/audience binding, iss, opaque hashed access tokens, rotating refresh with reuse detection, and revocation. Enrollment via `moory oauth enroll-passkey`.
 
 - Auth phase A: unified in-app agent identity with per-agent hashed tokens (scopes, allowed projects, tool profile, expiry/revoke/rotate), Bearer and x-api-key acceptance, legacy shared token mapped to a temporary legacy identity, identity-aware tool listing/call authorization and audit, failed-auth rate limiting, and a local token CLI. Caddy no longer checks the token; Moory enforces auth so identity reaches audit.
