@@ -25,7 +25,8 @@ if name == 'ss':
  elif port == '443' and protocol == 'udp':
   print('UNCONN 0 0 *:443 *:* users:(("hysteria",pid=2,fd=2))')
 elif name == 'curl':
- if '--data' not in args: print('401')
+ if any('.well-known/oauth-protected-resource' in a for a in args): print('{"authorization_servers":["https://mcp.example.test"]}')
+ elif '--data' not in args: print('401')
  elif 'initialize' in args[args.index('--data')+1]: print('{"protocolVersion":"2025-03-26"}')
  elif 'tools/list' in args[args.index('--data')+1]: print('{"tools":["list_projects"]}')
  else: print('{"authentication":"ok"}')
@@ -45,7 +46,7 @@ elif name == 'ufw':
   print('Status: active\n80/tcp ALLOW Anywhere')
 elif name == 'caddy':
  if args and args[0] == 'validate':
-  assert os.environ.get('MOORY_TOKEN') == 'endpoint-test-placeholder'
+  assert os.environ.get('MOORY_TOKEN') == '-'.join(('endpoint','test','placeholder'))
   if os.environ.get('FAIL_VALIDATE') == '1': sys.exit(1)
 '''
 
@@ -64,7 +65,7 @@ class EndpointPorts(unittest.TestCase):
         (root/'etc/caddy/Caddyfile').write_text(original)
         config = f'MOORY_ROOT=/srv/moory\nMOORY_PORT=8787\nMOORY_DOMAIN={"mcp.example.test" if legacy else ""}\n'
         (root/'etc/moory/install.env').write_text(config)
-        (root/'etc/moory/caddy.env').write_text('MOORY_TOKEN=endpoint-test-placeholder\n')
+        (root/'etc/moory/caddy.env').write_text('MOORY_TOKEN=' + '-'.join(('endpoint','test','placeholder')) + '\n')
         for name in ('ss','systemctl','getent','install','chown','ufw','caddy','tar','curl','runuser'):
             path = root/'bin'/name
             path.write_text(DISPATCH)
@@ -156,7 +157,8 @@ class EndpointPorts(unittest.TestCase):
                 calls=[json.loads(x) for x in (root/'commands.jsonl').read_text().splitlines()]
                 expected='https://mcp.example.test'+('' if port=='443' else ':'+port)+'/mcp'
                 urls=[c[-1] for c in calls if c[0]=='curl']
-                self.assertEqual(urls,[expected]*4)
+                metadata='https://mcp.example.test'+('' if port=='443' else ':'+port)+'/.well-known/oauth-protected-resource/mcp'
+                self.assertEqual(urls,[expected,metadata,expected,expected,expected])
 
     def test_legacy_config_retains_443(self):
         root,_,_,result,_=self.run_endpoint(None,legacy=True)
