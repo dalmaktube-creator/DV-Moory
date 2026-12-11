@@ -183,7 +183,8 @@ LOCAL_READ_TOOLS = frozenset({
     "list_tracked_files", "read_tracked_file", "read_tracked_files", "search_tracked_code",
     "moory_capabilities", "moory_tool_catalog", "worker_context", "prepare_change_context",
     "worker_benchmark", "validate_changes", "validate_project", "release_readiness",
-    "inspect_ci_failure", "code_outline", "server_diagnostics",
+    "inspect_ci_failure", "code_outline", "server_diagnostics", "find_symbol",
+    "find_references", "repo_map",
 })
 CORE_TOOLS = LOCAL_READ_TOOLS | frozenset({
     "sync_project", "checkout_branch", "create_branch", "apply_change_set",
@@ -370,7 +371,9 @@ mcp = CompactMCPServer(
         "worker_context detail=summary, escalate to evidence before editing, and use full only when evidence is "
         "truncated, ambiguous, contradictory, or insufficient. For code search use worker_context operation=search "
         "(detail summary/evidence/full controls context size) or search_tracked_code; both accept regex=true for "
-        "extended regular expressions, ignore_case, and path_contains. Read exact current file ranges before patching. "
+        "extended regular expressions, ignore_case, and path_contains. For symbol definitions use find_symbol, "
+        "for usages find_references (respect exact/name-only/ambiguous confidence), and repo_map with a "
+        "character budget for orientation. Read exact current file ranges before patching. "
         "Only use registered projects and approved branches. Never expose secrets, force-push, rewrite history, "
         "delete repositories, or run arbitrary shell commands. Validate changes before commit and push. "
         + OPERATION_AUTHORIZATION_GUIDANCE
@@ -1753,7 +1756,14 @@ def moory_capabilities() -> dict:
             "search_tracked_code": "flat match list without surrounding context",
             "options": "both accept regex=true (extended regular expression), ignore_case, and path_contains",
         },
+        "symbols": {
+            "find_symbol": "repo-wide definitions (Python AST exact; Kotlin/Java approximate); homonyms all returned",
+            "find_references": "Python references with exact/name-only/ambiguous confidence; never rename based on name-only/ambiguous alone",
+            "repo_map": "budgeted file/symbol map with focus ranking; orientation only, read exact ranges before editing",
+            "code_outline": "one file structure; Python exact, Kotlin/Java approximate regex",
+        },
         "rules": [
+            "Check find_references excluded counts and confidence before renaming or deleting a symbol.",
             "Read the exact latest target range before generating a patch; use read_tracked_files to batch ranges.",
             "Use returned SHA-256 identities for continued reads and guarded change sets; never ignore source-changed errors.",
             "Every bounded result must disclose truncation and available escape hatches.",
@@ -1773,16 +1783,26 @@ def moory_capabilities() -> dict:
 
 @mcp.tool()
 def code_outline(project: ProjectName, path: str, ref: str = "", offset: int = 0, limit: int = 50, expected_sha256: str = "") -> dict:
-    """Read Python class/function structure without importing code; exact source remains available separately."""
+    """Read class/function structure without importing code; Python AST is exact, Kotlin/Java approximate regex."""
     try:
-        if Path(path).suffix.lower() != ".py":
-            return _err("invalid_argument", "Only Python AST outlines are currently supported")
+        language = SYMBOL_LANGUAGES.get(Path(path).suffix.lower())
+        if language is None:
+            return _err("invalid_argument", "Only Python, Kotlin and Java outlines are supported")
         if offset < 0 or limit < 1 or limit > 200:
             return _err("invalid_argument", "Invalid outline cursor or limit")
         data, resolved, blob = _tracked_file_bytes(project, path, ref)
         digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 and expected_sha256 != digest:
             return _err("source_changed", "Source changed; restart the outline", stage="identity", sha256=digest)
+        if language != "python":
+            symbols = _parse_jvm_symbols(data.decode("utf-8", "replace"), language)["defs"]
+            selected = symbols[offset:offset + limit]
+            more = offset + len(selected) < len(symbols)
+            return {"ok": True, "path": path, "sha256": digest, "resolved_ref": resolved or None,
+                    "blob_sha": blob or None, "language": language, "approximate": True,
+                    "representation": "approximate regex outline; multiline/generic declarations may be missed; not edit evidence",
+                    "symbols": selected, "total_symbols": len(symbols), "truncated": more,
+                    "next_cursor": {"offset": offset + len(selected), "expected_sha256": digest} if more else None}
         tree = ast.parse(data.decode("utf-8"), filename=path)
         symbols = []
         def visit(node: ast.AST, parent: str = "") -> None:
@@ -1837,7 +1857,7 @@ async def server_diagnostics() -> dict:
 def moory_tool_catalog(profile: Literal["core", "git", "github", "all"] = "core") -> dict:
     """Discover compact task-oriented tool profiles without hiding the full escape hatch."""
     groups = {
-        "core": ["server_diagnostics", "code_outline", "moory_capabilities", "worker_context", "prepare_change_context", "validate_project", "apply_change_set", "commit_changes", "push_project", "inspect_ci_failure", "release_readiness"],
+        "core": ["server_diagnostics", "code_outline", "find_symbol", "find_references", "repo_map", "moory_capabilities", "worker_context", "prepare_change_context", "validate_project", "apply_change_set", "commit_changes", "push_project", "inspect_ci_failure", "release_readiness"],
         "git": ["git_status", "recent_commits", "git_diff", "list_tracked_files", "read_tracked_file", "read_tracked_files", "search_tracked_code", "sync_project", "apply_unified_patch", "validate_changes"],
         "github": ["github_health", "github_permission_diagnostics", "github_repo_summary", "github_list_issues", "github_get_issue", "github_list_pull_requests", "github_get_pull_request", "github_list_workflow_runs", "github_get_workflow_run", "github_get_actions_log", "github_list_artifacts", "github_list_releases", "github_get_release", "github_list_deployments", "github_get_deployment", "github_create_deployment", "github_create_deployment_status", "github_list_environments", "github_get_environment", "github_upsert_environment", "github_list_actions_variables", "github_upsert_actions_variable", "github_get_pages", "github_configure_pages", "github_request_pages_build"],
     }
@@ -2131,6 +2151,1317 @@ def worker_benchmark(project: ProjectName, query: str = "") -> dict:
         "output_reduction_percent": reduction,
         "tool_call_reduction_percent": round((1 - worker_calls / baseline_calls) * 100, 2),
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Phase 1b: symbol index (find_symbol / find_references / repo_map).
+# Pure helpers take file texts / parsed records; only _get_symbol_index and
+# the three tools touch git or the filesystem. Repository code is parsed
+# with ast / regex only, never imported or executed.
+# ---------------------------------------------------------------------------
+SYMBOL_LANGUAGES = {".py": "python", ".kt": "kotlin", ".kts": "kotlin", ".java": "java"}
+SYMBOL_MAX_FILE_BYTES = 1_000_000
+SYMBOL_MAX_TOTAL_BYTES = 32_000_000
+SYMBOL_MAX_FILES = 4_000
+SYMBOL_MAX_REFS_PER_FILE = 20_000
+SYMBOL_FILE_CACHE_MAX_ENTRIES = 4_096
+SYMBOL_FILE_CACHE_MAX_RECORDS = 250_000
+SYMBOL_INDEX_CACHE_MAX = 8
+_SYMBOL_GENERATED_PARTS = {"build", "generated", "node_modules", ".gradle", "__pycache__", "vendor"}
+SYMBOL_CACHE_LOCK = threading.RLock()
+# (content_key, language) -> path-independent parse record. content_key is a
+# git blob OID (dirty files: the OID their current bytes will commit as).
+_SYMBOL_FILE_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_SYMBOL_FILE_CACHE_RECORDS = 0
+# (project, resolved_ref, inventory_fingerprint) -> assembled index.
+_SYMBOL_INDEX_CACHE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+_SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SYMBOL_DOTTED_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_BUILTIN_NAMES = frozenset({"print", "len", "str", "int", "float", "bool", "list", "dict", "set",
+    "tuple", "type", "object", "super", "open", "range", "enumerate", "zip", "map", "filter",
+    "sorted", "min", "max", "sum", "abs", "isinstance", "getattr", "setattr", "hasattr",
+    "ValueError", "TypeError", "KeyError", "RuntimeError", "Exception", "id", "repr", "input"})
+
+
+def _symbol_module(path: str) -> str | None:
+    """Dotted module for a .py path; a leading src/ layout dir is dropped."""
+    parts = path.split("/")
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    if not parts:
+        return None
+    stem = parts[-1].rsplit(".", 1)[0]
+    parts = parts[:-1] if stem == "__init__" else [*parts[:-1], stem]
+    return ".".join(parts) if parts and all(_SYMBOL_NAME_RE.match(p) for p in parts) else None
+
+
+def _is_generated_path(path: str) -> bool:
+    return any(part in _SYMBOL_GENERATED_PARTS for part in path.split("/"))
+
+
+class _PySymbols(ast.NodeVisitor):
+    """One file -> {defs, imports, refs, scopes}; no path/module baked in."""
+
+    def __init__(self) -> None:
+        self.defs: list[dict[str, Any]] = []
+        self.imports: list[dict[str, Any]] = []
+        self.refs: list[dict[str, Any]] = []
+        self.scopes: dict[str, dict[str, Any]] = {"": {"kind": "module", "parent": None, "bindings": {}}}
+        self.stack: list[str] = [""]
+        self.role = ""
+        self.truncated = False
+        self._skip_name_ids: set[int] = set()      # definition/local targets
+        self._string_roles: dict[int, tuple[str, Any]] = {}  # id(Constant) -> (role, receiver)
+
+    # -- helpers ---------------------------------------------------------
+    @property
+    def scope(self) -> str:
+        return self.stack[-1]
+
+    @property
+    def scope_kind(self) -> str:
+        return self.scopes[self.scope]["kind"]
+
+    def _bind(self, name: str, binding: dict[str, Any]) -> None:
+        self.scopes[self.scope]["bindings"][name] = binding
+
+    def _ref(self, name: str, kind: str, node: ast.AST, chain: list[str] | None = None,
+             role: str = "", receiver: Any = None) -> None:
+        if len(self.refs) >= SYMBOL_MAX_REFS_PER_FILE:
+            self.truncated = True
+            return
+        ref = {"name": name, "kind": kind, "role": role or self.role, "chain": chain,
+               "line": getattr(node, "lineno", 0), "column": getattr(node, "col_offset", 0),
+               "enclosing": self.scope}
+        if receiver is not None:
+            ref["receiver"] = receiver
+        self.refs.append(ref)
+
+    @staticmethod
+    def _chain(node: ast.AST) -> list[str] | None:
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+            return parts[::-1]
+        return None
+
+    def _qual(self, name: str) -> str:
+        # Pseudo scopes (<lambda:N>/<comp:N>) do not appear in qualnames.
+        base = ".".join(p for p in self.scope.split(".") if not p.startswith("<"))
+        return f"{base}.{name}" if base else name
+
+    def _push(self, qual: str, kind: str) -> None:
+        self.scopes.setdefault(qual, {"kind": kind, "parent": self.scope, "bindings": {}})
+        self.stack.append(qual)
+
+    def _params(self, args: ast.arguments) -> None:
+        all_args = args.posonlyargs + args.args + args.kwonlyargs
+        for arg in all_args:
+            binding: dict[str, Any] = {"type": "param"}
+            chain = self._chain(arg.annotation) if arg.annotation else None
+            if chain:
+                binding["annotation_chain"] = chain
+            self._bind(arg.arg, binding)
+        for extra in (args.vararg, args.kwarg):
+            if extra:
+                self._bind(extra.arg, {"type": "param"})
+
+    def _bind_targets(self, target: ast.AST, binding: dict[str, Any]) -> None:
+        if isinstance(target, ast.Name):
+            self._skip_name_ids.add(id(target))
+            self._bind(target.id, binding)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._bind_targets(elt, binding)
+        elif isinstance(target, ast.Starred):
+            self._bind_targets(target.value, binding)
+        else:  # Attribute / Subscript target: a real reference
+            self.visit(target)
+
+    # -- definitions -----------------------------------------------------
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        qual = self._qual(node.name)
+        kind = ("async_method" if isinstance(node, ast.AsyncFunctionDef) else "method") \
+            if self.scope_kind == "class" else \
+            ("async_function" if isinstance(node, ast.AsyncFunctionDef) else "function")
+        self.defs.append({
+            "name": node.name, "qualified_name": qual, "kind": kind,
+            "start_line": min([node.lineno] + [d.lineno for d in node.decorator_list]),
+            "end_line": node.end_lineno,
+            "parameters": [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs],
+            "decorators": [ast.unparse(d)[:120] for d in node.decorator_list],
+        })
+        self._bind(node.name, {"type": "definition", "qualified_name": qual})
+        outer, self.role = self.role, "decorator"
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        self.role = "annotation"
+        for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+            if arg.annotation:
+                self.visit(arg.annotation)
+        if node.returns:
+            self.visit(node.returns)
+        self.role = outer
+        for default in [*node.args.defaults, *[d for d in node.args.kw_defaults if d]]:
+            self.visit(default)
+        self._push(qual, "function")
+        self._params(node.args)
+        for stmt in node.body:
+            self.visit(stmt)
+        self.stack.pop()
+
+    visit_FunctionDef = _visit_function
+    visit_AsyncFunctionDef = _visit_function
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        qual = self._qual(node.name)
+        self.defs.append({
+            "name": node.name, "qualified_name": qual, "kind": "class",
+            "start_line": min([node.lineno] + [d.lineno for d in node.decorator_list]),
+            "end_line": node.end_lineno,
+            "bases": [ast.unparse(b)[:120] for b in node.bases],
+            "decorators": [ast.unparse(d)[:120] for d in node.decorator_list],
+        })
+        self._bind(node.name, {"type": "definition", "qualified_name": qual})
+        outer, self.role = self.role, "decorator"
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        self.role = "base"
+        for base in node.bases:
+            self.visit(base)
+        for keyword in node.keywords:
+            self.visit(keyword.value)
+        self.role = outer
+        self._push(qual, "class")
+        for stmt in node.body:
+            self.visit(stmt)
+        self.stack.pop()
+
+    def _assign(self, targets: list[ast.AST], value: ast.AST | None, node: ast.AST) -> None:
+        # x = SomeClass(...) / x = mod.SomeClass(...): remember the class so
+        # x.method() can resolve exactly instead of name-only.
+        instance = None
+        if isinstance(value, ast.Call):
+            chain = self._chain(value.func)
+            if chain:
+                instance = {"type": "instance", "class_chain": chain, "scope": self.scope}
+        if value is not None and any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            for sub in ast.walk(value):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    self._string_roles[id(sub)] = ("__all__", None)
+        for target in targets:
+            if self.scope_kind in {"module", "class"} and isinstance(target, (ast.Name, ast.Tuple, ast.List)):
+                for name_node in [n for n in ast.walk(target) if isinstance(n, ast.Name)]:
+                    if name_node.id == "__all__":
+                        self._skip_name_ids.add(id(name_node))
+                        continue
+                    qual = self._qual(name_node.id)
+                    self.defs.append({
+                        "name": name_node.id, "qualified_name": qual,
+                        "kind": "constant" if name_node.id.isupper() else "variable",
+                        "start_line": name_node.lineno, "end_line": getattr(node, "end_lineno", name_node.lineno),
+                    })
+                    self._skip_name_ids.add(id(name_node))
+                    self._bind(name_node.id, instance or {"type": "definition", "qualified_name": qual})
+            else:
+                self._bind_targets(target, instance or {"type": "local"})
+        if value is not None:
+            self.visit(value)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._assign(node.targets, node.value, node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.annotation:
+            outer, self.role = self.role, "annotation"
+            self.visit(node.annotation)
+            self.role = outer
+        self._assign([node.target], node.value, node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if isinstance(node.target, ast.Name):
+            self._ref(node.target.id, "name", node.target, role="augassign")
+            if node.target.id == "__all__":
+                for sub in ast.walk(node.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        self._string_roles[id(sub)] = ("__all__", None)
+        else:
+            self.visit(node.target)
+        self.visit(node.value)
+
+    # -- imports ---------------------------------------------------------
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.asname:  # import a.b as c -> c means module a.b
+                local, base = alias.asname, alias.name
+            else:             # import a.b -> a means module a
+                local, base = alias.name.split(".")[0], alias.name.split(".")[0]
+            self.imports.append({"local": local, "imported": "", "module": alias.name,
+                                 "level": 0, "line": node.lineno, "enclosing": self.scope})
+            self._bind(local, {"type": "import", "base": base, "level": 0, "imported": ""})
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for alias in node.names:
+            if alias.name == "*":
+                self.imports.append({"local": "*", "imported": "*", "module": node.module or "",
+                                     "level": node.level, "line": node.lineno, "enclosing": self.scope})
+                self._bind("*", {"type": "star", "base": node.module or "", "level": node.level})
+                continue
+            local = alias.asname or alias.name
+            base = f"{node.module}.{alias.name}" if node.module else alias.name
+            self.imports.append({"local": local, "imported": alias.name, "module": node.module or "",
+                                 "level": node.level, "line": node.lineno, "enclosing": self.scope})
+            self._bind(local, {"type": "import", "base": base, "level": node.level,
+                               "imported": alias.name, "from_module": node.module or ""})
+
+    # -- scopes that bind locals -----------------------------------------
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in [*node.args.defaults, *[d for d in node.args.kw_defaults if d]]:
+            self.visit(default)
+        self._push(f"{self.scope}.<lambda:{node.lineno}>" if self.scope else f"<lambda:{node.lineno}>", "function")
+        self._params(node.args)
+        self.visit(node.body)
+        self.stack.pop()
+
+    def _comprehension(self, node: ast.AST, parts: list[ast.AST]) -> None:
+        self._push(f"{self.scope}.<comp:{node.lineno}>" if self.scope else f"<comp:{node.lineno}>", "function")
+        for part in parts:
+            self.visit(part)
+        self.stack.pop()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._comprehension(node, [*node.generators, node.elt])
+    visit_SetComp = visit_ListComp
+    visit_GeneratorExp = visit_ListComp
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._comprehension(node, [*node.generators, node.key, node.value])
+
+    def visit_comprehension(self, node: ast.comprehension) -> None:
+        self.visit(node.iter)
+        self._bind_targets(node.target, {"type": "local"})
+        for condition in node.ifs:
+            self.visit(condition)
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.iter)
+        self._bind_targets(node.target, {"type": "local"})
+        for stmt in [*node.body, *node.orelse]:
+            self.visit(stmt)
+    visit_AsyncFor = visit_For
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars:
+                self._bind_targets(item.optional_vars, {"type": "local"})
+        for stmt in node.body:
+            self.visit(stmt)
+    visit_AsyncWith = visit_With
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type:
+            self.visit(node.type)
+        if node.name:
+            self._bind(node.name, {"type": "local"})
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        self._bind_targets(node.target, {"type": "local"})
+
+    def visit_Global(self, node: ast.Global) -> None:
+        for name in node.names:
+            self._bind(name, {"type": "global"})
+            self._ref(name, "name", node, role="global")
+    visit_Nonlocal = visit_Global
+
+    def visit_MatchAs(self, node: ast.MatchAs) -> None:
+        if node.pattern:
+            self.visit(node.pattern)
+        if node.name:
+            self._bind(node.name, {"type": "local"})
+
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:
+        if node.name:
+            self._bind(node.name, {"type": "local"})
+
+    # -- references --------------------------------------------------------
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        if isinstance(func, ast.Name):
+            self._ref(func.id, "call", func)
+            if func.id in {"getattr", "setattr", "hasattr", "delattr"} and len(node.args) >= 2 \
+                    and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                receiver = self._chain(node.args[0]) or (
+                    [node.args[0].id] if isinstance(node.args[0], ast.Name) else None)
+                self._string_roles[id(node.args[1])] = (func.id, receiver)
+        elif isinstance(func, ast.Attribute) and self._chain(func):
+            chain = self._chain(func)
+            self._ref(chain[-1], "call", func, chain=chain)
+        else:
+            self.visit(func)
+        for arg in node.args:
+            self.visit(arg)
+        for keyword in node.keywords:
+            self.visit(keyword.value)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        chain = self._chain(node)
+        role = self.role or ("store" if isinstance(node.ctx, ast.Store)
+                              else "delete" if isinstance(node.ctx, ast.Del) else "")
+        if chain:
+            self._ref(chain[-1], "attribute", node, chain=chain, role=role)
+        else:
+            self.visit(node.value)
+            self._ref(node.attr, "attribute", node, role=role,
+                      receiver={"kind": type(node.value).__name__})
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if id(node) in self._skip_name_ids:
+            return
+        if isinstance(node.ctx, ast.Load):
+            self._ref(node.id, "name", node)
+        elif isinstance(node.ctx, ast.Del):
+            self._ref(node.id, "name", node, role="delete")
+        else:
+            self._ref(node.id, "name", node, role="store")
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if not isinstance(node.value, str) or len(node.value) > 200:
+            return
+        role, receiver = self._string_roles.get(id(node), ("string", None))
+        if _SYMBOL_DOTTED_RE.match(node.value):
+            parts = node.value.split(".")
+            self._ref(parts[-1], "string", node, chain=parts, role=role, receiver=receiver)
+
+
+def _parse_python_symbols(text: str) -> dict[str, Any]:
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError) as error:
+        return {"defs": [], "imports": [], "refs": [], "scopes": {},
+                "error": {"line": getattr(error, "lineno", None), "error": str(error)[:300]},
+                "truncated": False}
+    # Docstrings are prose, not string references.
+    visitor = _PySymbols()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.body and isinstance(node.body[0], ast.Expr) \
+                and isinstance(node.body[0].value, ast.Constant) \
+                and isinstance(node.body[0].value.value, str):
+            visitor._string_roles[id(node.body[0].value)] = ("docstring", None)
+    original = visitor.visit_Constant
+    def visit_constant(node: ast.Constant) -> None:
+        if visitor._string_roles.get(id(node), ("", None))[0] != "docstring":
+            original(node)
+    visitor.visit_Constant = visit_constant  # type: ignore[method-assign]
+    visitor.visit(tree)
+    return {"defs": visitor.defs, "imports": visitor.imports, "refs": visitor.refs,
+            "scopes": visitor.scopes, "error": None, "truncated": visitor.truncated}
+
+
+_JVM_TYPE_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|open|final|abstract|sealed|data|value|"
+    r"static|inner|annotation|enum|expect|actual)\s+)*"
+    r"(class|interface|object|enum\s+class|data\s+class|sealed\s+class|annotation\s+class|"
+    r"record|@interface|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_JVM_KOTLIN_FUN_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|open|final|abstract|override|suspend|"
+    r"inline|tailrec|operator|infix|external|expect|actual|static)\s+)*"
+    r"fun\s+(?:<[^>]+>\s*)?(?:[A-Za-z_][\w.<>?]*\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_JVM_KOTLIN_VAL_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|open|final|abstract|override|lateinit|"
+    r"const|static)\s+)*(val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_JVM_JAVA_METHOD_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|"
+    r"default|strictfp)\s+)+(?:<[^>]+>\s*)?"
+    r"(?:[A-Za-z_][\w.<>?,\[\] ]*?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*"
+    r"(?:throws\s+[\w.,\s]+)?[{;]\s*$")
+_JVM_JAVA_FIELD_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|final|volatile|transient)\s+)+"
+    r"[A-Za-z_][\w.<>?,\[\]]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=[^;]*)?;\s*$")
+_JVM_PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][\w.]*)")
+_JVM_NOT_METHODS = {"if", "for", "while", "switch", "catch", "return", "new", "synchronized"}
+
+
+def _parse_jvm_symbols(text: str, language: str) -> dict[str, Any]:
+    """Regex/brace-depth outline for Kotlin/Java. Approximate by design:
+    multiline signatures, generics-heavy declarations and macros are missed;
+    every symbol carries approximate=True and no references are derived."""
+    defs: list[dict[str, Any]] = []
+    package = None
+    stack: list[tuple[str, int]] = []  # (type name, brace depth at declaration)
+    depth = 0
+    in_block_comment = False
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw
+        if in_block_comment:
+            if "*/" not in line:
+                continue
+            line = line.split("*/", 1)[1]
+            in_block_comment = False
+        line = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+        line = line.split("//", 1)[0]
+        if "/*" in line:
+            head, _, tail = line.partition("/*")
+            if "*/" in tail:
+                line = head + tail.split("*/", 1)[1]
+            else:
+                line, in_block_comment = head, True
+        if package is None and (match := _JVM_PACKAGE_RE.match(line)):
+            package = match.group(1)
+        while stack and depth < stack[-1][1]:
+            stack.pop()
+        parent = ".".join(name for name, _ in stack)
+        match = _JVM_TYPE_RE.match(line)
+        if match:
+            kind_word, name = match.group(1), match.group(2)
+            kind = "interface" if "interface" in kind_word else \
+                "object" if kind_word == "object" else \
+                "typealias" if kind_word == "typealias" else "class"
+            defs.append({"name": name, "qualified_name": f"{parent}.{name}" if parent else name,
+                         "kind": kind, "start_line": number, "end_line": None, "approximate": True})
+            if "{" in line:
+                stack.append((name, depth + line.count("{") - line.count("}")))
+        else:
+            fun = _JVM_KOTLIN_FUN_RE.match(line) if language == "kotlin" else None
+            val = _JVM_KOTLIN_VAL_RE.match(line) if language == "kotlin" and not fun else None
+            method = _JVM_JAVA_METHOD_RE.match(line) if language == "java" else None
+            field = _JVM_JAVA_FIELD_RE.match(line) if language == "java" and not method else None
+            found = None
+            if fun:
+                found = (fun.group(1), "method" if parent else "function")
+            elif val:
+                found = (val.group(2), "constant" if val.group(2).isupper() else "variable")
+            elif method and method.group(1) not in _JVM_NOT_METHODS:
+                found = (method.group(1), "method" if parent else "function")
+            elif field:
+                found = (field.group(1), "constant" if field.group(1).isupper() else "variable")
+            if found:
+                name, kind = found
+                defs.append({"name": name, "qualified_name": f"{parent}.{name}" if parent else name,
+                             "kind": kind, "start_line": number, "end_line": None, "approximate": True})
+        depth += line.count("{") - line.count("}")
+        if depth < 0:
+            depth = 0
+    return {"defs": defs, "imports": [], "refs": [], "scopes": {}, "error": None,
+            "truncated": False, "package": package}
+
+
+def _parse_symbol_file(language: str, text: str) -> dict[str, Any]:
+    return _parse_python_symbols(text) if language == "python" else _parse_jvm_symbols(text, language)
+
+
+def _assemble_symbol_index(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """entries: [{path, language, content_key, record}] -> queryable index.
+    Cached records are never mutated; defs are copied and enriched here."""
+    files: dict[str, Any] = {}
+    defs: list[dict[str, Any]] = []
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    by_module_qual: dict[str, list[dict[str, Any]]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    modules: set[str] = set()
+    parse_errors: list[dict[str, Any]] = []
+    ref_name_counts: dict[str, int] = {}
+    effective_refs: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    imports_by_name: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for entry in entries:
+        path, language, record = entry["path"], entry["language"], entry["record"]
+        module = _symbol_module(path) if language == "python" else record.get("package")
+        if module:
+            modules.add(module)
+        file_defs = []
+        for raw in record["defs"]:
+            symbol = {**raw, "id": f"{path}::{raw['qualified_name']}", "path": path,
+                      "language": language, "module": module,
+                      "module_qualified_name": f"{module}.{raw['qualified_name']}" if module else None,
+                      "approximate": bool(raw.get("approximate", language != "python")),
+                      "generated": _is_generated_path(path)}
+            file_defs.append(symbol)
+            defs.append(symbol)
+            by_name.setdefault(symbol["name"], []).append(symbol)
+            if symbol["module_qualified_name"]:
+                by_module_qual.setdefault(symbol["module_qualified_name"], []).append(symbol)
+            by_id.setdefault(symbol["id"], symbol)
+        if record.get("error"):
+            parse_errors.append({"path": path, **record["error"]})
+        file = {"path": path, "language": language, "module": module,
+                "is_init": Path(path).name == "__init__.py",
+                "content_key": entry["content_key"], "record": record,
+                "defs": file_defs, "generated": _is_generated_path(path),
+                "truncated": bool(record.get("truncated"))}
+        files[path] = file
+        for imp in record["imports"]:
+            imports_by_name.setdefault(imp["imported"], []).append((file, imp))
+        for ref in record["refs"]:
+            ref_name_counts[ref["name"]] = ref_name_counts.get(ref["name"], 0) + 1
+            effective = ref["name"]
+            if language == "python" and not ref.get("chain"):
+                # from a import helper as h; h() must be found under "helper".
+                binding, _ = _lookup_binding(file, ref["enclosing"], ref["name"])
+                if binding and binding["type"] == "import" and binding.get("imported"):
+                    effective = binding["imported"]
+            effective_refs.setdefault(effective, []).append((file, ref))
+    return {"files": files, "defs": defs, "by_name": by_name,
+            "by_module_qual": by_module_qual, "by_id": by_id, "modules": modules,
+            "parse_errors": parse_errors, "ref_name_counts": ref_name_counts,
+            "effective_refs": effective_refs, "imports_by_name": imports_by_name}
+
+
+def _index_from_texts(texts: dict[str, str], cache: OrderedDict | None = None) -> tuple[dict[str, Any], dict[str, int]]:
+    """Pure entry point (tests, prototypes): {path: text} -> (index, stats).
+    Pass the same cache dict across calls to observe hit/invalidation."""
+    entries, hits, misses = [], 0, 0
+    for path in sorted(texts):
+        language = SYMBOL_LANGUAGES.get(Path(path).suffix.lower())
+        if language is None or is_sensitive_path(path):
+            continue
+        key = ("wt:" + hashlib.sha256(texts[path].encode("utf-8")).hexdigest(), language)
+        if cache is not None and key in cache:
+            record, hits = cache[key], hits + 1
+            cache.move_to_end(key)
+        else:
+            record, misses = _parse_symbol_file(language, texts[path]), misses + 1
+            if cache is not None:
+                cache[key] = record
+        entries.append({"path": path, "language": language, "content_key": key[0], "record": record})
+    return _assemble_symbol_index(entries), {"cache_hits": hits, "cache_misses": misses}
+
+
+def _resolve_import_base(file: dict[str, Any], base: str, level: int) -> str | None:
+    """Absolute dotted name an import binding stands for, or None if the
+    relative import escapes the known package."""
+    if not level:
+        return base or None
+    module = file.get("module")
+    if not module:
+        return None
+    package = module if file.get("is_init") else module.rpartition(".")[0]
+    parts = package.split(".") if package else []
+    if level - 1 > len(parts):
+        return None
+    parts = parts[:len(parts) - (level - 1)] if level > 1 else parts
+    if base:
+        parts = [*parts, *base.split(".")]
+    return ".".join(parts) or None
+
+
+def _lookup_binding(file: dict[str, Any], enclosing: str, name: str) -> tuple[dict[str, Any] | None, bool]:
+    """(binding, star_import_seen) walking scopes outward. Class scopes are
+    visible only to code directly in the class body, matching Python."""
+    scopes = file["record"]["scopes"]
+    star = False
+    scope, first = enclosing, True
+    while scope is not None and scope in scopes:
+        info = scopes[scope]
+        if first or info["kind"] != "class":
+            if name in info["bindings"]:
+                return info["bindings"][name], star
+            if "*" in info["bindings"]:
+                star = True
+        first = False
+        scope = info["parent"]
+    return None, star
+
+
+def _enclosing_class(file: dict[str, Any], enclosing: str) -> str | None:
+    scopes = file["record"]["scopes"]
+    scope = enclosing
+    while scope is not None and scope in scopes:
+        if scopes[scope]["kind"] == "class":
+            return scope
+        scope = scopes[scope]["parent"]
+    return None
+
+
+def _exact(index: dict[str, Any], module_qual: str) -> dict[str, Any] | None:
+    found = index["by_module_qual"].get(module_qual) or []
+    return found[0] if found else None
+
+
+def _resolve_class_chain(index: dict[str, Any], file: dict[str, Any],
+                         chain: list[str], scope: str) -> str | None:
+    """Module-qualified class name for Service / mod.Service, or None."""
+    binding, _ = _lookup_binding(file, scope, chain[0])
+    if binding and binding["type"] == "import":
+        base = _resolve_import_base(file, binding["base"], binding["level"])
+        return ".".join([base, *chain[1:]]) if base else None
+    if binding and binding["type"] == "definition" and file.get("module"):
+        return ".".join([file["module"], binding["qualified_name"], *chain[1:]])
+    if len(chain) == 1:
+        for symbol in file["defs"]:
+            if symbol["name"] == chain[0] and symbol["kind"] == "class" and file.get("module"):
+                return f"{file['module']}.{symbol['qualified_name']}"
+    return None
+
+
+def _resolve_ref(index: dict[str, Any], file: dict[str, Any], ref: dict[str, Any]) -> dict[str, Any]:
+    """Classify one reference: {confidence, target_id, reason} where
+    confidence is exact | name-only | ambiguous | excluded. Excluded means
+    provably bound elsewhere (local shadow, external import, other def);
+    exact target_id may still point at a def the caller did not ask for."""
+    name, chain = ref["name"], ref.get("chain")
+    candidates = index["by_name"].get(name, [])
+
+    def by_count(reason: str) -> dict[str, Any]:
+        if not candidates:
+            return {"confidence": "excluded", "target_id": None, "reason": "no_definition"}
+        return {"confidence": "name-only" if len(candidates) == 1 else "ambiguous",
+                "target_id": candidates[0]["id"] if len(candidates) == 1 else None, "reason": reason}
+
+    def from_base(base: str | None, middle: list[str], external_reason: str) -> dict[str, Any]:
+        if base is None:
+            return {"confidence": "ambiguous", "target_id": None, "reason": "unresolved_relative_import"}
+        qual = ".".join([base, *middle, name])
+        target = _exact(index, qual)
+        if target:
+            return {"confidence": "exact", "target_id": target["id"], "reason": "qualified_import"}
+        root_module = base.split(".")[0]
+        if base in index["modules"] or any(m == base or m.startswith(base + ".") for m in index["modules"]) \
+                or root_module in {m.split(".")[0] for m in index["modules"]} and base.rpartition(".")[0] in index["modules"]:
+            return {"confidence": "ambiguous", "target_id": None, "reason": "repo_module_attribute_unresolved"}
+        return {"confidence": "excluded", "target_id": None, "reason": external_reason}
+
+    if ref["kind"] == "string":
+        if ref.get("role") == "__all__" and not ref["enclosing"]:
+            for symbol in file["defs"]:
+                if symbol["name"] == name and "." not in symbol["qualified_name"]:
+                    return {"confidence": "exact", "target_id": symbol["id"], "reason": "dunder_all"}
+            return {"confidence": "ambiguous", "target_id": None, "reason": "dunder_all_unresolved"}
+        receiver = ref.get("receiver")
+        if ref.get("role") in {"getattr", "setattr", "hasattr", "delattr"} and receiver:
+            binding, _ = _lookup_binding(file, ref["enclosing"], receiver[0])
+            if binding and binding["type"] == "import":
+                return from_base(_resolve_import_base(file, binding["base"], binding["level"]),
+                                 receiver[1:], "external_getattr")
+            if binding and binding["type"] == "definition":
+                qual = ".".join([binding["qualified_name"], *receiver[1:], name])
+                for symbol in file["defs"]:
+                    if symbol["qualified_name"] == qual:
+                        return {"confidence": "exact", "target_id": symbol["id"], "reason": "getattr_on_definition"}
+        result = by_count("string_literal")
+        if result["confidence"] == "name-only":
+            result["confidence"] = "ambiguous"  # a bare string never proves identity
+            result["target_id"] = None
+        return result
+
+    if chain and len(chain) > 1:  # attribute / method call a.b.name
+        root, middle = chain[0], chain[1:-1]
+        if root in {"self", "cls"}:
+            class_qual = _enclosing_class(file, ref["enclosing"])
+            if class_qual:
+                qual = ".".join([class_qual, *middle, name])
+                for symbol in file["defs"]:
+                    if symbol["qualified_name"] == qual:
+                        return {"confidence": "exact", "target_id": symbol["id"], "reason": "self_attribute"}
+            return by_count("self_attribute_inherited_or_dynamic")
+        binding, _ = _lookup_binding(file, ref["enclosing"], root)
+        if binding is None:
+            target = _exact(index, ".".join(chain))
+            if target:
+                return {"confidence": "name-only", "target_id": target["id"],
+                        "reason": "unbound_qualified_name_matches_module"}
+            return by_count("unbound_receiver")
+        if binding["type"] == "import":
+            return from_base(_resolve_import_base(file, binding["base"], binding["level"]),
+                             middle, "external_import")
+        if binding["type"] == "definition":
+            qual = ".".join([binding["qualified_name"], *middle, name])
+            for symbol in file["defs"]:
+                if symbol["qualified_name"] == qual:
+                    return {"confidence": "exact", "target_id": symbol["id"], "reason": "definition_attribute"}
+            return {"confidence": "ambiguous", "target_id": None, "reason": "definition_attribute_unresolved"}
+        class_chain = binding.get("class_chain") or binding.get("annotation_chain")
+        if class_chain and not middle:
+            resolved = _resolve_class_chain(index, file, class_chain,
+                                            binding.get("scope", ref["enclosing"]))
+            if resolved:
+                target = _exact(index, f"{resolved}.{name}")
+                if target:
+                    return {"confidence": "exact", "target_id": target["id"],
+                            "reason": "instance_attribute"}
+                return {"confidence": "ambiguous", "target_id": None,
+                        "reason": "instance_attribute_unresolved"}
+        return by_count("unknown_receiver_type")  # local/param object: obj.name()
+
+    # Bare name / call.
+    binding, star = _lookup_binding(file, ref["enclosing"], name)
+    if binding is not None and binding["type"] == "global":
+        binding = file["record"]["scopes"].get("", {}).get("bindings", {}).get(name)
+        if binding is not None and binding["type"] == "global":
+            binding = None
+    if binding is not None:
+        if binding["type"] in {"local", "param", "instance"}:
+            return {"confidence": "excluded", "target_id": None, "reason": "local_shadow"}
+        if binding["type"] == "definition":
+            for symbol in file["defs"]:
+                if symbol["qualified_name"] == binding["qualified_name"]:
+                    return {"confidence": "exact", "target_id": symbol["id"], "reason": "same_scope_definition"}
+            return {"confidence": "ambiguous", "target_id": None, "reason": "definition_not_indexed"}
+        if binding["type"] == "import":
+            if not binding.get("imported"):  # bare use of an imported module name
+                return {"confidence": "excluded", "target_id": None, "reason": "module_name"}
+            base = _resolve_import_base(file, binding["base"], binding["level"])
+            target = _exact(index, base) if base else None
+            if target:
+                return {"confidence": "exact", "target_id": target["id"], "reason": "import_alias"}
+            return from_base(base.rpartition(".")[0] if base else None, [], "external_import") \
+                if base else {"confidence": "ambiguous", "target_id": None, "reason": "unresolved_relative_import"}
+    for symbol in file["defs"]:  # module-level def in the same file
+        if symbol["name"] == name and "." not in symbol["qualified_name"]:
+            return {"confidence": "exact", "target_id": symbol["id"], "reason": "same_module_definition"}
+    if star:
+        return {"confidence": "ambiguous", "target_id": None, "reason": "star_import"}
+    if name in _BUILTIN_NAMES and candidates:
+        return {"confidence": "ambiguous", "target_id": None, "reason": "builtin_name"}
+    return by_count("unbound_name")
+
+
+def _select_targets(index: dict[str, Any], symbol: str) -> list[dict[str, Any]]:
+    """symbol grammar: 'name' | 'dotted.qualname' (suffix match) | 'path::qualname'."""
+    if "::" in symbol:
+        path, _, qual = symbol.partition("::")
+        return [d for d in index["defs"] if d["path"] == path and d["qualified_name"] == qual]
+    if "." in symbol:
+        return [d for d in index["defs"]
+                if d["qualified_name"] == symbol or d["qualified_name"].endswith("." + symbol)
+                or (d["module_qualified_name"] or "").endswith("." + symbol)]
+    return list(index["by_name"].get(symbol, []))
+
+
+def _find_symbol_in_index(index: dict[str, Any], name: str, kind: str = "any",
+                          match: str = "exact", language: str = "any",
+                          limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    if "::" in name or "." in name:
+        found = _select_targets(index, name)
+    elif match == "prefix":
+        found = [d for d in index["defs"] if d["name"].startswith(name)]
+    else:
+        found = list(index["by_name"].get(name, []))
+    if kind != "any":
+        found = [d for d in found if d["kind"] == kind]
+    if language != "any":
+        found = [d for d in found if d["language"] == language]
+    found.sort(key=lambda d: (d["generated"], d["path"], d["start_line"]))
+    page = found[offset:offset + limit]
+    return {"symbols": page, "total": len(found), "truncated": offset + len(page) < len(found),
+            "ambiguous": len(found) > 1 and match == "exact"}
+
+
+def _find_references_in_index(index: dict[str, Any], symbol: str, limit: int = 100,
+                              offset: int = 0, include_definitions: bool = True,
+                              include_string_refs: bool = True) -> dict[str, Any]:
+    targets = _select_targets(index, symbol)
+    if not targets:
+        return {"targets": [], "references": [], "total": 0, "truncated": False,
+                "counts": {}, "excluded": {}}
+    target_ids = {d["id"] for d in targets}
+    name = targets[0]["name"]
+    references: list[dict[str, Any]] = []
+    excluded: dict[str, int] = {}
+
+    def consider(file: dict[str, Any], ref: dict[str, Any], resolved: dict[str, Any]) -> None:
+        confidence = resolved["confidence"]
+        if confidence == "excluded" or (resolved["target_id"] and resolved["target_id"] not in target_ids
+                                        and confidence == "exact"):
+            reason = resolved["reason"] if confidence == "excluded" else "bound_to_other_definition"
+            excluded[reason] = excluded.get(reason, 0) + 1
+            return
+        if confidence in {"name-only", "ambiguous"} and not (
+                {d["id"] for d in index["by_name"].get(name, [])} & target_ids):
+            excluded["bound_to_other_definition"] = excluded.get("bound_to_other_definition", 0) + 1
+            return
+        references.append({
+            "path": file["path"], "line": ref["line"], "column": ref.get("column", 0),
+            "kind": ref["kind"], "role": ref.get("role", ""), "enclosing": ref.get("enclosing", ""),
+            "chain": ".".join(ref["chain"]) if ref.get("chain") else None,
+            "confidence": confidence, "reason": resolved["reason"],
+            "target_id": resolved["target_id"] if resolved["target_id"] in target_ids else None,
+            "candidate_ids": sorted(target_ids)[:20] if confidence != "exact" else [],
+            "language": file["language"],
+        })
+
+    if include_definitions:
+        for target in targets:
+            references.append({"path": target["path"], "line": target["start_line"], "column": 0,
+                               "kind": "definition", "role": target["kind"], "enclosing": "",
+                               "chain": target["qualified_name"], "confidence": "exact",
+                               "reason": "definition", "target_id": target["id"],
+                               "candidate_ids": [], "language": target["language"]})
+    for file, imp in index["imports_by_name"].get(name, []):
+        if True:
+                base = _resolve_import_base(file, f"{imp['module']}.{name}" if imp["module"] else name,
+                                            imp["level"])
+                target = _exact(index, base) if base else None
+                if target:
+                    resolved = {"confidence": "exact", "target_id": target["id"], "reason": "import"}
+                elif base and (base.rpartition(".")[0] in index["modules"] or imp["level"]):
+                    resolved = {"confidence": "ambiguous", "target_id": None, "reason": "import_unresolved_in_repo"}
+                else:
+                    resolved = {"confidence": "excluded", "target_id": None, "reason": "external_import"}
+                consider(file, {"line": imp["line"], "kind": "import", "role": "from_import",
+                                "enclosing": imp["enclosing"], "chain": None}, resolved)
+    for file, imp in index["imports_by_name"].get("*", []):
+        base = _resolve_import_base(file, imp["module"], imp["level"])
+        if base and any(d["module"] == base and "." not in d["qualified_name"]
+                        and not d["name"].startswith("_") for d in targets):
+            consider(file, {"line": imp["line"], "kind": "import", "role": "star_import",
+                            "enclosing": imp["enclosing"], "chain": None},
+                     {"confidence": "ambiguous", "target_id": None, "reason": "star_import"})
+    for file, ref in index["effective_refs"].get(name, []):
+        if ref["kind"] == "string" and not include_string_refs:
+            continue
+        consider(file, ref, _resolve_ref(index, file, ref))
+    order = {"exact": 0, "name-only": 1, "ambiguous": 2}
+    references.sort(key=lambda r: (order[r["confidence"]], r["path"], r["line"], r["column"]))
+    counts: dict[str, int] = {}
+    for ref in references:
+        counts[ref["confidence"]] = counts.get(ref["confidence"], 0) + 1
+        counts[ref["kind"]] = counts.get(ref["kind"], 0) + 1
+    page = references[offset:offset + limit]
+    jvm_targets = sorted({d["language"] for d in targets if d["language"] != "python"})
+    return {"targets": targets, "references": page, "total": len(references),
+            "truncated": offset + len(page) < len(references), "counts": counts,
+            "excluded": excluded, "unsupported_languages": jvm_targets}
+
+
+def _render_repo_map(index: dict[str, Any], focus: str = "", maximum_chars: int = 6_000) -> dict[str, Any]:
+    """Budgeted text map (characters, not model tokens). Generated/vendor
+    files are excluded; focus terms boost path and symbol matches."""
+    budget = max(500, min(maximum_chars, 20_000))
+    terms = [t for t in re.split(r"[^A-Za-z0-9_./-]+", focus.lower()) if t]
+    focus_is_test = any("test" in t for t in terms)
+    scored: list[tuple[int, str, dict[str, Any]]] = []
+    excluded_generated = 0
+    for file in index["files"].values():
+        if file["generated"]:
+            excluded_generated += 1
+            continue
+        path_lower = file["path"].lower()
+        score = 0
+        for term in terms:
+            if term in path_lower:
+                score += 40
+            score += 25 * sum(1 for d in file["defs"] if term in d["name"].lower())
+            if any(term in r["name"].lower() for r in file["record"]["refs"]) or \
+                    any(term in i["imported"].lower() for i in file["record"]["imports"]):
+                score += 15
+        inbound = sum(min(index["ref_name_counts"].get(d["name"], 0), 20) for d in file["defs"])
+        score += min(inbound, 30) + min(len(file["defs"]), 20)
+        if Path(file["path"]).name.lower() in {"main.py", "__main__.py", "manage.py", "mainactivity.kt"}:
+            score += 15
+        if not focus_is_test and ("test" in path_lower or path_lower.startswith("tests/")):
+            score -= 25
+        scored.append((-score, file["path"], file))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    lines: list[str] = []
+    used = 0
+    included = 0
+    for _, _, file in scored:
+        shown = [d for d in file["defs"] if d["kind"] != "variable"]
+        header = f"{file['path']} ({file['language']}, {len(shown)} symbols)"
+        symbols = sorted(shown, key=lambda d: d["start_line"])[:12]
+        block = [header] + [f"  {d['kind']} {d['qualified_name']}:{d['start_line']}"
+                            + (" ~" if d["approximate"] else "") for d in symbols]
+        if len(shown) > len(symbols):
+            block.append(f"  ... {len(shown) - len(symbols)} more")
+        block_text = "\n".join(block)
+        if used + len(block_text) + 1 > budget:
+            if included == 0:  # always emit something within budget
+                block_text = block_text[:budget]
+                lines.append(block_text)
+                used = len(block_text)
+                included = 1
+            continue
+        lines.append(block_text)
+        used += len(block_text) + 1
+        included += 1
+    text = "\n".join(lines)[:budget]
+    return {"map": text, "characters": len(text), "maximum_chars": budget,
+            "files_included": included, "files_total": len(scored),
+            "excluded_generated_files": excluded_generated,
+            "truncated": included < len(scored), "focus": focus,
+            "legend": "~ = approximate (regex outline, Kotlin/Java)"}
+
+
+def _attach_ref_context(references: list[dict[str, Any]], texts: dict[str, str],
+                        detail: str) -> None:
+    """Add masked preview/context in place. texts: {path: masked source}.
+    summary = none, evidence = match line, full = +/-3 lines (bounded)."""
+    if detail == "summary":
+        return
+    radius = 0 if detail == "evidence" else 3
+    for ref in references:
+        text = texts.get(ref["path"])
+        if text is None:
+            ref["preview_unavailable"] = True
+            continue
+        lines = text.splitlines()
+        number = ref["line"]
+        if not 1 <= number <= len(lines):
+            ref["preview_unavailable"] = True
+            continue
+        ref["preview"] = lines[number - 1][:500]
+        if radius:
+            start, end = max(1, number - radius), min(len(lines), number + radius)
+            ref["context_start"], ref["context_end"] = start, end
+            ref["context"] = "\n".join(lines[start - 1:end])[:4_000]
+
+
+def _git_blob_key(data: bytes, oid_length: int = 40) -> str:
+    """Blob OID the content will have once committed, so a dirty file and
+    its later committed form share one cache entry."""
+    digest = hashlib.sha256() if oid_length == 64 else hashlib.sha1()
+    digest.update(f"blob {len(data)}\0".encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
+def _symbol_inventory(project: ProjectName, resolved_ref: str) -> dict[str, Any]:
+    """One git call for a ref (ls-tree -r -l -z: mode type oid size<TAB>path),
+    two for the working tree (ls-files -s -z + status --porcelain -z).
+    Returns {entries, fingerprint, skipped} or {error}. Dirty tracked files
+    are keyed by content hash; clean files by their index blob OID."""
+    skipped = {"sensitive": 0, "symlink_or_submodule": 0, "too_large": 0, "deleted": 0, "unsupported": 0}
+    entries: list[dict[str, Any]] = []
+
+    def accept(path: str, mode: str, oid: str, size: int | None) -> None:
+        language = SYMBOL_LANGUAGES.get(Path(path).suffix.lower())
+        if language is None:
+            skipped["unsupported"] += 1
+            return
+        if not path or Path(path).is_absolute() or ".." in Path(path).parts or ".git" in Path(path).parts:
+            skipped["unsupported"] += 1
+            return
+        if is_sensitive_path(path):
+            skipped["sensitive"] += 1
+            return
+        if mode == "120000" or not re.fullmatch(r"[0-9a-f]{40,64}", oid or ""):
+            skipped["symlink_or_submodule"] += 1
+            return
+        if size is not None and size > SYMBOL_MAX_FILE_BYTES:
+            skipped["too_large"] += 1
+            return
+        entries.append({"path": path, "mode": mode, "oid": oid, "size": size,
+                        "language": language, "content_key": oid, "dirty": False})
+
+    if resolved_ref:
+        result = run_git(project, ["ls-tree", "-r", "-l", "-z", resolved_ref],
+                         output_limit=4_000_000)
+        if not result.get("ok"):
+            return {"error": result.get("error") or "Could not list tree"}
+        if result.get("truncated"):
+            return {"error": "Tracked-file inventory is incomplete", "truncated": True}
+        for record in result["output"].split("\x00"):
+            if not record or "\t" not in record:
+                continue
+            meta, path = record.split("\t", 1)
+            fields = meta.split()
+            if len(fields) != 4 or fields[1] != "blob":
+                skipped["symlink_or_submodule"] += 1
+                continue
+            accept(path, fields[0], fields[2],
+                   int(fields[3]) if fields[3].isdigit() else None)
+    else:
+        listed = run_git(project, ["ls-files", "-s", "-z"], output_limit=4_000_000)
+        if not listed.get("ok"):
+            return {"error": listed.get("error") or "Could not list tracked files"}
+        if listed.get("truncated"):
+            return {"error": "Tracked-file inventory is incomplete", "truncated": True}
+        status = run_git(project, ["status", "--porcelain=v1", "-z", "--untracked-files=no"],
+                         output_limit=4_000_000)
+        if not status.get("ok"):
+            return {"error": status.get("error") or "Could not read status"}
+        dirty: set[str] = set()
+        deleted: set[str] = set()
+        fields = [f for f in status["output"].split("\x00") if f]
+        index = 0
+        while index < len(fields):
+            record = fields[index]
+            index += 1
+            if len(record) < 4:
+                continue
+            code, path = record[:2], record[3:]
+            if "R" in code or "C" in code:
+                index += 1  # -z rename/copy: next field is the original path
+            if "D" in code:
+                deleted.add(path)
+            elif code.strip():
+                dirty.add(path)
+        for record in listed["output"].split("\x00"):
+            if not record or "\t" not in record:
+                continue
+            meta, path = record.split("\t", 1)
+            parts = meta.split()
+            if len(parts) != 3:
+                continue
+            if path in deleted:
+                skipped["deleted"] += 1
+                continue
+            accept(path, parts[0], parts[1], None)
+            if entries and entries[-1]["path"] == path and path in dirty:
+                entries[-1]["dirty"] = True
+    if len(entries) > SYMBOL_MAX_FILES:
+        return {"error": f"Too many source files to index ({len(entries)} > {SYMBOL_MAX_FILES})",
+                "truncated": True}
+    entries.sort(key=lambda e: e["path"])
+    return {"entries": entries, "skipped": skipped}
+
+
+def _symbol_worktree_bytes(project: ProjectName, path: str) -> bytes:
+    config = PROJECTS.get(project)
+    if config is None:
+        raise ValueError("Unknown project")
+    root = config["path"].resolve()
+    candidate = root / path
+    if any(part.is_symlink() for part in [candidate, *candidate.parents]
+           if part != root and root in part.parents):
+        raise ValueError("Symbolic links are not readable")
+    candidate = candidate.resolve()
+    if root not in candidate.parents or not candidate.is_file():
+        raise ValueError("File is not tracked or does not exist")
+    if candidate.stat().st_size > SYMBOL_MAX_FILE_BYTES:
+        raise ValueError("File is too large")
+    data = candidate.read_bytes()
+    if len(data) > SYMBOL_MAX_FILE_BYTES:
+        raise ValueError("File is too large")
+    return data
+
+
+def _symbol_blob_bytes(project: ProjectName, oids: list[str]) -> dict[str, bytes]:
+    """Batch-read verified blob OIDs from ls-tree (never caller paths) with
+    one `git cat-file --batch` process; raw blobs, no filters/hooks."""
+    config = PROJECTS.get(project)
+    if config is None:
+        raise ValueError("Unknown project")
+    if any(not re.fullmatch(r"[0-9a-f]{40,64}", oid) for oid in oids):
+        raise ValueError("Invalid blob id")
+    result = subprocess.run(
+        ["git", "-C", str(config["path"]), "cat-file", "--batch"],
+        input=("\n".join(oids) + "\n").encode(), stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30, check=False, shell=False,
+        env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+             "HOME": str(ROOT), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+             "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "0"})
+    if result.returncode:
+        raise ValueError("Blob batch read failed")
+    out, blobs, position = result.stdout, {}, 0
+    for oid in oids:
+        newline = out.index(b"\n", position)
+        header = out[position:newline].decode("ascii", "replace").split()
+        if len(header) != 3 or header[0] != oid or header[1] != "blob" or not header[2].isdigit():
+            raise ValueError("Unexpected cat-file output")
+        size = int(header[2])
+        start = newline + 1
+        blobs[oid] = out[start:start + size]
+        if len(blobs[oid]) != size:
+            raise ValueError("Truncated blob")
+        position = start + size + 1  # trailing newline after each blob
+    return blobs
+
+
+def _symbol_cache_put(key: tuple[str, str], record: dict[str, Any]) -> None:
+    global _SYMBOL_FILE_CACHE_RECORDS
+    records = len(record["defs"]) + len(record["refs"]) + len(record["imports"])
+    old = _SYMBOL_FILE_CACHE.pop(key, None)
+    if old is not None:
+        _SYMBOL_FILE_CACHE_RECORDS -= len(old["defs"]) + len(old["refs"]) + len(old["imports"])
+    _SYMBOL_FILE_CACHE[key] = record
+    _SYMBOL_FILE_CACHE_RECORDS += records
+    while len(_SYMBOL_FILE_CACHE) > SYMBOL_FILE_CACHE_MAX_ENTRIES \
+            or _SYMBOL_FILE_CACHE_RECORDS > SYMBOL_FILE_CACHE_MAX_RECORDS:
+        _, evicted = _SYMBOL_FILE_CACHE.popitem(last=False)
+        _SYMBOL_FILE_CACHE_RECORDS -= len(evicted["defs"]) + len(evicted["refs"]) + len(evicted["imports"])
+
+
+def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
+    """{index, meta} or {error,...}. Working-tree builds re-check the
+    inventory fingerprint once, so a concurrent edit cannot silently mix
+    two snapshots; a resolved ref is immutable and needs no re-check."""
+    if PROJECTS.get(project) is None:
+        return {"error": "Unknown project", "error_code": "unknown_project"}
+    ref_ok, resolved_ref = resolve_read_ref(project, ref)
+    if not ref_ok:
+        return {"error": resolved_ref, "error_code": "unknown_ref"}
+    for _attempt in range(2):
+        inventory = _symbol_inventory(project, resolved_ref)
+        if "error" in inventory:
+            return {"error": inventory["error"], "error_code": "inventory_incomplete",
+                    "truncated": bool(inventory.get("truncated"))}
+        entries = inventory["entries"]
+        # Dirty files: hash current bytes now; the hash is the cache key.
+        dirty_bytes: dict[str, bytes] = {}
+        try:
+            for entry in entries:
+                if entry["dirty"]:
+                    data = _symbol_worktree_bytes(project, entry["path"])
+                    dirty_bytes[entry["path"]] = data
+                    entry["content_key"] = _git_blob_key(data, len(entry["oid"]))
+                    entry["size"] = len(data)
+        except (ValueError, OSError) as error:
+            return {"error": redact_github_text(str(error))[:500], "error_code": "source_unavailable"}
+        fingerprint = hashlib.sha256("\n".join(
+            f"{e['path']}\t{e['mode']}\t{e['content_key']}" for e in entries).encode()).hexdigest()
+        cache_key = (project, resolved_ref, fingerprint)
+        with SYMBOL_CACHE_LOCK:
+            cached = _SYMBOL_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                _SYMBOL_INDEX_CACHE.move_to_end(cache_key)
+        meta = {"resolved_ref": resolved_ref or None, "scope": "ref" if resolved_ref else "working_tree_tracked",
+                "index_fingerprint": fingerprint, "files_indexed": len(entries),
+                "skipped": inventory["skipped"]}
+        if cached is not None:
+            return {"index": cached, "meta": {**meta, "cache": {"index_hit": True,
+                    "file_hits": len(entries), "file_misses": 0}}}
+        total_bytes = sum(e["size"] or 0 for e in entries)
+        if resolved_ref and total_bytes > SYMBOL_MAX_TOTAL_BYTES:
+            return {"error": "Source tree too large to index", "error_code": "index_too_large",
+                    "truncated": True}
+        with SYMBOL_CACHE_LOCK:
+            misses = [e for e in entries
+                      if (e["content_key"], e["language"]) not in _SYMBOL_FILE_CACHE]
+            hits = len(entries) - len(misses)
+            for entry in entries:
+                key = (entry["content_key"], entry["language"])
+                if key in _SYMBOL_FILE_CACHE:
+                    _SYMBOL_FILE_CACHE.move_to_end(key)
+        try:
+            blob_bytes: dict[str, bytes] = {}
+            if resolved_ref and misses:
+                blob_bytes = _symbol_blob_bytes(project, [e["oid"] for e in misses])
+            parsed: dict[str, dict[str, Any]] = {}
+            fetched_bytes = 0
+            for entry in misses:
+                if resolved_ref:
+                    data = blob_bytes[entry["oid"]]
+                elif entry["path"] in dirty_bytes:
+                    data = dirty_bytes[entry["path"]]
+                else:
+                    data = _symbol_worktree_bytes(project, entry["path"])
+                fetched_bytes += len(data)
+                if fetched_bytes > SYMBOL_MAX_TOTAL_BYTES:
+                    return {"error": "Source tree too large to index",
+                            "error_code": "index_too_large", "truncated": True}
+                parsed[entry["path"]] = _parse_symbol_file(
+                    entry["language"], data.decode("utf-8", "replace"))
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            return {"error": redact_github_text(str(error))[:500], "error_code": "source_unavailable"}
+        with SYMBOL_CACHE_LOCK:
+            for entry in misses:
+                _symbol_cache_put((entry["content_key"], entry["language"]), parsed[entry["path"]])
+            for entry in entries:
+                entry["record"] = _SYMBOL_FILE_CACHE[(entry["content_key"], entry["language"])]
+            index = _assemble_symbol_index(entries)
+            _SYMBOL_INDEX_CACHE[cache_key] = index
+            while len(_SYMBOL_INDEX_CACHE) > SYMBOL_INDEX_CACHE_MAX:
+                _SYMBOL_INDEX_CACHE.popitem(last=False)
+        if resolved_ref:
+            return {"index": index, "meta": {**meta, "cache": {"index_hit": False,
+                    "file_hits": hits, "file_misses": len(misses)}}}
+        # Working tree: confirm nothing changed while we read it.
+        check = _symbol_inventory(project, "")
+        if "error" not in check:
+            check_entries = check["entries"]
+            try:
+                for entry in check_entries:
+                    if entry["dirty"]:
+                        entry["content_key"] = _git_blob_key(
+                            _symbol_worktree_bytes(project, entry["path"]), len(entry["oid"]))
+            except (ValueError, OSError):
+                check_entries = []
+            check_fingerprint = hashlib.sha256("\n".join(
+                f"{e['path']}\t{e['mode']}\t{e['content_key']}" for e in check_entries).encode()).hexdigest()
+            if check_fingerprint == fingerprint:
+                return {"index": index, "meta": {**meta, "cache": {"index_hit": False,
+                        "file_hits": hits, "file_misses": len(misses)}}}
+        with SYMBOL_CACHE_LOCK:
+            _SYMBOL_INDEX_CACHE.pop(cache_key, None)
+    return {"error": "Working tree changed during indexing; retry",
+            "error_code": "source_changed", "retryable": True}
+
+
+_SYMBOL_KINDS = {"any", "class", "interface", "object", "typealias", "function", "async_function",
+                 "method", "async_method", "variable", "constant"}
+
+
+@mcp.tool()
+def find_symbol(project: ProjectName, name: str, kind: str = "any", match: str = "exact",
+                language: str = "any", ref: str = "", limit: int = 50, offset: int = 0) -> dict:
+    """Find symbol definitions repo-wide (Python AST exact; Kotlin/Java regex
+    approximate, marked ~). Use before editing/renaming to locate every
+    homonym; use search_tracked_code for text, code_outline for one file.
+    name may be bare, dotted-qualified, or path::qualified. Read-only."""
+    if not name or len(name) > 300 or kind not in _SYMBOL_KINDS or match not in {"exact", "prefix"} \
+            or language not in {"any", "python", "kotlin", "java"} or offset < 0:
+        return {"ok": False, "error": "Invalid symbol query", "error_code": "invalid_argument"}
+    built = _get_symbol_index(project, ref)
+    if "error" in built:
+        return {"ok": False, **{k: v for k, v in built.items() if k != "index"}}
+    result = _find_symbol_in_index(built["index"], name, kind, match, language,
+                                   max(1, min(limit, 200)), offset)
+    return {"ok": True, "project": project, "query": name, **built["meta"], **result,
+            "parse_errors": built["index"]["parse_errors"][:20],
+            "index_complete": not built["index"]["parse_errors"] and not built["meta"]["skipped"]["too_large"],
+            "next_offset": offset + len(result["symbols"]) if result["truncated"] else None}
+
+
+@mcp.tool()
+def find_references(project: ProjectName, symbol: str, detail: Literal["summary", "evidence", "full"] = "summary",
+                    ref: str = "", limit: int = 100, offset: int = 0,
+                    include_definitions: bool = True, include_string_refs: bool = True) -> dict:
+    """Find Python references to a symbol with explicit confidence:
+    exact (import/alias/self/same-module proven), name-only (unique name,
+    receiver unknown), ambiguous (homonyms/dynamic/string). Never rename or
+    delete from name-only/ambiguous alone; check excluded counts too.
+    symbol may be bare, dotted-qualified, or path::qualified to pick one
+    homonym. Kotlin/Java references are not derived. Read-only."""
+    if not symbol or len(symbol) > 300 or detail not in {"summary", "evidence", "full"} or offset < 0:
+        return {"ok": False, "error": "Invalid symbol query", "error_code": "invalid_argument"}
+    built = _get_symbol_index(project, ref)
+    if "error" in built:
+        return {"ok": False, **{k: v for k, v in built.items() if k != "index"}}
+    result = _find_references_in_index(built["index"], symbol, max(1, min(limit, 300)), offset,
+                                       include_definitions, include_string_refs)
+    if detail != "summary" and result["references"]:
+        texts: dict[str, str] = {}
+        for path in sorted({r["path"] for r in result["references"]}):
+            try:
+                data, _, _ = _tracked_file_bytes(project, path, ref)
+                texts[path] = _mask_sensitive_text(data.decode("utf-8"))[0]
+            except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired):
+                continue
+        _attach_ref_context(result["references"], texts, detail)
+    return {"ok": True, "project": project, "query": symbol, "detail": detail, **built["meta"],
+            **result, "parse_errors": built["index"]["parse_errors"][:20],
+            "index_complete": not built["index"]["parse_errors"] and not built["meta"]["skipped"]["too_large"],
+            "next_offset": offset + len(result["references"]) if result["truncated"] else None,
+            "warning": "Name-based Python references are approximate under dynamic dispatch; "
+                       "exact means statically proven binding, not runtime proof."}
+
+
+@mcp.tool()
+def repo_map(project: ProjectName, focus: str = "", maximum_chars: int = 6_000,
+             ref: str = "") -> dict:
+    """Compact budgeted map of files and their symbols for orientation.
+    focus (path or symbol terms) ranks matching files first; generated and
+    vendor files are excluded. On-demand only; read exact ranges before
+    editing. Read-only."""
+    if len(focus) > 200:
+        return {"ok": False, "error": "focus must be at most 200 characters",
+                "error_code": "invalid_argument"}
+    built = _get_symbol_index(project, ref)
+    if "error" in built:
+        return {"ok": False, **{k: v for k, v in built.items() if k != "index"}}
+    return {"ok": True, "project": project, **built["meta"],
+            "parse_errors": built["index"]["parse_errors"][:20],
+            "index_complete": not built["index"]["parse_errors"] and not built["meta"]["skipped"]["too_large"],
+            **_render_repo_map(built["index"], focus, maximum_chars)}
 
 
 @mcp.tool()
