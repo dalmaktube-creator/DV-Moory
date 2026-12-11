@@ -184,7 +184,7 @@ LOCAL_READ_TOOLS = frozenset({
     "moory_capabilities", "moory_tool_catalog", "worker_context", "prepare_change_context",
     "worker_benchmark", "validate_changes", "validate_project", "release_readiness",
     "inspect_ci_failure", "code_outline", "server_diagnostics", "find_symbol",
-    "find_references", "repo_map",
+    "find_references", "repo_map", "review_diff",
 })
 CORE_TOOLS = LOCAL_READ_TOOLS | frozenset({
     "sync_project", "checkout_branch", "create_branch", "apply_change_set",
@@ -1762,6 +1762,7 @@ def moory_capabilities() -> dict:
             "repo_map": "budgeted file/symbol map with focus ranking; orientation only, read exact ranges before editing",
             "code_outline": "one file structure; Python exact, Kotlin/Java approximate regex",
         },
+        "review": "review_diff gives deterministic block/warn findings; apply_change_set check_only also syntax-checks patched .py/.json/.toml without applying. Warnings never block; block findings and syntax errors do.",
         "rules": [
             "Check find_references excluded counts and confidence before renaming or deleting a symbol.",
             "Read the exact latest target range before generating a patch; use read_tracked_files to batch ranges.",
@@ -1857,7 +1858,7 @@ async def server_diagnostics() -> dict:
 def moory_tool_catalog(profile: Literal["core", "git", "github", "all"] = "core") -> dict:
     """Discover compact task-oriented tool profiles without hiding the full escape hatch."""
     groups = {
-        "core": ["server_diagnostics", "code_outline", "find_symbol", "find_references", "repo_map", "moory_capabilities", "worker_context", "prepare_change_context", "validate_project", "apply_change_set", "commit_changes", "push_project", "inspect_ci_failure", "release_readiness"],
+        "core": ["server_diagnostics", "code_outline", "find_symbol", "find_references", "repo_map", "review_diff", "moory_capabilities", "worker_context", "prepare_change_context", "validate_project", "apply_change_set", "commit_changes", "push_project", "inspect_ci_failure", "release_readiness"],
         "git": ["git_status", "recent_commits", "git_diff", "list_tracked_files", "read_tracked_file", "read_tracked_files", "search_tracked_code", "sync_project", "apply_unified_patch", "validate_changes"],
         "github": ["github_health", "github_permission_diagnostics", "github_repo_summary", "github_list_issues", "github_get_issue", "github_list_pull_requests", "github_get_pull_request", "github_list_workflow_runs", "github_get_workflow_run", "github_get_actions_log", "github_list_artifacts", "github_list_releases", "github_get_release", "github_list_deployments", "github_get_deployment", "github_create_deployment", "github_create_deployment_status", "github_list_environments", "github_get_environment", "github_upsert_environment", "github_list_actions_variables", "github_upsert_actions_variable", "github_get_pages", "github_configure_pages", "github_request_pages_build"],
     }
@@ -3464,6 +3465,433 @@ def repo_map(project: ProjectName, focus: str = "", maximum_chars: int = 6_000,
             **_render_repo_map(built["index"], focus, maximum_chars)}
 
 
+# --- Phase 1b: diff review + patched-syntax check + CI root causes -----------
+# Pure helpers first (text in, dict out): unit-testable without PROJECTS/git.
+# Reuses existing SECRET_PATTERN, is_sensitive_path, _mask_sensitive_text.
+
+REVIEW_MAX_FILES = 100
+REVIEW_MAX_FINDINGS = 100
+REVIEW_LARGE_FILE_LINES = 500
+REVIEW_LARGE_DIFF_LINES = 2_000
+REVIEW_LONG_LINE_CHARS = 2_000
+CI_SUMMARY_BUDGET_CHARS = 3_000
+CI_MAX_CAUSES = 3
+
+_LOCKFILES = {
+    "requirements.lock", "uv.lock", "poetry.lock", "pipfile.lock",
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock",
+    "go.sum", "gemfile.lock", "composer.lock", "gradle.lockfile",
+    "flake.lock", "pubspec.lock",
+}
+_CONFIG_NAMES = {
+    "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", ".coveragerc",
+    "build.gradle", "build.gradle.kts", "settings.gradle",
+    "settings.gradle.kts", "gradle.properties", "libs.versions.toml",
+    "dockerfile", "docker-compose.yml", "docker-compose.yaml",
+    "package.json", "cargo.toml", "go.mod", ".gitattributes",
+    ".gitignore", "gradle-wrapper.properties",
+}
+_CODE_SUFFIXES = {".py", ".kt", ".kts", ".java", ".js", ".jsx", ".ts",
+                  ".tsx", ".go", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp"}
+_TEST_CASE_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+test\w*\s*\(|^\s*@Test\b"
+    r"|^\s*(?:public\s+)?void\s+test\w*\s*\(|^\s*fun\s+test\w*\s*\("
+    r"|^\s*(?:it|test)\s*\(")
+_TODO_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _git_unquote(value: str) -> str:
+    """Decode git C-style quoted path ("...\\303\\251...") if present."""
+    value = value.strip()
+    if len(value) < 2 or not (value.startswith('"') and value.endswith('"')):
+        return value
+    raw = bytearray()
+    body, i = value[1:-1], 0
+    escapes = {"n": 10, "t": 9, '"': 34, "\\": 92}
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in "01234567":
+                raw.append(int(body[i + 1:i + 4], 8)); i += 4; continue
+            raw.append(escapes.get(nxt, ord(nxt))); i += 2; continue
+        raw.extend(body[i].encode("utf-8")); i += 1
+    return raw.decode("utf-8", errors="replace")
+
+
+def _patch_side_path(value: str) -> str | None:
+    value = _git_unquote(value.split("\t")[0])
+    if value in {"/dev/null", ""}:
+        return None
+    return value[2:] if value.startswith(("a/", "b/")) else value
+
+
+def _parse_unified_diff(text: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse unified diff into per-file stats + added/removed lines.
+
+    Internal keys (_added/_removed: [(new_or_old_lineno, text)]) are stripped
+    by _review_diff_text before returning. Hunk line counts are verified;
+    a mismatch is reported, never silently treated as a clean review.
+    """
+    files: list[dict[str, Any]] = []
+    errors: list[str] = []
+    cur: dict[str, Any] | None = None
+    old_no = new_no = old_left = new_left = 0
+    in_binary = False
+
+    def finish() -> None:
+        if cur is not None and (old_left or new_left):
+            errors.append(f"hunk count mismatch in {cur.get('path') or '?'}")
+
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            finish()
+            cur = {"path": None, "old_path": None, "status": "modified",
+                   "additions": 0, "deletions": 0, "binary": False,
+                   "old_mode": None, "new_mode": None,
+                   "_added": [], "_removed": []}
+            files.append(cur)
+            old_left = new_left = 0
+            in_binary = False
+            try:
+                fields = shlex.split(line)
+                if len(fields) >= 4:
+                    cur["old_path"] = _patch_side_path(fields[2])
+                    cur["path"] = _patch_side_path(fields[3])
+            except ValueError:
+                errors.append("unparseable diff --git header")
+            continue
+        if cur is None:
+            continue  # preamble (commit message etc.) is not reviewed
+        if in_binary:
+            continue  # base85 payload until next diff --git
+        if line.startswith("GIT binary " + "patch") or line.startswith("Binary files "):
+            cur["binary"] = True
+            in_binary = line.startswith("GIT binary " + "patch")
+            continue
+        if old_left == 0 and new_left == 0:  # header zone
+            for prefix, key in (("--- ", "old_path"), ("+++ ", "path"),
+                                ("rename " + "from ", "old_path"),
+                                ("rename to ", "path"),
+                                ("copy " + "from ", "old_path"), ("copy to ", "path")):
+                if line.startswith(prefix):
+                    cur[key] = _patch_side_path(line[len(prefix):])
+                    if prefix.startswith(("rename", "copy")):
+                        cur["status"] = "renamed"
+                    break
+            else:
+                for prefix, key in (("new file mode ", "new_mode"),
+                                    ("deleted file mode ", "old_mode"),
+                                    ("old mode ", "old_mode"),
+                                    ("new mode ", "new_mode")):
+                    if line.startswith(prefix):
+                        cur[key] = line[len(prefix):].strip()
+                        break
+                if line.startswith("new file mode "):
+                    cur["status"] = "added"
+                elif line.startswith("deleted file mode "):
+                    cur["status"] = "deleted"
+            m = _HUNK_RE.match(line)
+            if m:
+                old_no, new_no = int(m.group(1)), int(m.group(3))
+                old_left = int(m.group(2) or 1)
+                new_left = int(m.group(4) or 1)
+            continue
+        # hunk body
+        if line.startswith("\\"):  # "\ No newline at end of file"
+            continue
+        tag, body = line[:1], line[1:]
+        if tag == "+":
+            cur["additions"] += 1
+            cur["_added"].append((new_no, body)); new_no += 1; new_left -= 1
+        elif tag == "-":
+            cur["deletions"] += 1
+            cur["_removed"].append((old_no, body)); old_no += 1; old_left -= 1
+        elif tag in {" ", ""}:
+            old_no += 1; new_no += 1; old_left -= 1; new_left -= 1
+        else:
+            errors.append(f"unexpected hunk line in {cur.get('path') or '?'}")
+            old_left = new_left = 0
+        if old_left < 0 or new_left < 0:
+            errors.append(f"hunk overrun in {cur.get('path') or '?'}")
+            old_left = new_left = 0
+    finish()
+    for entry in files:
+        if entry["status"] == "modified":
+            if entry["old_path"] is None and entry["path"]:
+                entry["status"] = "added"
+            elif entry["path"] is None and entry["old_path"]:
+                entry["status"] = "deleted"
+                entry["path"] = entry["old_path"]
+        entry["path"] = entry["path"] or entry["old_path"] or ""
+        if entry["old_path"] == entry["path"]:
+            entry["old_path"] = None
+    return files, errors
+
+
+def _is_test_path(path: str) -> bool:
+    parts = path.lower().split("/")
+    name = parts[-1] if parts else ""
+    return (any(p in {"tests", "test", "androidtest", "__tests__"}
+                for p in parts[:-1])
+            or name.startswith("test_") or name.endswith(
+                ("_test.py", "_test.go", ".test.ts", ".test.js",
+                 "test.kt", "test.java", "tests.kt", "tests.java")))
+
+
+def _review_diff_text(text: str, *, source: str,
+                      truncated: bool = False) -> dict[str, Any]:
+    """Deterministic block/warn review of one unified diff. No LLM, no score.
+
+    block: sensitive path, secret in an *added* line, unsafe path, symlink.
+    warn:  everything else. Finding messages never echo a matched secret.
+    """
+    files, parse_errors = _parse_unified_diff(text)
+    findings: list[dict[str, Any]] = []
+
+    def add(level: str, code: str, path: str = "", line: int | None = None,
+            **detail: Any) -> None:
+        item: dict[str, Any] = {"level": level, "code": code}
+        if path:
+            item["path"] = path
+        if line is not None:
+            item["line"] = line
+        if detail:
+            item["detail"] = detail
+        findings.append(item)
+
+    secret_re = re.compile(SECRET_PATTERN, re.IGNORECASE)
+    code_changed: list[str] = []
+    test_changed = False
+    total_add = total_del = 0
+    for entry in files:
+        path, old = entry["path"], entry["old_path"]
+        total_add += entry["additions"]; total_del += entry["deletions"]
+        for candidate in {path, old} - {None, ""}:
+            if (Path(candidate).is_absolute() or ".." in Path(candidate).parts
+                    or ".git" in Path(candidate).parts or "\x00" in candidate):
+                add("block", "unsafe_path", candidate)
+            elif is_sensitive_path(candidate):
+                add("block", "sensitive_path", candidate)
+        if entry["new_mode"] == "120000":
+            add("block", "symlink_added", path)
+        elif entry["new_mode"] == "100755" and entry["old_mode"] != "100755":
+            add("warn", "executable_added", path)
+        name = path.lower().rsplit("/", 1)[-1]
+        if re.match(r"\.github/(workflows|actions)/", path):
+            add("warn", "workflow_change", path)
+        if name in _LOCKFILES:
+            add("warn", "lockfile_change", path)
+        elif name in _CONFIG_NAMES or path.endswith(
+                (".gradle", ".gradle.kts")):
+            add("warn", "config_change", path)
+        if entry["binary"]:
+            add("warn", "binary_change", path, status=entry["status"])
+        changed = entry["additions"] + entry["deletions"]
+        if changed > REVIEW_LARGE_FILE_LINES:
+            add("warn", "large_file_change", path,
+                additions=entry["additions"], deletions=entry["deletions"])
+        is_test = _is_test_path(path)
+        if is_test and entry["status"] != "deleted":
+            test_changed = True
+        if is_test and entry["status"] == "deleted":
+            add("warn", "test_file_deleted", path,
+                deletions=entry["deletions"])
+        elif is_test:
+            removed_cases = sum(1 for _, t in entry["_removed"]
+                                if _TEST_CASE_RE.match(t))
+            added_cases = sum(1 for _, t in entry["_added"]
+                              if _TEST_CASE_RE.match(t))
+            if removed_cases > added_cases:
+                add("warn", "test_cases_removed", path,
+                    removed=removed_cases, added=added_cases)
+            elif (entry["deletions"] - entry["additions"] >= 20
+                    and entry["deletions"] > 2 * max(1, entry["additions"])):
+                add("warn", "test_file_shrunk", path,
+                    additions=entry["additions"],
+                    deletions=entry["deletions"])
+        if (not is_test and Path(path).suffix.lower() in _CODE_SUFFIXES
+                and entry["status"] != "deleted"
+                and name not in {"__init__.py", "conftest.py"}):
+            code_changed.append(path)
+        todo_lines: list[int] = []
+        for lineno, added in entry["_added"]:
+            if secret_re.search(added):
+                add("block", "secret_in_added_line", path, lineno)
+            if _TODO_RE.search(added):
+                todo_lines.append(lineno)
+            if len(added) > REVIEW_LONG_LINE_CHARS:
+                add("warn", "very_long_added_line", path, lineno,
+                    chars=len(added))
+        if todo_lines:
+            add("warn", "new_todo_fixme", path, todo_lines[0],
+                count=len(todo_lines), lines=todo_lines[:10])
+    if code_changed and not test_changed:
+        add("warn", "code_without_test_change",
+            detail={"paths": code_changed[:10], "count": len(code_changed)})
+    if total_add + total_del > REVIEW_LARGE_DIFF_LINES:
+        add("warn", "large_diff", detail={"additions": total_add,
+                                          "deletions": total_del})
+    for error in parse_errors[:5]:
+        add("warn", "diff_parse_incomplete", detail={"error": error})
+    if truncated:
+        add("warn", "diff_truncated",
+            detail={"note": "review is incomplete; narrow the diff"})
+    blocked = any(f["level"] == "block" for f in findings)
+    incomplete = truncated or bool(parse_errors)
+    verdict = ("block" if blocked else "incomplete" if incomplete
+               else "warn" if findings else "clean")
+    public_files = [{k: v for k, v in e.items() if not k.startswith("_")}
+                    for e in files[:REVIEW_MAX_FILES]]
+    return {
+        "ok": verdict in {"clean", "warn"},
+        "verdict": verdict, "blocked": blocked, "incomplete": incomplete,
+        "source": source,
+        "files": public_files, "total_files": len(files),
+        "files_omitted": max(0, len(files) - REVIEW_MAX_FILES),
+        "additions": total_add, "deletions": total_del,
+        "findings": findings[:REVIEW_MAX_FINDINGS],
+        "total_findings": len(findings),
+        "findings_omitted": max(0, len(findings) - REVIEW_MAX_FINDINGS),
+        "note": "Deterministic rules only; warn != unsafe, clean != correct.",
+    }
+
+
+def _validate_patched_syntax(root: Path, patch_text: str, paths: list[str],
+                             tmp_parent: Path) -> dict[str, Any]:
+    """Syntax-check the *post-image* of a patch without touching the repo.
+
+    Copies only the affected pre-image files into a fresh temp dir, runs
+    `git apply` there (data transformation only; no hooks, no filters, no
+    repo code is executed, no token in env), then ast/json/tomllib-parses
+    the resulting .py/.json/.toml exactly like validate_project.
+    Caller must already hold the write lock and have validated paths
+    (no absolute/.. /.git/sensitive/symlink components).
+    """
+    checked = {"python": 0, "json": 0, "toml": 0}
+    findings: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    if len(paths) > 100:
+        return {"ok": False, "checked": checked, "skipped": skipped,
+                "findings": [{"path": "", "error": "too many paths"}],
+                "execution_policy": "Patched files were parsed, not executed."}
+    patch_file: Path | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="dvcheck-",
+                                         dir=str(tmp_parent)) as tmp:
+            work = Path(tmp)
+            total = 0
+            for relative in paths:
+                source = root / relative
+                if not source.exists() and not source.is_symlink():
+                    continue  # new file: git apply creates it in temp
+                if source.is_symlink() or not source.is_file():
+                    skipped.append({"path": relative, "reason": "not_regular"})
+                    continue
+                size = source.stat().st_size
+                total += size
+                if size > 1_000_000 or total > 10_000_000:
+                    skipped.append({"path": relative, "reason": "too_large"})
+                    continue
+                dest = work / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(source.read_bytes())  # bytes only, no mode
+            fd, name = tempfile.mkstemp(prefix="dvpatch-", suffix=".diff",
+                                        dir=str(tmp_parent))
+            patch_file = Path(name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(patch_text)
+            os.chmod(patch_file, 0o600)
+            env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:"
+                           "/usr/bin:/sbin:/bin",
+                   "HOME": str(work), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                   "GIT_CONFIG_SYSTEM": "/dev/null",
+                   "GIT_TERMINAL_PROMPT": "0"}
+            try:
+                applied = subprocess.run(
+                    ["git", "-c", "core.hooksPath=/dev/null",
+                     "-c", "core.attributesFile=/dev/null",
+                     "apply", "--whitespace=error-all", str(patch_file)],
+                    cwd=str(work), env=env, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, timeout=15, check=False, shell=False)
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "checked": checked, "skipped": skipped,
+                        "findings": [{"path": "",
+                                      "error": "temp git apply timed out"}],
+                        "execution_policy":
+                            "Patched files were parsed, not executed."}
+            if applied.returncode != 0:
+                return {"ok": False, "checked": checked, "skipped": skipped,
+                        "findings": [{"path": "", "error":
+                                      "temp git apply failed: "
+                                      + applied.stderr[-500:]}],
+                        "execution_policy":
+                            "Patched files were parsed, not executed."}
+            for relative in paths:
+                suffix = Path(relative).suffix.lower()
+                if suffix not in {".py", ".json", ".toml"}:
+                    skipped.append({"path": relative,
+                                    "reason": "unsupported_suffix"})
+                    continue
+                dest = work / relative
+                if dest.is_symlink() or not dest.is_file():
+                    skipped.append({"path": relative,
+                                    "reason": "deleted_or_symlink"})
+                    continue
+                if dest.stat().st_size > 1_000_000:
+                    skipped.append({"path": relative, "reason": "too_large"})
+                    continue
+                try:
+                    text = dest.read_text(encoding="utf-8")
+                    if suffix == ".py":
+                        ast.parse(text, filename=relative); checked["python"] += 1
+                    elif suffix == ".json":
+                        json.loads(text); checked["json"] += 1
+                    else:
+                        tomllib.loads(text); checked["toml"] += 1
+                except (OSError, UnicodeError, SyntaxError, ValueError) as e:
+                    findings.append({"path": relative,
+                                     "line": getattr(e, "lineno", None),
+                                     "error": str(e)[:500]})
+    finally:
+        if patch_file is not None:
+            patch_file.unlink(missing_ok=True)
+    incomplete = any(s["reason"] in {"too_large", "not_regular"}
+                     for s in skipped)
+    return {"ok": not findings and not incomplete, "checked": checked,
+            "findings": findings, "skipped": skipped,
+            "complete": not incomplete,
+            "execution_policy": "Patched files were parsed, not executed."}
+
+@mcp.tool()
+def review_diff(project: ProjectName, patch_text: str = "", staged: bool = False) -> dict:
+    """Deterministic block/warn review of a patch or the staged/working diff; read-only."""
+    if patch_text:
+        if len(patch_text.encode("utf-8", "ignore")) > MAX_PATCH_BYTES:
+            return _err("invalid_argument", "Patch must be at most 500000 bytes", stage="preflight")
+        return _review_diff_text(patch_text, source="patch")
+    if project not in PROJECTS:
+        return _err("unknown_project", "Unknown project")
+    args = ["diff", "--no-ext-diff", "--no-textconv", "-U0"]
+    if staged:
+        args.append("--cached")
+    result = run_git(project, args, output_limit=2_000_000)
+    if not result.get("ok"):
+        return result
+    review = _review_diff_text(result.get("output", ""),
+                               source="staged" if staged else "working",
+                               truncated=bool(result.get("output_truncated")))
+    if not staged:
+        status = run_git(project, ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                         output_limit=1_000_000)
+        review["untracked_not_reviewed"] = sum(
+            1 for entry in status.get("output", "").split("\x00") if entry.startswith("?? "))
+    return review
+
+
+
 @mcp.tool()
 def validate_changes(project: ProjectName, staged: bool = False) -> dict:
     """Run Git whitespace validation without modifying files."""
@@ -3660,7 +4088,7 @@ def apply_unified_patch(
         return _err("invalid_patch", "Rename, copy, binary, symlink and gitlink patches are blocked", stage="preflight")
 
     patch_paths: list[str] = []
-    metadata_prefixes = ("+++ b/", "--- a/", "rename from ", "rename to ", "copy from ", "copy to ")
+    metadata_prefixes = ("+++ b/", "--- a/", rename " + "from ", "rename to ", copy " + "from ", "copy to ")
     for line in patch_text.splitlines():
         for prefix in metadata_prefixes:
             if line.startswith(prefix):
@@ -3750,7 +4178,7 @@ def apply_change_set(
     expected_head: str = "",
     expected_sha256: dict[str, str] = {},
 ) -> dict:
-    """Serialize SHA checks, preflight, apply, validation and rollback; support regular new files."""
+    """Serialize SHA checks, diff review, patched-syntax check, apply, validation and rollback. check_only reviews and syntax-checks without applying."""
     if validation_profile not in {"whitespace", "static"}:
         return _err("invalid_argument", "Invalid validation profile")
     if any(line.startswith(("rename " + "from ", "copy " + "from ", "GIT binary " + "patch"))
@@ -3777,9 +4205,24 @@ def apply_change_set(
                 return _err("source_changed", "Source changed; refresh the target range", stage="identity", path=path)
         added_paths = [path for path in paths if not (root / path).exists()]
         tracked_paths = [path for path in paths if path not in added_paths]
+        review = _review_diff_text(patch_text, source="patch")
+        syntax = ({"ok": True, "skipped": [], "checked": {}, "note": "validation_profile=whitespace"}
+                  if validation_profile == "whitespace" else
+                  _validate_patched_syntax(root, patch_text, paths, PATCH_TMP_DIR))
+        if review["blocked"] or not syntax["ok"]:
+            audit("apply_change_set_preflight", project, False,
+                  "review block" if review["blocked"] else "syntax")
+            return {"ok": False, "stage": "preflight_syntax",
+                    "error_code": "review_blocked" if review["blocked"] else "syntax_error",
+                    "retryable": False,
+                    "error": "Diff review blocked the patch" if review["blocked"] else "Patched syntax validation failed",
+                    "check_only": check_only, "paths": paths,
+                    "review": review, "syntax": syntax,
+                    "sha_guarded": bool(expected_head or expected_sha256)}
         if check_only:
             return {"ok": True, "stage": "preflight", "check_only": True, "validation_profile": validation_profile,
-                    "paths": paths, "sha_guarded": bool(expected_head or expected_sha256)}
+                    "paths": paths, "review": review, "syntax": syntax,
+                    "sha_guarded": bool(expected_head or expected_sha256)}
         applied = apply_unified_patch(project, patch_text, check_only=False)
         if not applied.get("ok"):
             return {"ok": False, "stage": "apply", "error_code": applied.get("error_code", "apply_failed"), "retryable": False, "error": applied.get("error", "Patch apply failed"), "applied": applied}
@@ -3791,7 +4234,7 @@ def apply_change_set(
             diff = {"ok": False, "error": "Validation raised; rollback required"}
         if validation.get("ok") and diff.get("ok"):
             audit("apply_change_set_validated", project, True, "validation passed")
-            return {"ok": True, "stage": "validated", "paths": paths, "validation": validation,
+            return {"ok": True, "stage": "validated", "paths": paths, "review": review, "syntax": syntax, "validation": validation,
                     "diff": diff, "added_paths": added_paths, "sha_guarded": bool(expected_head or expected_sha256)}
         rollback = []
         if tracked_paths:
