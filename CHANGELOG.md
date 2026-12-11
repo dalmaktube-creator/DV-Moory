@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Complete discoverability: catalog core matches the core profile exactly, catalog all lists every registered tool once (core/git/github/other derived from registration), and capabilities/instructions document cursors, budgets, structured errors, symbol confidence, diff review, CI root causes and commit guards.
+
 - Incremental validation: parse results cached by content hash, `validate_project` gains `scope=changed`, and `apply_change_set` rolls back only for the patch's own findings while reporting pre-existing unrelated breakage separately.
 
 - `inspect_ci_failure` summary now includes up to 3 parsed root causes (pytest, Kotlin/Java compile, Gradle task) with parser/confidence labels, a 3000-character budget and exact evidence offsets into the full log; unknown logs fall back to generic grouping.
