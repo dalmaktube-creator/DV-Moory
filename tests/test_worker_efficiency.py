@@ -164,7 +164,7 @@ class WorkerEfficiency(unittest.TestCase):
         t.start()
         self.assertTrue(entered.wait(5))
         def competing_write():
-            with self.m.WRITE_LOCK:
+            with self.m.project_lock("demo"):
                 acquired.set()
         other = threading.Thread(target=competing_write)
         other.start()
