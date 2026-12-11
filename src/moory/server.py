@@ -376,6 +376,10 @@ mcp = CompactMCPServer(
         "character budget for orientation. Read exact current file ranges before patching. "
         "Only use registered projects and approved branches. Never expose secrets, force-push, rewrite history, "
         "delete repositories, or run arbitrary shell commands. Validate changes before commit and push. "
+        "Search/list results paginate with opaque next_cursor values and maximum_chars budgets; a cursor_stale "
+        "error means restart from page one. Errors carry error_code/retryable/stage; outcome_unknown=true means "
+        "verify state before retrying. Use review_diff and apply_change_set check_only (syntax) before applying, "
+        "and inspect_ci_failure detail=summary for parsed root causes. "
         + OPERATION_AUTHORIZATION_GUIDANCE
     ),
 )
@@ -1763,6 +1767,11 @@ def moory_capabilities() -> dict:
             "code_outline": "one file structure; Python exact, Kotlin/Java approximate regex",
         },
         "review": "review_diff gives deterministic block/warn findings; apply_change_set check_only also syntax-checks patched .py/.json/.toml without applying. Warnings never block; block findings and syntax errors do.",
+        "pagination": "search_tracked_code, worker_context search and list_tracked_files return exact totals plus next_cursor; pass cursor back unchanged. cursor_stale means the tree changed: restart from page one. maximum_chars caps response size; budget_truncated discloses cuts.",
+        "errors": "Failures carry error_code, retryable and stage beside the legacy error text. outcome_unknown=true (e.g. git_timeout on a mutation) means verify current state before retrying.",
+        "ci": "inspect_ci_failure detail=summary returns up to 3 parsed root causes (pytest/Gradle/Kotlin) with evidence_request offsets; detail=evidence/full keep grouped logs and the full-log cursor.",
+        "commit_guards": "commit_changes accepts expected_head and subset paths; a moved HEAD or pre-staged work outside the paths is refused.",
+        "core_tools": sorted(CORE_TOOLS),
         "rules": [
             "Check find_references excluded counts and confidence before renaming or deleting a symbol.",
             "Read the exact latest target range before generating a patch; use read_tracked_files to batch ranges.",
@@ -1854,19 +1863,41 @@ async def server_diagnostics() -> dict:
             "log_cache": cache, "metrics_scope": "in-process aggregate text bytes and durations, not tokens or model latency; no payload logging"}
 
 
+# Single source of truth for catalog grouping. Core order is task order;
+# github/other groups derive from the registered set at call time so the
+# catalog cannot drift from reality.
+TOOL_GROUPS: dict[str, list[str]] = {
+    "core": ["moory_capabilities", "moory_tool_catalog", "server_diagnostics",
+             "list_projects", "git_status", "list_branches", "recent_commits",
+             "git_diff", "list_tracked_files", "read_tracked_file",
+             "read_tracked_files", "search_tracked_code", "worker_context",
+             "prepare_change_context", "repo_map", "find_symbol",
+             "find_references", "code_outline", "review_diff",
+             "validate_changes", "validate_project", "worker_benchmark",
+             "release_readiness", "inspect_ci_failure", "sync_project",
+             "checkout_branch", "create_branch", "apply_change_set",
+             "apply_unified_patch", "commit_changes", "push_project",
+             "github_health", "github_get_actions_log",
+             "github_get_workflow_run", "github_list_workflow_runs",
+             "github_get_pull_request", "github_create_pull_request"],
+    "git": ["delete_branch", "merge_branch", "rename_branch"],
+}
+
+
 @mcp.tool()
 def moory_tool_catalog(profile: Literal["core", "git", "github", "all"] = "core") -> dict:
-    """Discover compact task-oriented tool profiles without hiding the full escape hatch."""
-    groups = {
-        "core": ["server_diagnostics", "code_outline", "find_symbol", "find_references", "repo_map", "review_diff", "moory_capabilities", "worker_context", "prepare_change_context", "validate_project", "apply_change_set", "commit_changes", "push_project", "inspect_ci_failure", "release_readiness"],
-        "git": ["git_status", "recent_commits", "git_diff", "list_tracked_files", "read_tracked_file", "read_tracked_files", "search_tracked_code", "sync_project", "apply_unified_patch", "validate_changes"],
-        "github": ["github_health", "github_permission_diagnostics", "github_repo_summary", "github_list_issues", "github_get_issue", "github_list_pull_requests", "github_get_pull_request", "github_list_workflow_runs", "github_get_workflow_run", "github_get_actions_log", "github_list_artifacts", "github_list_releases", "github_get_release", "github_list_deployments", "github_get_deployment", "github_create_deployment", "github_create_deployment_status", "github_list_environments", "github_get_environment", "github_upsert_environment", "github_list_actions_variables", "github_upsert_actions_variable", "github_get_pages", "github_configure_pages", "github_request_pages_build"],
-    }
-    groups["github"].extend(["github_list_workflows", "github_get_workflow", "github_set_workflow_state", "github_list_repository_artifacts", "github_get_artifact", "github_list_commit_checks", "github_get_check_run", "github_create_check_run", "github_update_check_run", "github_list_commit_statuses", "github_create_commit_status"])
-    groups["github"].extend(["github_list_secret_scanning_alerts", "github_get_secret_scanning_alert", "github_list_secret_scanning_locations", "github_update_secret_scanning_alert", "github_list_code_scanning_alerts", "github_get_code_scanning_alert", "github_update_code_scanning_alert", "github_list_dependabot_alerts", "github_get_dependabot_alert", "github_list_code_quality_findings", "github_list_secret_scanning_bypass_requests", "github_get_secret_scanning_bypass_request", "github_list_repository_security_advisories", "github_get_repository_security_advisory", "github_create_repository_security_advisory", "github_update_repository_security_advisory"])
-    groups["github"].extend(["github_get_sbom", "github_list_attestations", "github_create_attestation", "github_list_packages", "github_list_package_versions", "github_submit_dependency_snapshot", "github_list_artifact_metadata", "github_create_artifact_storage_record", "github_create_artifact_deployment_record"])
-    groups["github"].extend(["github_list_labels", "github_upsert_label", "github_list_milestones", "github_upsert_milestone", "github_get_requested_reviewers", "github_request_pull_request_reviewers", "github_add_issue_assignees", "github_list_discussions", "github_get_discussion", "github_create_discussion", "github_comment_discussion", "github_update_discussion", "github_get_pull_request_queue_state", "github_set_pull_request_queue_state"])
-    groups["github"].extend(["github_get_repository_settings", "github_update_repository_settings", "github_list_collaborators", "github_upsert_collaborator", "github_list_repository_invitations", "github_list_rulesets", "github_get_ruleset", "github_upsert_ruleset", "github_get_custom_property_values", "github_update_custom_property_values"])
+    """Discover compact task-oriented tool profiles without hiding the full escape hatch.
+
+    profile=core matches the core registration profile exactly; profile=all
+    lists every registered tool exactly once across core/git/github/other.
+    """
+    registered = set(getattr(mcp, "_moory_registered_names", set()))
+    core = list(TOOL_GROUPS["core"])
+    git = [name for name in TOOL_GROUPS["git"] if name in registered]
+    github = sorted(name for name in registered
+                    if name.startswith("github_") and name not in core)
+    other = sorted(registered - set(core) - set(git) - set(github))
+    groups = {"core": core, "git": git, "github": github, "other": other}
     selected = groups if profile == "all" else {profile: groups[profile]}
     return {
         "ok": True,
@@ -1879,7 +1910,6 @@ def moory_tool_catalog(profile: Literal["core", "git", "github", "all"] = "core"
         "selection_policy": "Operator-controlled startup configuration filters registered tools; this catalog does not change session policy.",
         "next_recommended_action": "Start with the core profile; request git or github only when the task requires it.",
     }
-
 
 @mcp.tool()
 def worker_context(
