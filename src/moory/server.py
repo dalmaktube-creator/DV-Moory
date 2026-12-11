@@ -1344,7 +1344,10 @@ def search_tracked_code(
     if result["exit_code"] == 1:
         if resolved_ref:
             return {"ok": True, "ref": ref, "resolved_ref": resolved_ref, "matches": [], "total_safe_matches": 0, "truncated": False, "filtered_sensitive_matches": 0}
-        return {"ok": True, "exit_code": 0, "output": "", "error": ""}
+        return {"ok": True, "exit_code": 0, "output": "", "error": "", "search_mode": "regex" if regex else "fixed",
+                "ignore_case": ignore_case, "path_contains": path_contains, "total_safe_matches": 0,
+                "truncated": False, "filtered_sensitive_matches": 0, "unavailable_matches": 0,
+                "preview_truncated": False, "redacted": False}
     if not result["ok"]:
         return result
     candidates = []
