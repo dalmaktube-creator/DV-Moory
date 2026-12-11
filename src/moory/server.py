@@ -34,9 +34,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from identity import (CURRENT_IDENTITY, Identity, IdentityStore,
                           authenticate_token)
+    from oauth import OAuthHandler, OAuthStore, public_base
 except ImportError:  # package import (tests, tooling)
     from moory.identity import (CURRENT_IDENTITY, Identity, IdentityStore,
                                 authenticate_token)
+    from moory.oauth import OAuthHandler, OAuthStore, public_base
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 ProjectName = str
@@ -88,7 +90,8 @@ def load_projects() -> dict[str, dict[str, Any]]:
 
 
 PROJECTS = load_projects()
-IDENTITY_STORE = IdentityStore(ROOT / "config/identities.json")
+IDENTITY_STORE = IdentityStore(ROOT / "state/identities.json")
+OAUTH_STORE = OAuthStore(ROOT / "state/oauth.json")
 AUDIT_LOG = ROOT / "logs/audit.jsonl"
 PATCH_TMP_DIR = ROOT / "logs"
 GITHUB_AUTH_CONFIG = ROOT / "config/github-auth.env"
@@ -6978,6 +6981,7 @@ class AuthMiddleware:
 
     def __init__(self, app: Any):
         self.app = app
+        self.oauth = OAuthHandler(OAUTH_STORE, audit_fn=audit)
         self._failures: dict[str, list[float]] = {}
         self._failures_lock = threading.Lock()
 
@@ -6995,8 +6999,13 @@ class AuthMiddleware:
                 self._failures.clear()
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or scope.get("path") != "/mcp":
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
+            return
+        if scope.get("path") != "/mcp":
+            if await self.oauth.handle(scope, receive, send):
+                return
+            await self._reject(send, 404, "Not found")
             return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                    for k, v in scope.get("headers", [])}
@@ -7012,6 +7021,9 @@ class AuthMiddleware:
         elif headers.get("x-api-key"):
             token = headers["x-api-key"].strip()
         identity = authenticate_token(IDENTITY_STORE, token) if token else None
+        if identity is None and token:
+            base = public_base()
+            identity = OAUTH_STORE.authenticate_access(token, f"{base}/mcp" if base else "")
         if identity is None:
             self._record_failure(ip)
             anonymous = Identity(agent_id="anonymous", auth_method="none", ip=ip)

@@ -377,6 +377,6 @@ main_menu() {
 }
 
 case ${1:-menu} in
-  menu) main_menu;; status) system_status;; add) add_project;; list) list_projects;; remove) remove_project;; logs) show_logs;; restart) restart_service;; connection) show_connection;; fetch) safe_fetch_menu;; backup) backup_config;; restore) restore_config;; rotate-token) rotate_token;; token) shift; MOORY_ROOT="$ROOT" "$ROOT/venv/bin/python" "$ROOT/app/identity.py" "$@";; lab-install) /opt/moory/scripts/install-lab.sh "${2:-}";; lab-enable) /opt/moory/scripts/configure-lab-caddy.sh "${2:-}";;
+  menu) main_menu;; status) system_status;; add) add_project;; list) list_projects;; remove) remove_project;; logs) show_logs;; restart) restart_service;; connection) show_connection;; fetch) safe_fetch_menu;; backup) backup_config;; restore) restore_config;; rotate-token) rotate_token;; token) shift; MOORY_ROOT="$ROOT" "$ROOT/venv/bin/python" "$ROOT/app/identity.py" "$@";; oauth) shift; MOORY_ROOT="$ROOT" "$ROOT/venv/bin/python" "$ROOT/app/oauth.py" "$@";; lab-install) /opt/moory/scripts/install-lab.sh "${2:-}";; lab-enable) /opt/moory/scripts/configure-lab-caddy.sh "${2:-}";;
   *) echo "Usage: moory [menu|status|add|list|remove|logs|restart|connection|fetch|backup|restore|rotate-token|token create|list|revoke|rotate|lab-install DOMAIN|lab-enable DOMAIN]"; exit 2;;
 esac

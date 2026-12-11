@@ -193,19 +193,12 @@ assert 'temporary_token_path.unlink' in importer
 assert 'pull ' not in fetch
 
 
-# The public endpoint remains Bearer-only; retired client authorization code
-# must not re-enter the runtime or installation/update paths.
-assert not (root / "src/moory/oauth.py").exists()
-assert not (root / "tests/test_oauth.py").exists()
-for relative in (
-    "src/moory/server.py", "scripts/install.sh", "scripts/update.sh",
-    "scripts/moory-setup", "scripts/configure-caddy.sh", "scripts/healthcheck.sh",
-    "scripts/test.sh", "README.md", "docs/INSTALL-FA.md",
-    "docs/SECURITY-FA.md", "docs/ARCHITECTURE-FA.md",
-):
-    text = (root / relative).read_text(encoding="utf-8")
-    for marker in ("MOORY_OAUTH", "GitHubOAuthProvider", "oauth.py", "/oauth/", "ChatGPT"):
-        assert marker not in text, (relative, marker)
+# OAuth is the in-app authorization server (auth phase B): CIMD/DCR with
+# allowlists, passkey owner login, PKCE S256. No third-party IdP code.
+assert (root / "src/moory/oauth.py").exists()
+oauth_text = (root / "src/moory/oauth.py").read_text(encoding="utf-8")
+for marker in ("CIMD_HOSTS", "redirect_allowed", "code_challenge", "passkey"):
+    assert marker in oauth_text, marker
 assert "Auth is enforced inside Moory" in caddy
 assert "X-Forwarded-For" in caddy
 assert 'public endpoint must reject unauthenticated requests' in health

@@ -261,7 +261,7 @@ def authenticate_token(store: IdentityStore, token: str) -> Identity | None:
 def main(argv: list[str] | None = None) -> int:
     root = Path(os.environ.get("MOORY_ROOT", "/srv/moory"))
     parser = argparse.ArgumentParser(prog="moory-token", description="Manage Moory per-agent tokens (local operator CLI).")
-    parser.add_argument("--store", default=str(root / "config/identities.json"))
+    parser.add_argument("--store", default=str(root / "state/identities.json"))
     sub = parser.add_subparsers(dest="command", required=True)
     create = sub.add_parser("create")
     create.add_argument("agent_id")

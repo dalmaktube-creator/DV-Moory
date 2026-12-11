@@ -68,7 +68,7 @@ MOORY_HTTPS_PORT=$HTTPS_PORT
 EOF
 chown root:moory "$INSTALL_CONFIG"; chmod 640 "$INSTALL_CONFIG"
 
-install -d -o moory -g moory -m 750 "$ROOT" "$ROOT/app" "$ROOT/repos" "$ROOT/logs"
+install -d -o moory -g moory -m 750 "$ROOT" "$ROOT/app" "$ROOT/repos" "$ROOT/logs" "$ROOT/state"
 install -d -o root -g moory -m 750 "$ROOT/config"
 install -d -o moory -g moory -m 700 "$ROOT/.ssh"
 
@@ -77,6 +77,7 @@ python3 -m venv "$ROOT/venv"
 "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock"
 install -o moory -g moory -m 640 "$SOURCE_DIR/src/moory/server.py" "$ROOT/app/server.py"
 install -o moory -g moory -m 640 "$SOURCE_DIR/src/moory/identity.py" "$ROOT/app/identity.py"
+install -o moory -g moory -m 640 "$SOURCE_DIR/src/moory/oauth.py" "$ROOT/app/oauth.py"
 "$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py"
 
 [[ -f "$ROOT/config/projects.json" ]] || printf '{}\n' > "$ROOT/config/projects.json"
