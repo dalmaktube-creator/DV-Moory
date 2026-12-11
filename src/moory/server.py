@@ -4088,7 +4088,7 @@ def apply_unified_patch(
         return _err("invalid_patch", "Rename, copy, binary, symlink and gitlink patches are blocked", stage="preflight")
 
     patch_paths: list[str] = []
-    metadata_prefixes = ("+++ b/", "--- a/", rename " + "from ", "rename to ", copy " + "from ", "copy to ")
+    metadata_prefixes = ("+++ b/", "--- a/", "rename " + "from ", "rename to ", "copy " + "from ", "copy to ")
     for line in patch_text.splitlines():
         for prefix in metadata_prefixes:
             if line.startswith(prefix):
