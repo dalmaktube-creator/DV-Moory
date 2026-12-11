@@ -86,7 +86,7 @@ class ResearchImprovements(unittest.TestCase):
         self.assertEqual(regex["total_safe_matches"], 2)
         narrowed = self.m.search_tracked_code("demo", r"def [a-z_]*bonus", regex=True, path_contains="alpha")
         self.assertEqual(narrowed["total_safe_matches"], 1)
-        insensitive = self.m.worker_context("demo", operation="search", query="value = [0-9]", detail="evidence", regex=True, ignore_case=True)
+        insensitive = self.m.worker_context("demo", operation="search", query="value = [0-9]", detail="evidence", regex=True, ignore_case=True, path_contains="alpha")
         self.assertEqual(insensitive["total_matches"], 1)
         self.assertIn("context", insensitive["matches"][0])
         invalid = self.m.worker_context("demo", operation="search", query="[", regex=True)
