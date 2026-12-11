@@ -3902,57 +3902,116 @@ def validate_changes(project: ProjectName, staged: bool = False) -> dict:
     return run_git(project, arguments)
 
 
+_VALIDATE_CACHE: OrderedDict[tuple[str, str], dict | None] = OrderedDict()
+_VALIDATE_CACHE_LOCK = threading.Lock()
+_VALIDATE_CACHE_MAX = 4096
+
+
+def _validate_content(suffix: str, data: bytes) -> tuple[dict | None, bool]:
+    """Parse one file's bytes, cached by content hash. Returns (finding, cache_hit)."""
+    key = (suffix, hashlib.sha256(data).hexdigest())
+    with _VALIDATE_CACHE_LOCK:
+        if key in _VALIDATE_CACHE:
+            _VALIDATE_CACHE.move_to_end(key)
+            cached = _VALIDATE_CACHE[key]
+            return (dict(cached) if cached else None), True
+    finding = None
+    try:
+        text = data.decode("utf-8")
+        if suffix == ".py":
+            ast.parse(text)
+        elif suffix == ".json":
+            json.loads(text)
+        else:
+            tomllib.loads(text)
+    except (UnicodeError, SyntaxError, ValueError) as error:
+        message = str(error)
+        # SyntaxError text may embed a filename; keep only the message part.
+        finding = {"line": getattr(error, "lineno", None),
+                   "error": (getattr(error, "msg", None) or message)[:500]}
+    with _VALIDATE_CACHE_LOCK:
+        _VALIDATE_CACHE[key] = dict(finding) if finding else None
+        while len(_VALIDATE_CACHE) > _VALIDATE_CACHE_MAX:
+            _VALIDATE_CACHE.popitem(last=False)
+    return finding, False
+
+
 @mcp.tool()
-def validate_project(project: ProjectName, extra_paths: list[str] = []) -> dict:
-    """Run bounded static validation without executing repository code."""
+def validate_project(project: ProjectName, extra_paths: list[str] = [],
+                     scope: Literal["all", "changed"] = "all") -> dict:
+    """Bounded static validation without executing repository code.
+
+    scope=all checks every tracked file (parse results cached by content
+    hash, so repeats are near-free); scope=changed checks only changed
+    plus extra_paths. Findings, cache hits/misses and completeness are
+    reported exactly.
+    """
     config = PROJECTS.get(project)
     if config is None:
         return _err("unknown_project", "Unknown project")
-    whitespace = validate_changes(project, staged=False)
-    listed = run_git(project, ["ls-files"], output_limit=2_000_000)
-    if not listed.get("ok"):
-        return listed
+    if scope not in {"all", "changed"}:
+        return _err("invalid_argument", "scope must be all or changed")
+    if scope == "changed":
+        paths = list(dict.fromkeys(changed_paths(project) + extra_paths))
+        whitespace = run_git(project, ["diff", "--check", "--", *paths]) if paths else {"ok": True}
+        incomplete = False
+    else:
+        whitespace = validate_changes(project, staged=False)
+        collected: list[str] = []
+        total_listed = 0
+
+        def sink(line: str, _chars: int, _truncated: bool) -> None:
+            nonlocal total_listed
+            total_listed += 1
+            if len(collected) < 2000:
+                collected.append(line)
+
+        listed = run_git(project, ["ls-files"], output_limit=0, line_sink=sink)
+        if not listed.get("ok"):
+            return listed
+        paths = list(dict.fromkeys(collected + extra_paths))
+        incomplete = total_listed > 2000 or bool(listed.get("truncated"))
     root = config["path"].resolve()
     findings: list[dict[str, Any]] = []
     checked = {"python": 0, "json": 0, "toml": 0}
-    skipped_large = 0
-    paths = list(dict.fromkeys(listed.get("output", "").splitlines() + extra_paths))
-    incomplete = bool(listed.get("truncated")) or len(paths) > 2000
+    skipped_large_paths: list[str] = []
+    hits = misses = 0
     for relative in paths[:2000]:
         suffix = Path(relative).suffix.lower()
         if suffix not in {".py", ".json", ".toml"} or is_sensitive_path(relative):
             continue
         candidate = (root / relative).resolve()
-        if root not in candidate.parents or not candidate.is_file():
+        if root not in candidate.parents or not candidate.is_file() or candidate.is_symlink():
             continue
         if candidate.stat().st_size > 1_000_000:
-            skipped_large += 1
+            skipped_large_paths.append(relative)
             continue
         try:
-            text = candidate.read_text(encoding="utf-8")
-            if suffix == ".py":
-                ast.parse(text, filename=relative)
-                checked["python"] += 1
-            elif suffix == ".json":
-                json.loads(text)
-                checked["json"] += 1
-            else:
-                tomllib.loads(text)
-                checked["toml"] += 1
-        except (OSError, UnicodeError, SyntaxError, ValueError) as error:
-            findings.append({"path": relative, "line": getattr(error, "lineno", None), "error": str(error)[:500]})
+            data = candidate.read_bytes()
+        except OSError as error:
+            findings.append({"path": relative, "line": None, "error": str(error)[:500]})
+            continue
+        finding, hit = _validate_content(suffix, data)
+        hits += int(hit)
+        misses += int(not hit)
+        if finding:
+            findings.append({"path": relative, **finding})
             if len(findings) >= 50:
                 break
+        else:
+            checked[{"py": "python", "json": "json", "toml": "toml"}[suffix[1:]]] += 1
     return {
-        "ok": bool(whitespace.get("ok")) and not findings and not incomplete and not skipped_large,
+        "ok": bool(whitespace.get("ok")) and not findings and not incomplete and not skipped_large_paths,
+        "scope": scope,
         "checks": {"whitespace": bool(whitespace.get("ok")), "syntax": checked},
         "findings": findings,
-        "skipped_large_files": skipped_large,
+        "skipped_large_files": len(skipped_large_paths),
+        "skipped_large_paths": skipped_large_paths[:50],
+        "cache": {"hits": hits, "misses": misses, "entries": len(_VALIDATE_CACHE)},
         "truncated": len(findings) >= 50 or incomplete,
-        "complete": not incomplete and not skipped_large and len(findings) < 50,
+        "complete": not incomplete and not skipped_large_paths and len(findings) < 50,
         "execution_policy": "Repository code was parsed but not executed.",
     }
-
 
 @mcp.tool()
 def sync_project(project: ProjectName) -> dict:
@@ -4232,7 +4291,19 @@ def apply_change_set(
         except Exception as error:
             validation = {"ok": False, "error": redact_github_text(str(error))[:500]}
             diff = {"ok": False, "error": "Validation raised; rollback required"}
-        if validation.get("ok") and diff.get("ok"):
+        # Only this patch's own findings roll back; pre-existing unrelated
+        # breakage is disclosed, not punished.
+        patch_ok = bool(validation.get("ok"))
+        if validation_profile == "static" and isinstance(validation.get("findings"), list):
+            patch_findings = [f for f in validation["findings"] if f.get("path") in paths]
+            pre_existing = [f for f in validation["findings"] if f.get("path") not in paths]
+            patch_whitespace = run_git(project, ["diff", "--check", "--", *paths])
+            patch_skipped = [p for p in validation.get("skipped_large_paths", []) if p in paths]
+            validation["patch_findings"] = patch_findings
+            validation["pre_existing_findings"] = pre_existing[:50]
+            validation["pre_existing_count"] = len(pre_existing)
+            patch_ok = not patch_findings and bool(patch_whitespace.get("ok")) and not patch_skipped
+        if patch_ok and diff.get("ok"):
             audit("apply_change_set_validated", project, True, "validation passed")
             return {"ok": True, "stage": "validated", "paths": paths, "review": review, "syntax": syntax, "validation": validation,
                     "diff": diff, "added_paths": added_paths, "sha_guarded": bool(expected_head or expected_sha256)}
