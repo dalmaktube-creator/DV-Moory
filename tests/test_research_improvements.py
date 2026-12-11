@@ -326,12 +326,13 @@ class ResearchImprovements(unittest.TestCase):
         import urllib.request
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
+        import httpx2
         token = 'ghp_' + 'F' * 24
         self.add_text('secret-example.txt', 'credential = ' + repr(token) + '\n')
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
-        env = {**os.environ, 'MOORY_ROOT': str(self.root), 'MOORY_PORT': str(port), 'MOORY_TOOL_PROFILE': 'core', 'MOORY_READ_ONLY': '1'}
+        env = {**os.environ, 'MOORY_ROOT': str(self.root), 'MOORY_PORT': str(port), 'MOORY_TOOL_PROFILE': 'core', 'MOORY_READ_ONLY': '1', 'MOORY_LEGACY_TOKEN': 'readonly-test-token'}
         process = subprocess.Popen([sys.executable, str(SOURCE)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             ready = False
@@ -349,7 +350,7 @@ class ResearchImprovements(unittest.TestCase):
                     break
             self.assertTrue(ready)
             async def check():
-                async with streamable_http_client(f'http://127.0.0.1:{port}/mcp') as streams:
+                async with httpx2.AsyncClient(headers={'Authorization': 'Bearer readonly-test-token'}) as http_client, streamable_http_client(f'http://127.0.0.1:{port}/mcp', http_client=http_client) as streams:
                     async with ClientSession(streams[0], streams[1]) as client:
                         await client.initialize()
                         tools = await client.list_tools()
