@@ -32,6 +32,14 @@ if [[ -n $DOMAIN && -r $TOKEN_FILE ]]; then
   ENDPOINT="https://${AUTHORITY}/mcp"
   unauth_code=$(curl -sS -o /dev/null -w '%{http_code}' "$ENDPOINT")
   [[ $unauth_code == 401 ]] || fail "public endpoint must reject unauthenticated requests"
+  # OAuth discovery is unauthenticated by design. If the pre-auth Caddy
+  # Bearer-only rule survived the upgrade it returns 401 here even though
+  # legacy-token MCP calls below still pass, so check it explicitly:
+  # per-agent tokens and the whole OAuth flow depend on it being gone.
+  # The old updater installs this healthcheck from the pulled source, so
+  # this gate also applies to upgrades driven by the pre-auth updater.
+  metadata=$(curl --fail-with-body -sS "https://${AUTHORITY}/.well-known/oauth-protected-resource/mcp") || fail "OAuth protected-resource metadata request (pre-auth Caddy rule may still block per-agent/OAuth auth)"
+  grep -q 'authorization_servers' <<<"${metadata:-}" || fail "OAuth protected-resource metadata response"
   MCP_ACCEPT='Accept: application/json, text/event-stream'
   initialize=$(curl --fail-with-body -sS -H @"$AUTH_HEADER" -H "$MCP_ACCEPT" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"moory-health","version":"1"}}}' "$ENDPOINT") || fail "MCP initialize request"
   grep -q 'protocolVersion' <<<"${initialize:-}" || fail "MCP initialize response"

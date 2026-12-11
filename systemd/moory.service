@@ -17,7 +17,11 @@ ExecStartPre=+/bin/sh -c "test ! -L @MOORY_ROOT@/state && /usr/bin/install -d -o
 # pattern before start (idempotent; no-op once migrated). The old updater
 # does not install the lib copy, so fall back to the source checkout it
 # pulled. Only a root-owned, non-symlink script is executed.
-ExecStartPre=+/bin/sh -c "for s in /usr/local/lib/moory/migrate-caddy-auth.sh /opt/moory/scripts/migrate-caddy-auth.sh; do if [ -x \"$s\" ] && [ ! -L \"$s\" ] && [ \"$(stat -c %u \"$s\")\" = 0 ]; then exec \"$s\"; fi; done"
+# NOTE: no shell variables here. systemd expands $VAR in Exec lines
+# itself (unknown variables become empty) before /bin/sh ever sees the
+# command, which silently turned the previous loop into a no-op and
+# left the pre-auth Caddy rule in place after a "successful" upgrade.
+ExecStartPre=+/bin/sh -c "if [ -x /usr/local/lib/moory/migrate-caddy-auth.sh ] && [ ! -L /usr/local/lib/moory/migrate-caddy-auth.sh ] && [ -O /usr/local/lib/moory/migrate-caddy-auth.sh ]; then exec /usr/local/lib/moory/migrate-caddy-auth.sh; fi; if [ -x /opt/moory/scripts/migrate-caddy-auth.sh ] && [ ! -L /opt/moory/scripts/migrate-caddy-auth.sh ] && [ -O /opt/moory/scripts/migrate-caddy-auth.sh ]; then exec /opt/moory/scripts/migrate-caddy-auth.sh; fi"
 ExecStart=@MOORY_ROOT@/venv/bin/python @MOORY_ROOT@/app/server.py
 Restart=on-failure
 RestartSec=5
