@@ -318,7 +318,9 @@ mcp = CompactMCPServer(
     instructions=(
         "Moory executes deterministic work; the connected agent reasons and decides. Start context work with "
         "worker_context detail=summary, escalate to evidence before editing, and use full only when evidence is "
-        "truncated, ambiguous, contradictory, or insufficient. Read exact current file ranges before patching. "
+        "truncated, ambiguous, contradictory, or insufficient. For code search use worker_context operation=search "
+        "(detail summary/evidence/full controls context size) or search_tracked_code; both accept regex=true for "
+        "extended regular expressions, ignore_case, and path_contains. Read exact current file ranges before patching. "
         "Only use registered projects and approved branches. Never expose secrets, force-push, rewrite history, "
         "delete repositories, or run arbitrary shell commands. Validate changes before commit and push. "
         + OPERATION_AUTHORIZATION_GUIDANCE
@@ -1294,29 +1296,58 @@ def _masked_search_source(project, path, ref, cache):
     return cache[key]
 
 
+def _search_grep_args(text: str, regex: bool, ignore_case: bool) -> list[str]:
+    """Build bounded git-grep arguments for fixed-text or extended-regex search."""
+    args = ["grep", "-n", "-I"]
+    if ignore_case:
+        args.append("-i")
+    args.append("-E" if regex else "--fixed-strings")
+    args.extend(["-e", text])
+    return args
+
+
+def _valid_path_contains(path_contains: str) -> bool:
+    return len(path_contains) <= 200 and "\n" not in path_contains and "\r" not in path_contains
+
+
 @mcp.tool()
 def search_tracked_code(
     project: ProjectName,
     text: str,
     maximum_results: int = 50,
     ref: str = "",
+    regex: bool = False,
+    ignore_case: bool = False,
+    path_contains: str = "",
 ) -> dict:
-    """Search tracked project files for fixed text."""
+    """Search tracked files by fixed text or, with regex=true, extended regular expression.
+
+    Optional ignore_case and path_contains (substring of the file path) narrow results.
+    For context around matches use worker_context operation=search with detail
+    summary (match line only), evidence (3 lines around), or full (12 lines around).
+    """
     if not text or len(text) > 200:
         return {"ok": False, "error": "Search text must be 1 to 200 characters"}
+    if not _valid_path_contains(path_contains):
+        return {"ok": False, "error": "path_contains must be at most 200 characters without newlines"}
 
     safe_limit = max(1, min(maximum_results, 100))
     ref_ok, resolved_ref = resolve_read_ref(project, ref)
     if not ref_ok:
         return {"ok": False, "error": resolved_ref}
-    args = ["grep", "-n", "-I", "--fixed-strings", "-e", text]
+    args = _search_grep_args(text, regex, ignore_case)
     if resolved_ref:
         args.append(resolved_ref)
     result = run_git(project, args, output_limit=1_000_000)
+    if regex and result["exit_code"] not in (0, 1):
+        return {"ok": False, "error": "Invalid regular expression"}
     if result["exit_code"] == 1:
         if resolved_ref:
             return {"ok": True, "ref": ref, "resolved_ref": resolved_ref, "matches": [], "total_safe_matches": 0, "truncated": False, "filtered_sensitive_matches": 0}
-        return {"ok": True, "exit_code": 0, "output": "", "error": ""}
+        return {"ok": True, "exit_code": 0, "output": "", "error": "", "search_mode": "regex" if regex else "fixed",
+                "ignore_case": ignore_case, "path_contains": path_contains, "total_safe_matches": 0,
+                "truncated": False, "filtered_sensitive_matches": 0, "unavailable_matches": 0,
+                "preview_truncated": False, "redacted": False}
     if not result["ok"]:
         return result
     candidates = []
@@ -1327,6 +1358,8 @@ def search_tracked_code(
         match = re.match(r"^(.+?):(\d+):(.*)$", raw)
         if not match or is_sensitive_path(match.group(1)):
             filtered += 1
+            continue
+        if path_contains and path_contains not in match.group(1):
             continue
         candidates.append((match.group(1), int(match.group(2))))
     rendered = []
@@ -1345,7 +1378,8 @@ def search_tracked_code(
         redacted |= masked
         rendered.append(f"{path}:{number}:{preview[:2000]}")
     truncated = bool(result.get("truncated")) or len(candidates) > safe_limit or preview_truncated or bool(unavailable)
-    common = {"total_safe_matches": len(candidates), "truncated": truncated, "filtered_sensitive_matches": filtered,
+    common = {"search_mode": "regex" if regex else "fixed", "ignore_case": ignore_case, "path_contains": path_contains,
+              "total_safe_matches": len(candidates), "truncated": truncated, "filtered_sensitive_matches": filtered,
               "unavailable_matches": unavailable, "preview_truncated": preview_truncated, "redacted": redacted}
     if resolved_ref:
         return {"ok": True, "ref": ref, "resolved_ref": resolved_ref, "matches": rendered, **common}
@@ -1365,6 +1399,11 @@ def moory_capabilities() -> dict:
             "summary": "Use first for orientation; never edit from summary alone.",
             "evidence": "Use for source lines, errors, and facts before deciding a change.",
             "full": "Use only when evidence is truncated, ambiguous, contradictory, or insufficient.",
+        },
+        "search": {
+            "worker_context": "operation=search with detail=summary (match line), evidence (3 lines around), or full (12 lines around)",
+            "search_tracked_code": "flat match list without surrounding context",
+            "options": "both accept regex=true (extended regular expression), ignore_case, and path_contains",
         },
         "rules": [
             "Read the exact latest target range before generating a patch; use read_tracked_files to batch ranges.",
@@ -1480,8 +1519,18 @@ def worker_context(
     query: str = "",
     detail: Literal["summary", "evidence", "full"] = "summary",
     limit: int = 20,
+    regex: bool = False,
+    ignore_case: bool = False,
+    path_contains: str = "",
 ) -> dict:
-    """Start with summary, use evidence before edits, and full only when evidence is insufficient."""
+    """Repository overview or code search with three context levels.
+
+    operation=search finds fixed text, or an extended regular expression with
+    regex=true; ignore_case and path_contains narrow results. detail controls
+    context size: summary = match line only, evidence = 3 lines around each
+    match, full = 12 lines around. Start with summary, use evidence before
+    edits, and full only when evidence is insufficient.
+    """
     # Keep detail=full as an explicit escape hatch; never silently hide unavailable context.
     config = PROJECTS.get(project)
     if config is None:
@@ -1553,11 +1602,15 @@ def worker_context(
 
     if not query or len(query) > 200:
         return {"ok": False, "error": "Search query must be 1 to 200 characters"}
+    if not _valid_path_contains(path_contains):
+        return {"ok": False, "error": "path_contains must be at most 200 characters without newlines"}
     requested = max(1, min(limit, 100))
     safe_limit = min(requested, 10 if detail == "summary" else 30 if detail == "evidence" else 100)
-    grep = run_git(project, ["grep", "-n", "-I", "--fixed-strings", "--", query], output_limit=2_000_000)
+    grep = run_git(project, _search_grep_args(query, regex, ignore_case), output_limit=2_000_000)
+    if regex and grep["exit_code"] not in (0, 1):
+        return {"ok": False, "error": "Invalid regular expression"}
     if grep["exit_code"] == 1:
-        return {"ok": True, "operation": "search", "detail": detail, "query": query, "matches": [], "total_matches": 0, "truncated": False, "available_detail_levels": list(DETAIL_LEVELS), "next_recommended_action": "Try another fixed-text query or inspect the repository overview."}
+        return {"ok": True, "operation": "search", "detail": detail, "query": query, "search_mode": "regex" if regex else "fixed", "ignore_case": ignore_case, "path_contains": path_contains, "matches": [], "total_matches": 0, "truncated": False, "available_detail_levels": list(DETAIL_LEVELS), "next_recommended_action": "Try another query or inspect the repository overview."}
     if not grep["ok"]:
         return grep
     raw_matches = grep["output"].splitlines()
@@ -1567,6 +1620,8 @@ def worker_context(
         parsed = re.match(r"^(.+):(\d+):(.*)$", raw)
         if not parsed or safe_search_candidate(project, parsed.group(1)) is None:
             filtered_sensitive_matches += 1
+            continue
+        if path_contains and path_contains not in parsed.group(1):
             continue
         safe_raw_matches.append(raw)
     matches: list[dict[str, Any]] = []
@@ -1602,6 +1657,9 @@ def worker_context(
         "operation": "search",
         "detail": detail,
         "query": query,
+        "search_mode": "regex" if regex else "fixed",
+        "ignore_case": ignore_case,
+        "path_contains": path_contains,
         "matches": matches,
         "total_matches": len(safe_raw_matches),
         "filtered_sensitive_matches": filtered_sensitive_matches,
