@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Auth phase B: small OAuth 2.1 authorization server inside Moory on the same domain/port for ChatGPT and Claude connectors — Protected Resource and Authorization Server metadata, CIMD and DCR with domain/redirect allowlists, passkey owner login and consent (ChatGPT read-only by default), PKCE S256, resource/audience binding, iss, opaque hashed access tokens, rotating refresh with reuse detection, and revocation. Enrollment via `moory oauth enroll-passkey`.
+
 - Auth phase A: unified in-app agent identity with per-agent hashed tokens (scopes, allowed projects, tool profile, expiry/revoke/rotate), Bearer and x-api-key acceptance, legacy shared token mapped to a temporary legacy identity, identity-aware tool listing/call authorization and audit, failed-auth rate limiting, and a local token CLI. Caddy no longer checks the token; Moory enforces auth so identity reaches audit.
 
 - Complete discoverability: catalog core matches the core profile exactly, catalog all lists every registered tool once (core/git/github/other derived from registration), and capabilities/instructions document cursors, budgets, structured errors, symbol confidence, diff review, CI root causes and commit guards.
