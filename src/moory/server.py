@@ -3970,7 +3970,7 @@ def validate_project(project: ProjectName, extra_paths: list[str] = [],
         if not listed.get("ok"):
             return listed
         paths = list(dict.fromkeys(collected + extra_paths))
-        incomplete = total_listed > 2000 or bool(listed.get("truncated"))
+        incomplete = total_listed > 2000
     root = config["path"].resolve()
     findings: list[dict[str, Any]] = []
     checked = {"python": 0, "json": 0, "toml": 0}

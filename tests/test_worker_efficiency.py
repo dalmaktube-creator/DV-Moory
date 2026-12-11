@@ -222,8 +222,9 @@ class WorkerEfficiency(unittest.TestCase):
         original = self.m.run_git
         def git(project, args, **kwargs):
             r = original(project, args, **kwargs)
-            if args == ['ls-files']:
-                r['truncated'] = True
+            if args == ['ls-files'] and kwargs.get('line_sink'):
+                for n in range(2001):
+                    kwargs['line_sink'](f'extra{n}.py', 0, False)
             return r
         self.m.run_git = git
         r = self.m.validate_project('demo')
