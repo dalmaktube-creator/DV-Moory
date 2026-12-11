@@ -231,6 +231,12 @@ def legacy_token() -> str:
     token = os.environ.get("MOORY_LEGACY_TOKEN", "").strip()
     if token:
         return token
+    # The unit loads /etc/moory/caddy.env as an EnvironmentFile, so the
+    # pre-auth shared token arrives as MOORY_TOKEN even though the file
+    # itself is root-only and unreadable by the service user.
+    token = os.environ.get("MOORY_TOKEN", "").strip()
+    if token:
+        return token
     path = Path(os.environ.get("MOORY_LEGACY_TOKEN_FILE", "/etc/moory/caddy.env"))
     try:
         for line in path.read_text(encoding="utf-8").splitlines():

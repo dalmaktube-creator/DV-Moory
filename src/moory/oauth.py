@@ -60,7 +60,19 @@ def _hash(value: str) -> str:
 
 
 def public_base() -> str:
-    return os.environ.get("MOORY_PUBLIC_URL", "").rstrip("/")
+    base = os.environ.get("MOORY_PUBLIC_URL", "").rstrip("/")
+    if base:
+        return base
+    # Pre-auth installs have no MOORY_PUBLIC_URL in install.env (the old
+    # updater never rewrites it); derive it from the domain settings the
+    # old installer did record.
+    domain = os.environ.get("MOORY_DOMAIN", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?", domain) or ".." in domain:
+        return ""
+    port = os.environ.get("MOORY_HTTPS_PORT", "443").strip()
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        return ""
+    return f"https://{domain}" + ("" if port == "443" else f":{port}")
 
 
 def redirect_allowed(uri: str) -> bool:
