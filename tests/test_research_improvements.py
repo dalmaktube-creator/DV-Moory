@@ -74,6 +74,28 @@ class ResearchImprovements(unittest.TestCase):
             self.assertNotIn(secret, json.dumps(result))
             self.assertTrue(result["matches"][0]["redacted"])
 
+    def test_regex_search_modes_and_discoverability(self):
+        self.add_text("alpha.py", "def deposit_bonus_for(user):\n    return 1\nVALUE = 2\n")
+        self.add_text("beta.py", "def other_bonus(user):\n    return 3\n")
+        self.git("commit", "-qm", "synthetic regex fixture")
+        fixed = self.m.search_tracked_code("demo", "def .*bonus")
+        self.assertEqual(fixed["total_safe_matches"], 0)
+        regex = self.m.search_tracked_code("demo", r"def [a-z_]*bonus[a-z_]*\(", regex=True)
+        self.assertTrue(regex["ok"])
+        self.assertEqual(regex["search_mode"], "regex")
+        self.assertEqual(regex["total_safe_matches"], 2)
+        narrowed = self.m.search_tracked_code("demo", r"def [a-z_]*bonus", regex=True, path_contains="alpha")
+        self.assertEqual(narrowed["total_safe_matches"], 1)
+        insensitive = self.m.worker_context("demo", operation="search", query="value = [0-9]", detail="evidence", regex=True, ignore_case=True)
+        self.assertEqual(insensitive["total_matches"], 1)
+        self.assertIn("context", insensitive["matches"][0])
+        invalid = self.m.worker_context("demo", operation="search", query="[", regex=True)
+        self.assertFalse(invalid["ok"])
+        self.assertIn("Invalid regular expression", invalid["error"])
+        capabilities = self.m.moory_capabilities()
+        self.assertIn("regex=true", capabilities["search"]["options"])
+        self.assertIn("evidence", capabilities["search"]["worker_context"])
+
     def test_inventory_cache_changes_on_staged_addition_and_deletion(self):
         first = self.m.worker_context('demo')
         self.add_text('new.py', 'value = 3\n')

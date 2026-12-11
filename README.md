@@ -24,7 +24,7 @@ sudo moory
 
 Moory keeps reasoning with the connected agent and moves deterministic repository work to the server.
 
-- `worker_context` provides a compact repository overview or fixed-text code search.
+- `worker_context` provides a compact repository overview or code search (fixed text, or extended regex with `regex=true`, plus `ignore_case` and `path_contains` filters); `search_tracked_code` offers the same search options as a flat match list.
 - `detail=summary` minimizes routine output, `detail=evidence` includes nearby source context, and `detail=full` is an explicit escape hatch.
 - Results are bounded and report truncation instead of silently hiding additional matches.
 - `moory_capabilities` teaches connected agents when to escalate context and why summary alone is not edit evidence.
