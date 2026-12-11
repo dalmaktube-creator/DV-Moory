@@ -174,6 +174,14 @@ class OAuthTests(unittest.TestCase):
         _, status, _, payload = self.http.call("POST", "/oauth/token", refresh_form)
         self.assertEqual(status, 200)
         rotated = json.loads(payload)
+        # immediate reuse is a client race (grace); aged reuse is theft
+        _, status, _, _ = self.http.call("POST", "/oauth/token", refresh_form)
+        self.assertEqual(status, 200)
+        def age(data):
+            for record in data["refresh"].values():
+                if record.get("used"):
+                    record["used_at"] = 0
+        self.store.mutate(age)
         _, status, _, _ = self.http.call("POST", "/oauth/token", refresh_form)
         self.assertEqual(status, 400)
         self.assertIsNone(self.store.authenticate_access(

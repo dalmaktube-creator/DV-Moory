@@ -69,6 +69,8 @@ def redirect_allowed(uri: str) -> bool:
     parsed = urllib.parse.urlparse(uri)
     if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}:
         return True
+    if re.fullmatch(r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]{1,64}", uri):
+        return True
     return False
 
 
@@ -268,6 +270,8 @@ def _parse_auth_data(auth_data: bytes, rp_id: str) -> dict[str, Any]:
     flags = auth_data[32]
     if not flags & 0x01:
         raise ValueError("user presence required")
+    if not flags & 0x04:
+        raise ValueError("user verification required")
     result: dict[str, Any] = {"flags": flags,
                               "sign_count": int.from_bytes(auth_data[33:37], "big")}
     if flags & 0x40:  # attested credential data
@@ -313,15 +317,16 @@ class OAuthHandler:
     async def handle(self, scope, receive, send) -> bool:
         path = scope.get("path", "")
         method = scope.get("method", "GET")
-        if path == "/.well-known/oauth-protected-resource/mcp":
+        if path in {"/.well-known/oauth-protected-resource/mcp",
+                    "/.well-known/oauth-protected-resource"}:
             await self._json(send, 200, {
                 "resource": self.resource,
                 "authorization_servers": [self.base],
-                "scopes_supported": list(SCOPES),
-                "bearer_methods_supported": ["header"]})
+                "scopes_supported": ["moory:read", "moory:write"],
+                "bearer_methods_supported": ["header"],
+                "resource_name": "DV-Moory"})
             return True
-        if path in {"/.well-known/oauth-authorization-server",
-                    "/.well-known/openid-configuration"}:
+        if path == "/.well-known/oauth-authorization-server":
             await self._json(send, 200, {
                 "issuer": self.base,
                 "authorization_endpoint": f"{self.base}/oauth/authorize",
@@ -329,10 +334,12 @@ class OAuthHandler:
                 "registration_endpoint": f"{self.base}/oauth/register",
                 "revocation_endpoint": f"{self.base}/oauth/revoke",
                 "response_types_supported": ["code"],
+                "response_modes_supported": ["query"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"],
-                "scopes_supported": list(SCOPES),
+                "revocation_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": ["moory:read", "moory:write", "offline_access"],
                 "client_id_metadata_document_supported": True,
                 "authorization_response_iss_parameter_supported": True})
             return True
@@ -440,7 +447,22 @@ class OAuthHandler:
                 return None
             doc = json.loads(raw)
         except Exception:
-            return None
+            pinned = {
+                "https://chatgpt.com/oauth/client.json": {
+                    "client_id": url, "client_name": "ChatGPT",
+                    "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+                    "cimd": True},
+                "https://claude.ai/oauth/mcp-oauth-client-metadata": {
+                    "client_id": url, "client_name": "Claude",
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                    "cimd": True},
+                "https://claude.ai/oauth/claude-code-client-metadata": {
+                    "client_id": url, "client_name": "Claude Code",
+                    "redirect_uris": ["http://localhost/callback",
+                                      "http://127.0.0.1/callback"],
+                    "cimd": True},
+            }
+            return pinned.get(url)
         if doc.get("client_id") != url:
             return None
         redirects = [u for u in doc.get("redirect_uris", []) if isinstance(u, str)]
@@ -499,8 +521,16 @@ class OAuthHandler:
         client = self.resolve_client(params.get("client_id", ""))
         if client is None:
             return None, "invalid_client"
-        if params.get("redirect_uri") not in client["redirect_uris"]:
-            return None, "invalid_redirect_uri"
+        redirect_uri = params.get("redirect_uri", "")
+        if redirect_uri not in client["redirect_uris"]:
+            def loopback_key(uri: str):
+                parsed = urllib.parse.urlparse(uri)
+                if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}:
+                    return (parsed.hostname, parsed.path)
+                return None
+            key = loopback_key(redirect_uri)
+            if not key or key not in {loopback_key(u) for u in client["redirect_uris"]}:
+                return None, "invalid_redirect_uri"
         if params.get("code_challenge_method") != "S256" or not params.get("code_challenge"):
             return None, "invalid_request: PKCE S256 required"
         resource = params.get("resource", "")
@@ -559,6 +589,9 @@ document.getElementById('passkey').onclick=async()=>{{
         await self._html(send, 200, page)
 
     async def _authorize_submit(self, scope, receive, send) -> None:
+        if self.base and self._headers(scope).get("origin") not in {None, self.base}:
+            await self._html(send, 403, "<h1>Cross-origin request rejected</h1>")
+            return
         form = await self._form(receive)
         if not self._session_ok(scope):
             await self._html(send, 401, "<h1>Sign in with your passkey first</h1>")
@@ -643,6 +676,10 @@ document.getElementById('passkey').onclick=async()=>{{
                     outcome["error"] = "invalid_grant"
                     return
                 if record.get("used"):
+                    if time.time() - float(record.get("used_at", 0)) <= 30:
+                        outcome["record"] = dict(record)
+                        outcome["grace"] = True
+                        return
                     family = record.get("family")
                     data["access"] = {k: v for k, v in data["access"].items()
                                       if v.get("family") != family}
@@ -654,6 +691,7 @@ document.getElementById('passkey').onclick=async()=>{{
                     outcome["error"] = "invalid_grant"
                     return
                 record["used"] = True
+                record["used_at"] = time.time()
                 outcome["record"] = dict(record)
             self.store.mutate(rotate)
             if "error" in outcome:
@@ -716,6 +754,9 @@ document.getElementById('go').onclick=async()=>{
         await self._html(send, 200, page)
 
     async def _passkey(self, scope, receive, send) -> None:
+        if self.base and self._headers(scope).get("origin") not in {None, self.base}:
+            await self._json(send, 403, {"error": "cross-origin request rejected"})
+            return
         path = scope.get("path", "")
         try:
             doc = json.loads(await self._body(receive) or b"{}")
@@ -734,7 +775,7 @@ document.getElementById('go').onclick=async()=>{
                                      {"type": "public-key", "alg": -8},
                                      {"type": "public-key", "alg": -257}],
                 "authenticatorSelection": {"residentKey": "preferred",
-                                           "userVerification": "preferred"},
+                                           "userVerification": "required"},
                 "timeout": 300000, "attestation": "none"})
             return
         if path == "/oauth/passkey/register/verify":
@@ -748,7 +789,7 @@ document.getElementById('go').onclick=async()=>{
             await self._json(send, 200, {
                 "challenge": self._challenge("authenticate"),
                 "rpId": self.rp_id, "timeout": 300000,
-                "userVerification": "preferred",
+                "userVerification": "required",
                 "allowCredentials": [{"type": "public-key", "id": c["id"]}
                                      for c in credentials]})
             return

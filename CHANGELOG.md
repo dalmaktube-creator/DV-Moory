@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- OAuth hardening from design review: PRM at root and /mcp paths, no OIDC discovery, offline_access advertised, ChatGPT per-connection redirects, loopback port-insensitive matching, pinned CIMD fallback for known ChatGPT/Claude metadata URLs, Origin checks on browser POSTs, passkey user-verification required, and a 30-second refresh-rotation grace for client races.
+
 - Auth phase C preparation (not executed): migration runbook in `docs/AUTH-MIGRATION-FA.md`, `moory oauth report` for legacy-token usage and failed-auth counts, and preservation of `MOORY_LEGACY_TOKEN_DISABLED` across Caddy reconfiguration. The legacy token stays enabled until the owner updates the server, enrolls a passkey and proves the new connections live.
 
 - Auth phase B: small OAuth 2.1 authorization server inside Moory on the same domain/port for ChatGPT and Claude connectors — Protected Resource and Authorization Server metadata, CIMD and DCR with domain/redirect allowlists, passkey owner login and consent (ChatGPT read-only by default), PKCE S256, resource/audience binding, iss, opaque hashed access tokens, rotating refresh with reuse detection, and revocation. Enrollment via `moory oauth enroll-passkey`.
