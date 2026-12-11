@@ -8,6 +8,10 @@ Type=simple
 User=moory
 Group=moory
 WorkingDirectory=@MOORY_ROOT@/app
+# Upgrades from pre-auth versions run an old updater that never created
+# state/, while this unit needs it writable. Create it (root, fixed path,
+# refusing a symlink) before the sandboxed main process starts.
+ExecStartPre=+/bin/sh -c "test ! -L @MOORY_ROOT@/state && /usr/bin/install -d -o moory -g moory -m 750 @MOORY_ROOT@/state"
 ExecStart=@MOORY_ROOT@/venv/bin/python @MOORY_ROOT@/app/server.py
 Restart=on-failure
 RestartSec=5
@@ -31,7 +35,7 @@ RestrictRealtime=true
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadOnlyPaths=@MOORY_ROOT@/app @MOORY_ROOT@/config @MOORY_ROOT@/.ssh
-ReadWritePaths=@MOORY_ROOT@/repos @MOORY_ROOT@/logs @MOORY_ROOT@/state
+ReadWritePaths=@MOORY_ROOT@/repos @MOORY_ROOT@/logs -@MOORY_ROOT@/state
 MemoryMax=384M
 CPUQuota=25%
 TasksMax=64

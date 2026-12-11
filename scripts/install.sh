@@ -68,7 +68,8 @@ MOORY_HTTPS_PORT=$HTTPS_PORT
 EOF
 chown root:moory "$INSTALL_CONFIG"; chmod 640 "$INSTALL_CONFIG"
 
-install -d -o moory -g moory -m 750 "$ROOT" "$ROOT/app" "$ROOT/repos" "$ROOT/logs" "$ROOT/state"
+install -d -o moory -g moory -m 750 "$ROOT" "$ROOT/app" "$ROOT/repos" "$ROOT/logs"
+install -d -o moory -g moory -m 750 "$ROOT/state"
 install -d -o root -g moory -m 750 "$ROOT/config"
 install -d -o moory -g moory -m 700 "$ROOT/.ssh"
 
