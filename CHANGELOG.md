@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add deterministic `review_diff` (block: sensitive path, secret in added lines, unsafe path, symlink; warn: deleted/shrunk tests, workflow/lockfile/config, large/binary/executable, new TODO/FIXME, code without test change) and make `apply_change_set` check_only syntax-check the patched post-image in a temp dir without applying or executing repo code.
+
 - Add `find_symbol`, `find_references` and `repo_map`: Python AST definitions/references with exact/name-only/ambiguous confidence, an incremental blob-SHA index, approximate Kotlin/Java outlines (also in `code_outline`), and a character-budgeted repository map. Repository code is parsed, never executed.
 
 - Phase 1a infrastructure: per-project write locks (different projects write in parallel, same project stays serial) with a dedicated audit lock; streaming Git output that keeps the head of stdout, exact byte/character/line counts and process-group timeouts; exact totals with fingerprint cursor pagination and character budgets for search, worker context, tracked-file listing and diff; structured errors (`error_code`/`retryable`/`stage`, GitHub 429 retry hints); `commit_changes` gains optional `expected_head` and subset `paths` guards and returns before/after heads.

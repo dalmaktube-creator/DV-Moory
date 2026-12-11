@@ -128,7 +128,7 @@ class WorkerEfficiency(unittest.TestCase):
         p = self.patch_value() + 'diff --git a/new.py b/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+def broken(\n'
         r = self.m.apply_change_set('demo', p, False)
         self.assertFalse(r['ok'], r)
-        self.assertTrue(r['clean_after_rollback'], r)
+        self.assertEqual(r['stage'], 'preflight_syntax', r)  # caught before applying; no rollback needed
         self.assertFalse((self.repo / 'new.py').exists())
         self.assertEqual((self.repo / 'sample.py').read_text(), 'value = 1\n')
 
