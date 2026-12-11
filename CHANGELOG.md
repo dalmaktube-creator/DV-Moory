@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix Caddy auth migration never running on pre-auth upgrades: the unit's `ExecStartPre` loop used a shell variable, which systemd expands itself (unknown variables become empty) before `/bin/sh` runs, so the migration silently no-opped and per-agent/OAuth requests kept getting 401 from the legacy Caddy rule after a "successful" upgrade. The command now uses literal paths with an ownership check, and the healthcheck (which the old updater installs from the pulled source) additionally requires the unauthenticated OAuth protected-resource metadata endpoint, so an upgrade that leaves the legacy rule in place fails health and rolls back instead of reporting success.
+
 - Fix upgrade from pre-auth installs driven by the old updater (which copies only `server.py`): the server loads `identity.py`/`oauth.py` from the pulled source checkout when they are missing beside it, the unit loads the legacy token from `caddy.env` and migrates the pre-auth Caddy Bearer-only rule before start, `public_base` is derived from the recorded domain, and the CLI gains `moory update` plus working `token`/`oauth` fallbacks.
 
 - OAuth hardening from design review: PRM at root and /mcp paths, no OIDC discovery, offline_access advertised, ChatGPT per-connection redirects, loopback port-insensitive matching, pinned CIMD fallback for known ChatGPT/Claude metadata URLs, Origin checks on browser POSTs, passkey user-verification required, and a 30-second refresh-rotation grace for client races.

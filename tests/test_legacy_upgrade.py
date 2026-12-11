@@ -10,6 +10,8 @@ rule is migrated away before start.
 """
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -225,6 +227,61 @@ class LegacyUpgradeStaticTests(unittest.TestCase):
         server = (SRC / "server.py").read_text()
         self.assertIn("/opt/moory/src/moory", server)
         self.assertIn("_trusted_source_dir", server)
+
+    def test_execstartpre_migration_survives_systemd_expansion(self):
+        # Live incident: the ExecStartPre loop used a shell variable
+        # ($s), but systemd expands $VAR in Exec lines itself -- unknown
+        # variables become empty -- so /bin/sh received a loop over
+        # empty paths, migrated nothing, and exited 0. The upgrade was
+        # declared successful while the pre-auth Caddy rule still
+        # rejected every per-agent token and OAuth request.
+        unit = (ROOT / "systemd/moory.service").read_text()
+        line = next(entry for entry in unit.splitlines()
+                    if entry.startswith("ExecStartPre=")
+                    and "migrate-caddy-auth.sh" in entry)
+        self.assertNotIn(
+            "$", line,
+            "systemd expands $VAR in Exec lines before the shell runs; "
+            "the migration command must not contain shell variables")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            stub = base / "migrate-caddy-auth.sh"
+            marker = base / "migrated"
+            stub.write_text(f"#!/bin/sh\ntouch {marker}\n")
+            stub.chmod(0o755)
+            command = line.removeprefix("ExecStartPre=+")
+            command = command.replace(
+                "/usr/local/lib/moory/migrate-caddy-auth.sh",
+                str(base / "missing-migrate-caddy-auth.sh"))
+            command = command.replace(
+                "/opt/moory/scripts/migrate-caddy-auth.sh", str(stub))
+            argv = shlex.split(command)
+            self.assertEqual(argv[:2], ["/bin/sh", "-c"])
+            script = argv[2]
+            # Simulate systemd variable expansion: $$ is a literal $,
+            # $NAME / ${NAME} expand from the unit environment (empty
+            # for names the unit does not define).
+            script = script.replace("$$", "\0")
+            script = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", "", script)
+            script = re.sub(r"\$[A-Za-z_][A-Za-z0-9_]*", "", script)
+            script = script.replace("\0", "$")
+            result = subprocess.run(
+                ["/bin/sh", "-c", script],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(
+                marker.exists(),
+                "ExecStartPre did not execute the migration script "
+                "after systemd-style variable expansion")
+
+    def test_healthcheck_gates_on_oauth_metadata(self):
+        # The old updater installs healthcheck.sh from the pulled
+        # source, so this gate runs even for pre-auth upgrades: an
+        # upgrade that leaves the Caddy Bearer-only rule in place must
+        # fail health (and roll back) instead of reporting success.
+        health = (ROOT / "scripts/healthcheck.sh").read_text()
+        self.assertIn("/.well-known/oauth-protected-resource/mcp", health)
+        self.assertIn("authorization_servers", health)
 
 
 if __name__ == "__main__":
