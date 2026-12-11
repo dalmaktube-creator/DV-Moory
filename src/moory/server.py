@@ -7046,7 +7046,7 @@ class AuthMiddleware:
         public = os.environ.get("MOORY_PUBLIC_URL", "").rstrip("/")
         challenge = "Bearer"
         if public:
-            challenge += f', resource_metadata="{public}/.well-known/oauth-protected-resource/mcp"'
+            challenge += f', resource_metadata="{public}/.well-known/oauth-protected-resource/mcp", scope="moory:read"'
         body = json.dumps({"error": message}).encode()
         await send({"type": "http.response.start", "status": status,
                     "headers": [(b"content-type", b"application/json"),
