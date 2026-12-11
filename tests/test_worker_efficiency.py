@@ -240,6 +240,7 @@ class WorkerEfficiency(unittest.TestCase):
     def test_streamable_http_sdk_roundtrip(self):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
+        import httpx2
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
@@ -261,7 +262,7 @@ class WorkerEfficiency(unittest.TestCase):
                     break
             self.assertTrue(ready, 'MCP HTTP server did not start')
             async def call():
-                async with streamable_http_client(f'http://127.0.0.1:{port}/mcp', headers={'Authorization': 'Bearer roundtrip-test-token'}) as streams:
+                async with httpx2.AsyncClient(headers={'Authorization': 'Bearer roundtrip-test-token'}) as http_client, streamable_http_client(f'http://127.0.0.1:{port}/mcp', http_client=http_client) as streams:
                     async with ClientSession(streams[0], streams[1]) as client:
                         await client.initialize()
                         result = await client.call_tool('read_tracked_files', {'project': 'demo', 'requests': [{'path': 'sample.py'}]})
