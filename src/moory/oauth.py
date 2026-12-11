@@ -842,6 +842,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("enroll-passkey")
     sub.add_parser("list-clients")
+    sub.add_parser("report")
     revoke = sub.add_parser("revoke-client")
     revoke.add_argument("client_id")
     args = parser.parse_args(argv)
@@ -859,6 +860,29 @@ def main(argv: list[str] | None = None) -> int:
         for client in data["clients"].values():
             print(client["client_id"], client.get("client_name", ""))
         print(f"passkeys: {len(data['credentials'])}")
+    elif args.command == "report":
+        audit_path = root / "logs/audit.jsonl"
+        legacy = failed = denied = 0
+        last_legacy = ""
+        try:
+            for line in audit_path.read_text(encoding="utf-8").splitlines()[-20000:]:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("agent_id") == "legacy":
+                    legacy += 1
+                    last_legacy = str(record.get("time", ""))
+                if record.get("action") == "auth_failed":
+                    failed += 1
+                if record.get("action") == "authz_denied":
+                    denied += 1
+        except OSError:
+            pass
+        print(f"legacy_token_uses={legacy} last_legacy_use={last_legacy or '-'}")
+        print(f"auth_failed={failed} authz_denied={denied}")
+        print("Disable the legacy token only when legacy_token_uses stays 0 "
+              "after all clients moved (MOORY_LEGACY_TOKEN_DISABLED=1).")
     elif args.command == "revoke-client":
         def drop(data):
             data["clients"].pop(args.client_id, None)
