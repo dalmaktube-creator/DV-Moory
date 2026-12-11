@@ -425,7 +425,7 @@ def main() -> None:
             registry[alias] = {
                 "repo": repo,
                 "branch": branch,
-                "write_branches": ["*"],
+                "write_branches": list(existing_entry.get("write_branches") or [branch]),
                 "path": str(clone),
             }
             used.add(alias)
