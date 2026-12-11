@@ -10,6 +10,10 @@ set +a
 ROOT=${MOORY_ROOT:-/srv/moory}
 [[ $ROOT =~ ^/srv/[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ && ! -L $ROOT ]] || { echo "Unsafe Moory root" >&2; exit 1; }
 [[ -d $SOURCE/.git ]] || { echo "Moory source checkout was not found at /opt/moory" >&2; exit 1; }
+# The auth identity/OAuth stores live in state/ and the unit grants it
+# writable; create it before anything can restart the service, so an
+# upgrade from a pre-auth install cannot die on a missing directory.
+install -d -o moory -g moory -m 750 "$ROOT/state"
 BACKUP=$(mktemp -d /root/moory-update-backup.XXXXXX)
 NEXT_VENV=$(mktemp -d "$ROOT/.venv-next.XXXXXX")
 PREVIOUS_VENV="$ROOT/.venv-previous"

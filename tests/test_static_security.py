@@ -205,3 +205,17 @@ assert 'public endpoint must reject unauthenticated requests' in health
 assert 'if /usr/local/lib/moory/healthcheck.sh; then' in update
 assert 'Updated runtime failed end-to-end health checks' in update
 print("In-app identity authentication checks passed")
+
+# Regression: upgrading from a pre-auth install ran the old updater, which
+# never created state/, but the new unit listed it in ReadWritePaths, so
+# systemd killed the service with 226/NAMESPACE and the update rolled back.
+# The unit must tolerate a missing state dir and create it before start,
+# and both install and update must create it owned by moory with mode 750.
+unit = (root / "systemd/moory.service").read_text(encoding="utf-8")
+assert "ReadWritePaths=@MOORY_ROOT@/repos @MOORY_ROOT@/logs -@MOORY_ROOT@/state" in unit
+assert "ExecStartPre=+/bin/sh -c" in unit
+assert "test ! -L @MOORY_ROOT@/state" in unit
+assert "/usr/bin/install -d -o moory -g moory -m 750 @MOORY_ROOT@/state" in unit
+assert 'install -d -o moory -g moory -m 750 "$ROOT/state"' in installer
+assert 'install -d -o moory -g moory -m 750 "$ROOT/state"' in update
+print("State directory upgrade checks passed")
