@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add extended-regex search (`regex=true`), `ignore_case`, and `path_contains` to `worker_context` search and `search_tracked_code`; describe the summary/evidence/full context levels and search options in tool descriptions, server instructions, and `moory_capabilities` so connected agents can discover them.
+
 - Refresh the Moory terminal menu with grouped, adaptive color styling while preserving option numbers. Show the separate laptop lab connection URL and optionally reveal its token locally in option 6.
 
 - Add an opt-in experimental isolated laptop lab: independently authenticated MCP and relay, restricted VM worker, guarded file operations and optional Python test execution. This is not host isolation and has not yet been validated on a Windows VM or production Ubuntu; the relay sees task data. Existing services are not automatically configured.
