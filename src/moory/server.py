@@ -5,6 +5,7 @@ import base64
 import codecs
 import contextlib
 import signal
+import sys
 from collections import OrderedDict
 import importlib.metadata
 import hashlib
@@ -28,6 +29,14 @@ from typing import Any, Literal
 
 import jwt
 from mcp.server import MCPServer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from identity import (CURRENT_IDENTITY, Identity, IdentityStore,
+                          authenticate_token)
+except ImportError:  # package import (tests, tooling)
+    from moory.identity import (CURRENT_IDENTITY, Identity, IdentityStore,
+                                authenticate_token)
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 ProjectName = str
@@ -79,6 +88,7 @@ def load_projects() -> dict[str, dict[str, Any]]:
 
 
 PROJECTS = load_projects()
+IDENTITY_STORE = IdentityStore(ROOT / "config/identities.json")
 AUDIT_LOG = ROOT / "logs/audit.jsonl"
 PATCH_TMP_DIR = ROOT / "logs"
 GITHUB_AUTH_CONFIG = ROOT / "config/github-auth.env"
@@ -276,6 +286,37 @@ def _tool_exposed(name: str) -> bool:
     return name.startswith("github_") or name in {"server_diagnostics", "moory_capabilities", "moory_tool_catalog"}
 
 
+ADMIN_TOOL_MARKERS = ("repository_settings", "collaborator", "ruleset",
+                      "environments", "environment", "actions_variable",
+                      "secret_scanning", "code_scanning", "dependabot",
+                      "pages", "deployment", "custom_property", "invitation")
+
+
+def _required_scope(name: str) -> str:
+    if _is_read_tool(name):
+        return "moory:read"
+    if any(marker in name for marker in ADMIN_TOOL_MARKERS):
+        return "moory:admin"
+    return "moory:write"
+
+
+def _identity_tool_allowed(name: str, identity: Identity | None) -> bool:
+    if identity is None:
+        return True  # local operator / direct call; HTTP layer enforces auth
+    if identity.read_only and not _is_read_tool(name):
+        return False
+    if not identity.has_scope(_required_scope(name)):
+        return False
+    profile = identity.tool_profile
+    if profile == "core":
+        return name in CORE_TOOLS
+    if profile == "research":
+        return _is_read_tool(name)
+    if profile == "github":
+        return name.startswith("github_") or name in {"server_diagnostics", "moory_capabilities", "moory_tool_catalog"}
+    return True
+
+
 class CompactMCPServer(MCPServer):
     """Compact and sanitize text outputs; preserve schemas and structured content."""
 
@@ -295,6 +336,13 @@ class CompactMCPServer(MCPServer):
             return super(CompactMCPServer, self).tool(*args, **options)(function)
         return register
 
+    async def list_tools(self) -> Any:
+        tools = await super().list_tools()
+        identity = CURRENT_IDENTITY.get()
+        if identity is None:
+            return tools
+        return [tool for tool in tools if _identity_tool_allowed(tool.name, identity)]
+
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
         started = time.monotonic()
         result = None
@@ -305,6 +353,26 @@ class CompactMCPServer(MCPServer):
             if not _tool_exposed(name):
                 failed = True
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text="Tool is disabled by the server's operator-controlled policy.")])
+                return result
+            identity = CURRENT_IDENTITY.get()
+            if identity is not None and not _identity_tool_allowed(name, identity):
+                failed = True
+                audit("authz_denied", str(arguments.get("project", "")), False,
+                      f"tool={name} scope={_required_scope(name)}")
+                payload = _err("insufficient_scope",
+                               f"Identity {identity.agent_id} may not call {name}",
+                               stage="authorization", required_scope=_required_scope(name))
+                result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
+                return result
+            project_arg = arguments.get("project")
+            if identity is not None and isinstance(project_arg, str) and project_arg \
+                    and not identity.project_allowed(project_arg):
+                failed = True
+                audit("authz_denied", project_arg, False, f"tool={name} project_not_allowed")
+                payload = _err("project_not_allowed",
+                               f"Identity {identity.agent_id} may not access project {project_arg}",
+                               stage="authorization")
+                result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
             result = await super().call_tool(name, arguments, context)
             if not isinstance(result, CallToolResult):
@@ -1129,12 +1197,18 @@ def run_git(
     return result
 
 def audit(action: str, project: str, ok: bool, detail: str = "") -> bool:
+    identity = CURRENT_IDENTITY.get()
     record = {
         "time": datetime.now(timezone.utc).isoformat(),
         "action": action,
         "project": project,
         "ok": ok,
         "detail": _mask_sensitive_text(detail)[0][:300],
+        "agent_id": identity.agent_id if identity else "",
+        "auth_method": identity.auth_method if identity else "",
+        "token_id": identity.token_id if identity else "",
+        "client_id": identity.client_id if identity else "",
+        "ip": identity.ip if identity else "",
     }
     try:
         with AUDIT_LOCK, AUDIT_LOG.open("a", encoding="utf-8") as file:
@@ -1257,6 +1331,7 @@ def list_projects() -> dict:
             "write_branches": list(config.get("write_branches") or [config["branch"]]),
         }
         for name, config in PROJECTS.items()
+        if CURRENT_IDENTITY.get() is None or CURRENT_IDENTITY.get().project_allowed(name)
     }
 
 
@@ -6893,16 +6968,91 @@ def github_update_custom_property_values(project: ProjectName, properties: list[
         audit("github_update_custom_property_values", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
 
 
+class AuthMiddleware:
+    """ASGI gate for /mcp: per-agent token, legacy token, or OAuth token.
+
+    Identity is placed in a context variable for list/call authorization
+    and audit. Failed attempts are rate-limited per client IP and audited
+    without ever recording the presented token.
+    """
+
+    def __init__(self, app: Any):
+        self.app = app
+        self._failures: dict[str, list[float]] = {}
+        self._failures_lock = threading.Lock()
+
+    def _rate_limited(self, ip: str) -> bool:
+        now = time.monotonic()
+        with self._failures_lock:
+            recent = [t for t in self._failures.get(ip, []) if now - t < 60]
+            self._failures[ip] = recent
+            return len(recent) >= 20
+
+    def _record_failure(self, ip: str) -> None:
+        with self._failures_lock:
+            self._failures.setdefault(ip, []).append(time.monotonic())
+            if len(self._failures) > 4096:
+                self._failures.clear()
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("path") != "/mcp":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+        client = scope.get("client") or ("", 0)
+        ip = str(headers.get("x-forwarded-for", "").split(",")[0].strip() or client[0])
+        if self._rate_limited(ip):
+            await self._reject(send, 429, "Too many failed authentication attempts")
+            return
+        token = ""
+        authorization = headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        elif headers.get("x-api-key"):
+            token = headers["x-api-key"].strip()
+        identity = authenticate_token(IDENTITY_STORE, token) if token else None
+        if identity is None:
+            self._record_failure(ip)
+            anonymous = Identity(agent_id="anonymous", auth_method="none", ip=ip)
+            reset = CURRENT_IDENTITY.set(anonymous)
+            try:
+                audit("auth_failed", "", False, "invalid or missing token")
+            finally:
+                CURRENT_IDENTITY.reset(reset)
+            await self._reject(send, 401, "Authentication required")
+            return
+        identity.ip = ip
+        reset = CURRENT_IDENTITY.set(identity)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            CURRENT_IDENTITY.reset(reset)
+
+    @staticmethod
+    async def _reject(send: Any, status: int, message: str) -> None:
+        public = os.environ.get("MOORY_PUBLIC_URL", "").rstrip("/")
+        challenge = "Bearer"
+        if public:
+            challenge += f', resource_metadata="{public}/.well-known/oauth-protected-resource/mcp"'
+        body = json.dumps({"error": message}).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"),
+                                (b"www-authenticate", challenge.encode()),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+def build_app() -> Any:
+    return AuthMiddleware(mcp.streamable_http_app(
+        streamable_http_path="/mcp", stateless_http=True, json_response=True,
+        host="127.0.0.1"))
+
+
 def main() -> None:
     """Run the hardened local Streamable HTTP MCP transport."""
-    mcp.run(
-        transport="streamable-http",
-        host="127.0.0.1",
-        port=PORT,
-        streamable_http_path="/mcp",
-        stateless_http=True,
-        json_response=True,
-    )
+    import uvicorn
+    uvicorn.run(build_app(), host="127.0.0.1", port=PORT, log_level="warning")
 
 
 if __name__ == "__main__":

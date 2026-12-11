@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Auth phase A: unified in-app agent identity with per-agent hashed tokens (scopes, allowed projects, tool profile, expiry/revoke/rotate), Bearer and x-api-key acceptance, legacy shared token mapped to a temporary legacy identity, identity-aware tool listing/call authorization and audit, failed-auth rate limiting, and a local token CLI. Caddy no longer checks the token; Moory enforces auth so identity reaches audit.
+
 - Complete discoverability: catalog core matches the core profile exactly, catalog all lists every registered tool once (core/git/github/other derived from registration), and capabilities/instructions document cursors, budgets, structured errors, symbol confidence, diff review, CI root causes and commit guards.
 
 - Incremental validation: parse results cached by content hash, `validate_project` gains `scope=changed`, and `apply_change_set` rolls back only for the patch's own findings while reporting pre-existing unrelated breakage separately.

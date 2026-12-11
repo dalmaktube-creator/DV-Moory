@@ -206,9 +206,9 @@ for relative in (
     text = (root / relative).read_text(encoding="utf-8")
     for marker in ("MOORY_OAUTH", "GitHubOAuthProvider", "oauth.py", "/oauth/", "ChatGPT"):
         assert marker not in text, (relative, marker)
-assert '@unauthorized not header Authorization "Bearer {\\$MOORY_TOKEN}"' in caddy
-assert 'respond @unauthorized 401' in caddy
+assert "Auth is enforced inside Moory" in caddy
+assert "X-Forwarded-For" in caddy
 assert 'public endpoint must reject unauthenticated requests' in health
 assert 'if /usr/local/lib/moory/healthcheck.sh; then' in update
 assert 'Updated runtime failed end-to-end health checks' in update
-print("Bearer-only authentication regression checks passed")
+print("In-app identity authentication checks passed")

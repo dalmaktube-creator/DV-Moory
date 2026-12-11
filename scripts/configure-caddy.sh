@@ -65,12 +65,14 @@ rollback() {
 trap rollback ERR
 
 install -d -o root -g moory -m 750 /etc/moory
+PRESERVED_PROFILE=$(grep -E '^(MOORY_TOOL_PROFILE|MOORY_READ_ONLY|MOORY_PUBLIC_URL)=' "$INSTALL_CONFIG" 2>/dev/null || true)
 cat > "$INSTALL_CONFIG" <<EOF
 MOORY_ROOT=$CURRENT_ROOT
 MOORY_PORT=$PORT
 MOORY_DOMAIN=$DOMAIN
 MOORY_HTTPS_PORT=$HTTPS_PORT
 EOF
+if [[ -n $PRESERVED_PROFILE ]]; then printf '%s\n' "$PRESERVED_PROFILE" >> "$INSTALL_CONFIG"; fi
 chown root:moory "$INSTALL_CONFIG"; chmod 640 "$INSTALL_CONFIG"
 
 install -d -o root -g root -m 755 /etc/caddy/conf.d /etc/systemd/system/caddy.service.d
@@ -102,10 +104,11 @@ ${TLS_OPTIONS}
     request_body {
         max_size 1MB
     }
-    @unauthorized not header Authorization "Bearer {\$MOORY_TOKEN}"
-    respond @unauthorized 401
+    # Auth is enforced inside Moory (per-agent identity); Caddy keeps TLS,
+    # body limits and proxying only.
     reverse_proxy 127.0.0.1:${PORT} {
         header_up Host 127.0.0.1:${PORT}
+        header_up X-Forwarded-For {remote_host}
         transport http {
             dial_timeout 5s
             response_header_timeout 30s
