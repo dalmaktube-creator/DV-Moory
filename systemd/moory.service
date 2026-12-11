@@ -12,12 +12,19 @@ WorkingDirectory=@MOORY_ROOT@/app
 # state/, while this unit needs it writable. Create it (root, fixed path,
 # refusing a symlink) before the sandboxed main process starts.
 ExecStartPre=+/bin/sh -c "test ! -L @MOORY_ROOT@/state && /usr/bin/install -d -o moory -g moory -m 750 @MOORY_ROOT@/state"
+# Pre-auth Caddy configs reject everything except the legacy Bearer token,
+# which would block per-agent tokens and OAuth. Migrate that exact legacy
+# pattern before start (idempotent; no-op once migrated). The old updater
+# does not install the lib copy, so fall back to the source checkout it
+# pulled. Only a root-owned, non-symlink script is executed.
+ExecStartPre=+/bin/sh -c "for s in /usr/local/lib/moory/migrate-caddy-auth.sh /opt/moory/scripts/migrate-caddy-auth.sh; do if [ -x \"$s\" ] && [ ! -L \"$s\" ] && [ \"$(stat -c %u \"$s\")\" = 0 ]; then exec \"$s\"; fi; done"
 ExecStart=@MOORY_ROOT@/venv/bin/python @MOORY_ROOT@/app/server.py
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
 UMask=0077
 EnvironmentFile=/etc/moory/install.env
+EnvironmentFile=-/etc/moory/caddy.env
 
 NoNewPrivileges=true
 PrivateTmp=true

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix upgrade from pre-auth installs driven by the old updater (which copies only `server.py`): the server loads `identity.py`/`oauth.py` from the pulled source checkout when they are missing beside it, the unit loads the legacy token from `caddy.env` and migrates the pre-auth Caddy Bearer-only rule before start, `public_base` is derived from the recorded domain, and the CLI gains `moory update` plus working `token`/`oauth` fallbacks.
+
 - OAuth hardening from design review: PRM at root and /mcp paths, no OIDC discovery, offline_access advertised, ChatGPT per-connection redirects, loopback port-insensitive matching, pinned CIMD fallback for known ChatGPT/Claude metadata URLs, Origin checks on browser POSTs, passkey user-verification required, and a 30-second refresh-rotation grace for client races.
 
 - Auth phase C preparation (not executed): migration runbook in `docs/AUTH-MIGRATION-FA.md`, `moory oauth report` for legacy-token usage and failed-auth counts, and preservation of `MOORY_LEGACY_TOKEN_DISABLED` across Caddy reconfiguration. The legacy token stays enabled until the owner updates the server, enrolls a passkey and proves the new connections live.

@@ -30,7 +30,47 @@ from typing import Any, Literal
 import jwt
 from mcp.server import MCPServer
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+def _auth_modules_present(directory: Path) -> bool:
+    return all((directory / name).is_file() and not (directory / name).is_symlink()
+               for name in ("identity.py", "oauth.py"))
+
+
+def _trusted_source_dir(directory: Path) -> bool:
+    """A fallback module directory must be operator-owned, not writable
+    by unrelated users: root-owned on a server, owned by the test user
+    in a checkout. Symlinks are refused."""
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return False
+        euid = os.geteuid() if hasattr(os, "geteuid") else None
+        egid = os.getegid() if hasattr(os, "getegid") else None
+        for path in (directory, directory / "identity.py", directory / "oauth.py"):
+            info = path.lstat()
+            if path.is_symlink():
+                return False
+            if euid is not None and info.st_uid not in (0, euid):
+                return False
+            if info.st_mode & 0o002:  # world-writable
+                return False
+            if info.st_mode & 0o020 and egid is not None and info.st_gid not in (0, egid):
+                return False
+        return _auth_modules_present(directory)
+    except OSError:
+        return False
+
+
+# Upgrades from a pre-auth install run the OLD updater, which copies only
+# server.py into the app directory -- identity.py/oauth.py never arrive
+# beside it, but the old updater does pull the full source checkout.
+# Load the auth modules from that checkout when they are missing here.
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+if not _auth_modules_present(_HERE):
+    for _candidate in (os.environ.get("MOORY_SOURCE_DIR", ""),
+                       "/opt/moory/src/moory"):
+        if _candidate and _trusted_source_dir(Path(_candidate)):
+            sys.path.insert(0, _candidate)
+            break
 try:
     from identity import (CURRENT_IDENTITY, Identity, IdentityStore,
                           authenticate_token)
@@ -7043,7 +7083,7 @@ class AuthMiddleware:
 
     @staticmethod
     async def _reject(send: Any, status: int, message: str) -> None:
-        public = os.environ.get("MOORY_PUBLIC_URL", "").rstrip("/")
+        public = public_base()
         challenge = "Bearer"
         if public:
             challenge += f', resource_metadata="{public}/.well-known/oauth-protected-resource/mcp", scope="moory:read"'
