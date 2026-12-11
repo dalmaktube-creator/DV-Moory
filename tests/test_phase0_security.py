@@ -48,7 +48,7 @@ class Phase0Security(unittest.TestCase):
 
     def test_local_git_never_loads_credentials_and_hooks_are_disabled(self):
         calls = []
-        real_run = subprocess.run
+        real_run = subprocess.Popen
 
         def capture(*args, **kwargs):
             calls.append((args, kwargs))
@@ -56,7 +56,7 @@ class Phase0Security(unittest.TestCase):
 
         with patch.object(self.m, "load_key_value_file",
                           side_effect=AssertionError("credentials loaded for local git")), \
-                patch.object(self.m.subprocess, "run", capture):
+                patch.object(self.m.subprocess, "Popen", capture):
             result = self.m.run_git("demo", ["status", "--porcelain"])
         self.assertTrue(result["ok"], result)
         command, kwargs = calls[0][0][0], calls[0][1]

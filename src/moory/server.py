@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import ast
+import base64
+import codecs
+import contextlib
+import signal
 from collections import OrderedDict
 import importlib.metadata
 import hashlib
@@ -78,7 +82,49 @@ PROJECTS = load_projects()
 AUDIT_LOG = ROOT / "logs/audit.jsonl"
 PATCH_TMP_DIR = ROOT / "logs"
 GITHUB_AUTH_CONFIG = ROOT / "config/github-auth.env"
-WRITE_LOCK = threading.RLock()
+_PROJECT_LOCKS: dict[str, threading.RLock] = {}
+_PROJECT_LOCKS_GUARD = threading.Lock()
+AUDIT_LOCK = threading.Lock()
+
+
+def project_lock(project: str):
+    """Per-project write lock; unknown projects get a no-op (bodies re-validate)."""
+    if project not in PROJECTS:
+        return contextlib.nullcontext()
+    with _PROJECT_LOCKS_GUARD:
+        lock = _PROJECT_LOCKS.get(project)
+        if lock is None:
+            lock = _PROJECT_LOCKS[project] = threading.RLock()
+    return lock
+
+
+def _err(error_code: str, error: str, *, retryable: bool = False, stage: str = "input", **extra: Any) -> dict:
+    """Structured error; legacy ``error`` text is preserved verbatim."""
+    return {"ok": False, "error": error, "error_code": error_code,
+            "retryable": retryable, "stage": stage, **extra}
+
+
+class MooryError(RuntimeError):
+    """Legacy message via str(), plus machine-readable code/status/retry hints."""
+
+    def __init__(self, error_code: str, error: str, *, retryable: bool = False,
+                 stage: str = "github", status: int | None = None,
+                 retry_after_seconds: int | None = None):
+        super().__init__(error)
+        self.error_code = error_code
+        self.retryable = retryable
+        self.stage = stage
+        self.status = status
+        self.retry_after_seconds = retry_after_seconds
+
+    def as_dict(self) -> dict:
+        extra: dict[str, Any] = {}
+        if self.status is not None:
+            extra["status"] = self.status
+        if self.retry_after_seconds is not None:
+            extra["retry_after_seconds"] = self.retry_after_seconds
+        return _err(self.error_code, str(self), retryable=self.retryable, stage=self.stage, **extra)
+
 TOKEN_LOCK = threading.Lock()
 CONTEXT_CACHE_LOCK = threading.Lock()
 GH_TOKEN_CACHE: dict[str, Any] = {"token": "", "expires_epoch": 0, "expires_at": "", "permissions": {}, "repository_selection": "", "auth_mode": ""}
@@ -277,6 +323,9 @@ class CompactMCPServer(MCPServer):
                 else:
                     safe, count = _safe_payload(parsed)
                     redactions += count
+                    if isinstance(safe, dict) and safe.get("ok") is False and "error_code" not in safe:
+                        safe = {**safe, "error_code": "operation_failed", "retryable": False,
+                                "stage": safe.get("stage", "internal")}
                     failed = failed or isinstance(safe, dict) and safe.get("ok") is False
                     try:
                         text = json.dumps(safe, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -292,7 +341,8 @@ class CompactMCPServer(MCPServer):
             failed = True
             text, spans = _mask_sensitive_text(str(error))
             redactions += len(spans)
-            result = CallToolResult(is_error=True, content=[TextContent(type="text", text=f"{type(error).__name__}: {text[:800]}")])
+            payload = _err("internal_error", f"{type(error).__name__}: {text[:800]}", stage="internal")
+            result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))])
             return result
         finally:
             elapsed = round((time.monotonic() - started) * 1000, 3)
@@ -413,9 +463,22 @@ def _github_http_impl(
             message = str(parsed.get("message", "GitHub API request failed"))
         except (ValueError, AttributeError):
             message = "GitHub API request failed"
-        raise RuntimeError(f"GitHub API HTTP {error.code}: {redact_github_text(message)[:500]}") from None
+        retry_after = None
+        raw_retry = error.headers.get("Retry-After") if error.headers else None
+        if raw_retry and str(raw_retry).isdigit():
+            retry_after = int(raw_retry)
+        elif error.headers and str(error.headers.get("x-ratelimit-reset", "")).isdigit():
+            retry_after = max(0, int(error.headers["x-ratelimit-reset"]) - int(time.time()))
+        rate_limited = error.code == 429 or (error.code == 403 and retry_after is not None)
+        raise MooryError(
+            "rate_limited" if rate_limited else "github_http",
+            f"GitHub API HTTP {error.code}: {redact_github_text(message)[:500]}",
+            retryable=rate_limited or error.code >= 500,
+            status=error.code, retry_after_seconds=retry_after,
+        ) from None
     except urllib.error.URLError as error:
-        raise RuntimeError(f"GitHub API connection failed: {str(error.reason)[:300]}") from None
+        raise MooryError("github_unavailable", f"GitHub API connection failed: {str(error.reason)[:300]}",
+                         retryable=True) from None
 
 
 def _github_http(path: str, *, method: str = "GET", token: str, body: dict[str, Any] | None = None,
@@ -821,19 +884,24 @@ def run_git(
     timeout: int = 45,
     output_limit: int = 200_000,
     network: bool = False,
+    line_sink: Any = None,
+    hash_output: bool = False,
 ) -> dict:
+    """Run git streaming: stdout keeps its head, stderr its tail, counts are exact.
+
+    ``line_sink(line, line_chars, line_truncated)`` sees every stdout line
+    (prefix capped at 256 KiB); ``hash_output`` adds ``output_sha256`` over
+    the full stdout bytes. Memory is bounded by the keep limits, not by
+    total output size.
+    """
     config = PROJECTS.get(project)
     if config is None:
-        return {"ok": False, "exit_code": -1, "output": "", "error": "Unknown project"}
+        return {**_err("unknown_project", "Unknown project"), "exit_code": -1, "output": ""}
 
     path = config["path"]
     if not path.is_dir():
-        return {
-            "ok": False,
-            "exit_code": -1,
-            "output": "",
-            "error": "Project directory is missing",
-        }
+        return {**_err("project_missing", "Project directory is missing", stage="preflight"),
+                "exit_code": -1, "output": ""}
 
     environment = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -854,7 +922,7 @@ def run_git(
         token_path = Path(auth_config.get("GITHUB_TOKEN_PATH", "")).resolve()
         allowed_token_path = (ROOT / "config/github-token").resolve()
         if token_path != allowed_token_path or not token_path.is_file():
-            return {"ok": False, "exit_code": -1, "output": "", "error": "GitHub token path is not allowlisted"}
+            return {**_err("github_auth", "GitHub token path is not allowlisted", stage="github"), "exit_code": -1, "output": ""}
         descriptor, askpass_name = tempfile.mkstemp(prefix=".git-askpass-", dir=ROOT / "logs")
         os.close(descriptor)
         askpass_path = Path(askpass_name)
@@ -869,7 +937,7 @@ def run_git(
         try:
             token, _ = github_installation_token()
         except (ValueError, RuntimeError, OSError) as error:
-            return {"ok": False, "exit_code": -1, "output": "", "error": redact_github_text(str(error))[:500]}
+            return {**_err("github_auth", redact_github_text(str(error))[:500], stage="github"), "exit_code": -1, "output": ""}
         descriptor, token_name = tempfile.mkstemp(prefix=".git-app-token-", dir=ROOT / "logs")
         os.close(descriptor)
         temporary_token_path = Path(token_name)
@@ -886,44 +954,172 @@ def run_git(
         environment["GIT_ASKPASS"] = str(askpass_path)
         environment["MOORY_GITHUB_TOKEN_PATH"] = str(temporary_token_path)
 
+    output_limit = max(0, output_limit)
+    stdout_parts: list[str] = []
+    stderr_tail = ""
+    counts = {"output_bytes": 0, "error_bytes": 0, "output_characters": 0,
+              "error_characters": 0, "output_lines": 0}
+    digest = hashlib.sha256() if hash_output else None
+    timed_out = False
+    returncode = -1
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=",
              "-c", "core.pager=cat", "-c", "diff.external=", "-c", "protocol.ext.allow=never",
              "-C", str(path), *arguments],
-            input=input_text,
-            stdin=None if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            env=environment,
-            check=False,
-            shell=False,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=environment, shell=False, start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "exit_code": -1,
-            "output": "",
-            "error": "Command timed out",
-        }
+
+        def read_stdout() -> None:
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            kept = 0
+            line_buffer = ""
+            line_chars = 0
+            line_truncated = False
+
+            def emit_line() -> None:
+                nonlocal line_buffer, line_chars, line_truncated
+                counts["output_lines"] += 1
+                if line_sink is not None:
+                    line_sink(line_buffer, line_chars, line_truncated)
+                line_buffer, line_chars, line_truncated = "", 0, False
+
+            while True:
+                chunk = proc.stdout.read(65_536)
+                if not chunk:
+                    break
+                counts["output_bytes"] += len(chunk)
+                if digest is not None:
+                    digest.update(chunk)
+                text = decoder.decode(chunk)
+                counts["output_characters"] += len(text)
+                if kept < output_limit:
+                    piece = text[:output_limit - kept]
+                    stdout_parts.append(piece)
+                    kept += len(piece)
+                if line_sink is not None:
+                    start = 0
+                    while True:
+                        newline = text.find("\n", start)
+                        if newline < 0:
+                            segment = text[start:]
+                            line_chars += len(segment)
+                            room = 262_144 - len(line_buffer)
+                            if room > 0:
+                                line_buffer += segment[:room]
+                            line_truncated = line_truncated or len(segment) > room
+                            break
+                        segment = text[start:newline]
+                        line_chars += len(segment)
+                        room = 262_144 - len(line_buffer)
+                        if room > 0:
+                            line_buffer += segment[:room]
+                        line_truncated = line_truncated or len(segment) > room
+                        emit_line()
+                        start = newline + 1
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                counts["output_characters"] += len(tail)
+                if kept < output_limit:
+                    stdout_parts.append(tail[:output_limit - kept])
+                if line_sink is not None:
+                    line_chars += len(tail)
+                    room = 262_144 - len(line_buffer)
+                    if room > 0:
+                        line_buffer += tail[:room]
+                    line_truncated = line_truncated or len(tail) > room
+            if line_sink is not None and line_chars:
+                emit_line()
+
+        def read_stderr() -> None:
+            nonlocal stderr_tail
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            while True:
+                chunk = proc.stderr.read(65_536)
+                if not chunk:
+                    break
+                counts["error_bytes"] += len(chunk)
+                text = decoder.decode(chunk)
+                counts["error_characters"] += len(text)
+                stderr_tail = (stderr_tail + text)[-50_000:]
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                counts["error_characters"] += len(tail)
+                stderr_tail = (stderr_tail + tail)[-50_000:]
+
+        def write_stdin() -> None:
+            try:
+                proc.stdin.write(input_text.encode("utf-8"))
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        threads = [threading.Thread(target=read_stdout, daemon=True),
+                   threading.Thread(target=read_stderr, daemon=True)]
+        if input_text is not None:
+            threads.append(threading.Thread(target=write_stdin, daemon=True))
+        for thread in threads:
+            thread.start()
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                returncode = proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                returncode = proc.wait()
+        for thread in threads:
+            thread.join(timeout=5)
+        for stream in (proc.stdout, proc.stderr, proc.stdin):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     finally:
         if askpass_path is not None:
             askpass_path.unlink(missing_ok=True)
         if temporary_token_path is not None:
             temporary_token_path.unlink(missing_ok=True)
 
-    return {
-        "ok": result.returncode == 0,
-        "exit_code": result.returncode,
-        "output": result.stdout[-output_limit:],
-        "error": result.stderr[-50_000:],
-        "truncated": len(result.stdout) > output_limit or len(result.stderr) > 50_000,
-        "output_characters": len(result.stdout),
-        "error_characters": len(result.stderr),
+    output = "".join(stdout_parts)
+    output_truncated = counts["output_characters"] > len(output)
+    error_truncated = counts["error_characters"] > len(stderr_tail)
+    result = {
+        "ok": returncode == 0 and not timed_out,
+        "exit_code": -1 if timed_out else returncode,
+        "output": output,
+        "error": "Command timed out" if timed_out else stderr_tail,
+        "truncated": output_truncated or error_truncated,
+        "output_truncated": output_truncated,
+        "error_truncated": error_truncated,
+        "timed_out": timed_out,
+        **counts,
     }
-
+    if digest is not None:
+        result["output_sha256"] = digest.hexdigest()
+    if timed_out:
+        mutation = bool(arguments) and arguments[0] in {"push", "commit", "merge", "fetch", "checkout", "apply", "restore", "add"}
+        result.update({"error_code": "git_timeout", "retryable": False,
+                       "stage": "push" if arguments[:1] == ["push"] else "commit" if arguments[:1] == ["commit"] else "git",
+                       **({"outcome_unknown": True} if mutation else {})})
+    elif returncode != 0:
+        result.update({"error_code": "git_failed", "retryable": False, "stage": "git"})
+    return result
 
 def audit(action: str, project: str, ok: bool, detail: str = "") -> bool:
     record = {
@@ -934,7 +1130,7 @@ def audit(action: str, project: str, ok: bool, detail: str = "") -> bool:
         "detail": _mask_sensitive_text(detail)[0][:300],
     }
     try:
-        with AUDIT_LOG.open("a", encoding="utf-8") as file:
+        with AUDIT_LOCK, AUDIT_LOG.open("a", encoding="utf-8") as file:
             file.write(json.dumps(record, ensure_ascii=False) + "\n")
             file.flush()
             os.fsync(file.fileno())
@@ -1025,20 +1221,24 @@ def safe_search_candidate(project: ProjectName, path: str) -> Path | None:
 
 
 def changed_paths(project: ProjectName) -> list[str]:
-    result = run_git(project, ["status", "--porcelain", "--untracked-files=all"])
+    """Changed paths via NUL-separated porcelain (spaces/unicode safe; renames give both paths)."""
+    result = run_git(project, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], output_limit=2_000_000)
     if not result["ok"]:
         return []
-
+    fields = result["output"].split("\x00")
     paths: list[str] = []
-    for line in result["output"].splitlines():
-        if len(line) < 4:
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
             continue
-        path = line[3:]
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1]
-        paths.append(path.strip().strip('"'))
-    return paths
-
+        status, path = entry[:2], entry[3:]
+        paths.append(path)
+        if ("R" in status or "C" in status) and index < len(fields):
+            paths.append(fields[index])
+            index += 1
+    return list(dict.fromkeys(paths))
 
 @mcp.tool()
 def list_projects() -> dict:
@@ -1079,7 +1279,7 @@ def list_branches(project: ProjectName, contains: str = "", limit: int = 100) ->
     """List local and remote branches so any branch can be inspected read-only."""
     config = PROJECTS.get(project)
     if config is None:
-        return {"ok": False, "error": "Unknown project"}
+        return _err("unknown_project", "Unknown project")
     result = run_git(
         project,
         ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)|%(committerdate:iso8601)|%(objectname:short)|%(contents:subject)", "refs/heads", "refs/remotes/origin"],
@@ -1109,7 +1309,7 @@ def recent_commits(project: ProjectName, limit: int = 10, ref: str = "") -> dict
     safe_limit = max(1, min(limit, 20))
     ref_ok, resolved_ref = resolve_read_ref(project, ref)
     if not ref_ok:
-        return {"ok": False, "error": resolved_ref}
+        return _err("invalid_argument", resolved_ref)
     return run_git(
         project,
         [
@@ -1123,8 +1323,8 @@ def recent_commits(project: ProjectName, limit: int = 10, ref: str = "") -> dict
 
 
 @mcp.tool()
-def git_diff(project: ProjectName, staged: bool = False, ref: str = "", compare_to: str = "") -> dict:
-    """Diff the working tree, or compare any two refs read-only; sensitive paths are omitted."""
+def git_diff(project: ProjectName, staged: bool = False, ref: str = "", compare_to: str = "", maximum_chars: int = 60_000) -> dict:
+    """Diff the working tree or two refs; sensitive paths omitted, output budgeted (max 200000)."""
     base = ["diff", "--no-ext-diff", "--no-textconv"]
     if staged:
         base.append("--cached")
@@ -1132,7 +1332,7 @@ def git_diff(project: ProjectName, staged: bool = False, ref: str = "", compare_
         if candidate:
             ref_ok, resolved_ref = resolve_read_ref(project, candidate)
             if not ref_ok:
-                return {"ok": False, "error": resolved_ref}
+                return _err("invalid_argument", resolved_ref)
             base.append(resolved_ref)
     names = run_git(project, [*base, "--name-status", "-z"], output_limit=1_000_000)
     if not names.get("ok"):
@@ -1154,8 +1354,12 @@ def git_diff(project: ProjectName, staged: bool = False, ref: str = "", compare_
         return {"ok": True, "exit_code": 0, "output": "", "error": "", "truncated": False,
                 "output_characters": 0, "error_characters": 0,
                 "filtered_sensitive_files": filtered}
-    result = run_git(project, [*base, "--", *dict.fromkeys(safe_paths)])
+    budget = max(1, min(maximum_chars, 200_000))
+    result = run_git(project, [*base, "--", *dict.fromkeys(safe_paths)], output_limit=budget)
     result["filtered_sensitive_files"] = filtered
+    result["maximum_chars"] = budget
+    result["returned_chars"] = len(result.get("output", ""))
+    result["budget_truncated"] = bool(result.get("output_truncated"))
     return result
 
 
@@ -1165,29 +1369,51 @@ def list_tracked_files(
     contains: str = "",
     limit: int = 200,
     ref: str = "",
+    cursor: str = "",
 ) -> dict:
-    """List tracked files, optionally filtered by part of the path."""
+    """List tracked files (sensitive paths omitted) with exact totals and cursor pagination."""
     ref_ok, resolved_ref = resolve_read_ref(project, ref)
     if not ref_ok:
-        return {"ok": False, "error": resolved_ref}
+        return _err("invalid_argument", resolved_ref)
+    safe_limit = max(1, min(limit, 500))
+    query_text = contains.lower().strip()
+    fingerprint = _repo_fingerprint(project, resolved_ref, content=False)
+    query = _query_fingerprint({"tool": "list_tracked_files", "project": project,
+                                "contains": query_text, "ref": resolved_ref})
+    offset, error = _decode_cursor(cursor, "list_tracked_files", project, fingerprint, query)
+    if error:
+        return error
     arguments = ["ls-tree", "-r", "--name-only", resolved_ref] if resolved_ref else ["ls-files"]
-    result = run_git(project, arguments, output_limit=1_000_000)
+    files: list[str] = []
+    total = 0
+    filtered = 0
+
+    def sink(line: str, _chars: int, _truncated: bool) -> None:
+        nonlocal total, filtered
+        if query_text and query_text not in line.lower():
+            return
+        if is_sensitive_path(line):
+            filtered += 1
+            return
+        if offset <= total < offset + safe_limit:
+            files.append(line)
+        total += 1
+
+    result = run_git(project, arguments, output_limit=0, line_sink=sink)
     if not result["ok"]:
         return result
-
-    safe_limit = max(1, min(limit, 500))
-    query = contains.lower().strip()
-    matched = [
-        line for line in result["output"].splitlines()
-        if not query or query in line.lower()
-    ]
-    files = [line for line in matched if not is_sensitive_path(line)]
-    result["output"] = "\n".join(files[:safe_limit])
-    result["total_files"] = len(files)
-    result["filtered_sensitive_files"] = len(matched) - len(files)
-    result["truncated"] = bool(result.get("truncated")) or len(files) > safe_limit
+    if offset > total:
+        return _err("cursor_invalid", "Cursor offset is beyond the result set; restart without cursor", stage="pagination")
+    next_offset = offset + len(files)
+    result["output"] = "\n".join(files)
+    result["total_files"] = total
+    result["filtered_sensitive_files"] = filtered
+    result["offset"] = offset
+    result["returned_chars"] = len(result["output"])
+    result["truncated"] = next_offset < total
+    result["next_cursor"] = (_encode_cursor("list_tracked_files", project, next_offset, fingerprint, query)
+                             if next_offset < total else None)
     return result
-
 
 def _tracked_file_bytes(project: ProjectName, path: str, ref: str) -> tuple[bytes, str, str]:
     config = PROJECTS.get(project)
@@ -1254,7 +1480,7 @@ def read_tracked_file(
         data, resolved_ref, oid = _tracked_file_bytes(project, path, ref)
         digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 and digest != expected_sha256:
-            return {"ok": False, "error": "Source changed; restart the read", "sha256": digest}
+            return _err("source_changed", "Source changed; restart the read", stage="identity", sha256=digest)
         text, redaction_spans = _mask_sensitive_text(data.decode("utf-8"))
         lines = text.splitlines(keepends=True)
         if start_line < 1 or start_column < 0 or start_line > max(1, len(lines) + 1):
@@ -1290,18 +1516,23 @@ def read_tracked_file(
 def read_tracked_files(project: ProjectName, requests: list[dict[str, Any]], ref: str = "", maximum_chars: int = 40_000) -> dict:
     """Read up to eight exact file ranges in one call; every range keeps its own identity and cursor."""
     if not 1 <= len(requests) <= 8:
-        return {"ok": False, "error": "Request between one and eight file ranges"}
+        return _err("invalid_argument", "Request between one and eight file ranges")
     budget = max(1, min(maximum_chars, 80_000))
     results = []
     allowed = {"path", "start_line", "maximum_lines", "start_column", "maximum_chars", "expected_sha256"}
-    with WRITE_LOCK:
+    if ref:
+        ref_ok, resolved_ref = resolve_read_ref(project, ref)
+        if not ref_ok:
+            return _err("invalid_argument", resolved_ref)
+        ref = resolved_ref
+    if True:
         for request in requests:
             if set(request) - allowed or not isinstance(request.get("path"), str):
-                return {"ok": False, "error": "Invalid file-range request"}
+                return _err("invalid_argument", "Invalid file-range request")
             if any(type(request[k]) is not int for k in ("start_line", "maximum_lines", "start_column", "maximum_chars") if k in request):
-                return {"ok": False, "error": "Range sizes and cursors must be integers"}
+                return _err("invalid_argument", "Range sizes and cursors must be integers")
             if "expected_sha256" in request and not isinstance(request["expected_sha256"], str):
-                return {"ok": False, "error": "Invalid source identity"}
+                return _err("invalid_argument", "Invalid source identity", stage="identity")
             if budget <= 0:
                 results.append({"ok": False, "path": request["path"], "error": "Batch character budget exhausted; request this range separately"})
                 continue
@@ -1342,6 +1573,63 @@ def _valid_path_contains(path_contains: str) -> bool:
     return len(path_contains) <= 200 and "\n" not in path_contains and "\r" not in path_contains
 
 
+def _query_fingerprint(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _encode_cursor(tool: str, project: str, offset: int, fingerprint: str, query: str) -> str:
+    raw = json.dumps({"v": 1, "tool": tool, "project": project, "off": offset,
+                      "fp": fingerprint, "q": query}, sort_keys=True, separators=(",", ":")).encode()
+    return "v1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str, tool: str, project: str, fingerprint: str, query: str) -> tuple[int, dict | None]:
+    """Return (offset, error). A cursor is not a capability; it is revalidated live."""
+    if not cursor:
+        return 0, None
+    try:
+        if not cursor.startswith("v1.") or len(cursor) > 2000:
+            raise ValueError
+        raw = base64.urlsafe_b64decode(cursor[3:] + "=" * (-len(cursor[3:]) % 4))
+        payload = json.loads(raw.decode())
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            raise ValueError
+        offset = payload["off"]
+        if type(offset) is not int or offset < 0:
+            raise ValueError
+    except (ValueError, KeyError, UnicodeError):
+        return 0, _err("cursor_invalid", "Invalid pagination cursor; restart without cursor", stage="pagination")
+    if payload.get("tool") != tool or payload.get("project") != project or payload.get("q") != query:
+        return 0, _err("cursor_mismatch", "Cursor does not match this query; restart without cursor", stage="pagination")
+    if payload.get("fp") != fingerprint:
+        return 0, _err("cursor_stale", "Repository changed during pagination; restart without cursor", stage="pagination")
+    return offset, None
+
+
+def _repo_fingerprint(project: ProjectName, resolved_ref: str = "", *, content: bool = True) -> str:
+    """Fingerprint the exact result set: tree for refs, HEAD+index+dirty diff for worktree."""
+    parts: list[str] = []
+    if resolved_ref:
+        parts.append(resolved_ref)
+        listed = run_git(project, ["ls-tree", "-r", resolved_ref], output_limit=0, hash_output=True)
+        parts.append(listed.get("output_sha256", ""))
+    else:
+        head = run_git(project, ["rev-parse", "HEAD"], output_limit=200)
+        parts.append(head.get("output", "").strip())
+        if content:
+            index = run_git(project, ["ls-files", "-s"], output_limit=0, hash_output=True)
+            parts.append(index.get("output_sha256", ""))
+            status = run_git(project, ["status", "--porcelain=v1", "-z"], output_limit=0, hash_output=True)
+            parts.append(status.get("output_sha256", ""))
+            if status.get("output_characters"):
+                diff = run_git(project, ["diff", "--binary"], output_limit=0, hash_output=True)
+                parts.append(diff.get("output_sha256", ""))
+        else:
+            listed = run_git(project, ["ls-files"], output_limit=0, hash_output=True)
+            parts.append(listed.get("output_sha256", ""))
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
+
+
 @mcp.tool()
 def search_tracked_code(
     project: ProjectName,
@@ -1351,74 +1639,102 @@ def search_tracked_code(
     regex: bool = False,
     ignore_case: bool = False,
     path_contains: str = "",
+    cursor: str = "",
+    maximum_chars: int = 0,
 ) -> dict:
     """Search tracked files by fixed text or, with regex=true, extended regular expression.
 
-    Optional ignore_case and path_contains (substring of the file path) narrow results.
-    For context around matches use worker_context operation=search with detail
-    summary (match line only), evidence (3 lines around), or full (12 lines around).
+    Optional ignore_case and path_contains narrow results. Exact totals and
+    cursor pagination: pass next_cursor back unchanged; a stale cursor
+    (repository changed) fails explicitly. maximum_chars budgets the page.
+    For context use worker_context operation=search (summary/evidence/full).
     """
     if not text or len(text) > 200:
-        return {"ok": False, "error": "Search text must be 1 to 200 characters"}
+        return _err("invalid_argument", "Search text must be 1 to 200 characters")
     if not _valid_path_contains(path_contains):
-        return {"ok": False, "error": "path_contains must be at most 200 characters without newlines"}
-
+        return _err("invalid_argument", "path_contains must be at most 200 characters without newlines")
     safe_limit = max(1, min(maximum_results, 100))
+    budget = max(1, min(maximum_chars or 30_000, 120_000))
     ref_ok, resolved_ref = resolve_read_ref(project, ref)
     if not ref_ok:
-        return {"ok": False, "error": resolved_ref}
+        return _err("invalid_argument", resolved_ref)
+    fingerprint = _repo_fingerprint(project, resolved_ref)
+    query = _query_fingerprint({"tool": "search_tracked_code", "project": project, "text": text,
+                                "regex": regex, "ignore_case": ignore_case,
+                                "path_contains": path_contains, "ref": resolved_ref})
+    offset, error = _decode_cursor(cursor, "search_tracked_code", project, fingerprint, query)
+    if error:
+        return error
     args = _search_grep_args(text, regex, ignore_case)
     if resolved_ref:
         args.append(resolved_ref)
-    result = run_git(project, args, output_limit=1_000_000)
-    if regex and result["exit_code"] not in (0, 1):
-        return {"ok": False, "error": "Invalid regular expression"}
-    if result["exit_code"] == 1:
-        if resolved_ref:
-            return {"ok": True, "ref": ref, "resolved_ref": resolved_ref, "matches": [], "total_safe_matches": 0, "truncated": False, "filtered_sensitive_matches": 0}
-        return {"ok": True, "exit_code": 0, "output": "", "error": "", "search_mode": "regex" if regex else "fixed",
-                "ignore_case": ignore_case, "path_contains": path_contains, "total_safe_matches": 0,
-                "truncated": False, "filtered_sensitive_matches": 0, "unavailable_matches": 0,
-                "preview_truncated": False, "redacted": False}
-    if not result["ok"]:
-        return result
-    candidates = []
+    candidates: list[tuple[str, int]] = []
+    total = 0
     filtered = 0
-    for raw in result["output"].splitlines():
+
+    def sink(raw: str, _chars: int, _truncated: bool) -> None:
+        nonlocal total, filtered
         if resolved_ref:
             raw = raw.removeprefix(resolved_ref + ":")
-        match = re.match(r"^(.+?):(\d+):(.*)$", raw)
+        match = re.match(r"^(.+?):(\d+):", raw)
         if not match or is_sensitive_path(match.group(1)):
             filtered += 1
-            continue
+            return
         if path_contains and path_contains not in match.group(1):
-            continue
-        candidates.append((match.group(1), int(match.group(2))))
-    rendered = []
+            return
+        if offset <= total < offset + safe_limit:
+            candidates.append((match.group(1), int(match.group(2))))
+        total += 1
+
+    result = run_git(project, args, output_limit=0, line_sink=sink)
+    if regex and result["exit_code"] not in (0, 1):
+        return _err("invalid_regex", "Invalid regular expression")
+    if result["exit_code"] not in (0, 1):
+        return result
+    if offset > total:
+        return _err("cursor_invalid", "Cursor offset is beyond the result set; restart without cursor", stage="pagination")
+    rendered: list[str] = []
     unavailable = 0
     preview_truncated = False
     redacted = False
-    source_cache = {}
-    for path, number in candidates[:safe_limit]:
+    returned_chars = 0
+    consumed = 0
+    source_cache: dict = {}
+    for path, number in candidates:
         try:
-            lines, digest, masked = _masked_search_source(project, path, resolved_ref, source_cache)
+            lines, _digest, masked = _masked_search_source(project, path, resolved_ref, source_cache)
             preview = lines[number - 1]
         except (ValueError, OSError, UnicodeError, IndexError):
             unavailable += 1
+            consumed += 1
             continue
+        item = f"{path}:{number}:{preview[:2000]}"
+        if rendered and returned_chars + len(item) > budget:
+            break
         preview_truncated |= len(preview) > 2000
         redacted |= masked
-        rendered.append(f"{path}:{number}:{preview[:2000]}")
-    truncated = bool(result.get("truncated")) or len(candidates) > safe_limit or preview_truncated or bool(unavailable)
-    common = {"search_mode": "regex" if regex else "fixed", "ignore_case": ignore_case, "path_contains": path_contains,
-              "total_safe_matches": len(candidates), "truncated": truncated, "filtered_sensitive_matches": filtered,
-              "unavailable_matches": unavailable, "preview_truncated": preview_truncated, "redacted": redacted}
+        rendered.append(item)
+        returned_chars += len(item)
+        consumed += 1
+    next_offset = offset + consumed
+    budget_truncated = consumed < len(candidates)
+    common = {"search_mode": "regex" if regex else "fixed", "ignore_case": ignore_case,
+              "path_contains": path_contains, "total_safe_matches": total,
+              "filtered_sensitive_matches": filtered, "unavailable_matches": unavailable,
+              "preview_truncated": preview_truncated, "redacted": redacted,
+              "offset": offset, "maximum_chars": budget, "returned_chars": returned_chars,
+              "budget_truncated": budget_truncated,
+              "truncated": next_offset < total or preview_truncated or bool(unavailable),
+              "next_cursor": (_encode_cursor("search_tracked_code", project, next_offset, fingerprint, query)
+                              if next_offset < total else None)}
     if resolved_ref:
         return {"ok": True, "ref": ref, "resolved_ref": resolved_ref, "matches": rendered, **common}
     result.update(common)
+    result["ok"] = True
+    result["exit_code"] = 0
+    result["error"] = ""
     result["output"] = "\n".join(rendered)
     return result
-
 
 @mcp.tool()
 def moory_capabilities() -> dict:
@@ -1460,13 +1776,13 @@ def code_outline(project: ProjectName, path: str, ref: str = "", offset: int = 0
     """Read Python class/function structure without importing code; exact source remains available separately."""
     try:
         if Path(path).suffix.lower() != ".py":
-            return {"ok": False, "error": "Only Python AST outlines are currently supported"}
+            return _err("invalid_argument", "Only Python AST outlines are currently supported")
         if offset < 0 or limit < 1 or limit > 200:
-            return {"ok": False, "error": "Invalid outline cursor or limit"}
+            return _err("invalid_argument", "Invalid outline cursor or limit")
         data, resolved, blob = _tracked_file_bytes(project, path, ref)
         digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 and expected_sha256 != digest:
-            return {"ok": False, "error": "Source changed; restart the outline", "sha256": digest}
+            return _err("source_changed", "Source changed; restart the outline", stage="identity", sha256=digest)
         tree = ast.parse(data.decode("utf-8"), filename=path)
         symbols = []
         def visit(node: ast.AST, parent: str = "") -> None:
@@ -1554,6 +1870,8 @@ def worker_context(
     regex: bool = False,
     ignore_case: bool = False,
     path_contains: str = "",
+    cursor: str = "",
+    maximum_chars: int = 0,
 ) -> dict:
     """Repository overview or code search with three context levels.
 
@@ -1561,14 +1879,15 @@ def worker_context(
     regex=true; ignore_case and path_contains narrow results. detail controls
     context size: summary = match line only, evidence = 3 lines around each
     match, full = 12 lines around. Start with summary, use evidence before
-    edits, and full only when evidence is insufficient.
+    edits, and full only when evidence is insufficient. Search returns exact
+    totals with cursor pagination (next_cursor) and a maximum_chars budget.
     """
     # Keep detail=full as an explicit escape hatch; never silently hide unavailable context.
     config = PROJECTS.get(project)
     if config is None:
-        return {"ok": False, "error": "Unknown project"}
+        return _err("unknown_project", "Unknown project")
     if operation not in {"overview", "search"} or detail not in {"summary", "evidence", "full"}:
-        return {"ok": False, "error": "Invalid worker operation or detail level"}
+        return _err("invalid_argument", "Invalid worker operation or detail level")
 
     head_result = run_git(project, ["rev-parse", "HEAD"])
     if not head_result["ok"]:
@@ -1578,7 +1897,7 @@ def worker_context(
     if not inventory.get("ok"):
         return inventory
     if inventory.get("truncated"):
-        return {"ok": False, "error": "Tracked-file inventory is incomplete", "truncated": True}
+        return _err("inventory_incomplete", "Tracked-file inventory is incomplete", retryable=True, stage="preflight", truncated=True)
     inventory_sha = hashlib.sha256(inventory["output"].encode("utf-8")).hexdigest()
     cache_key = (project, head_sha, inventory_sha)
     with CONTEXT_CACHE_LOCK:
@@ -1633,57 +1952,75 @@ def worker_context(
         return result
 
     if not query or len(query) > 200:
-        return {"ok": False, "error": "Search query must be 1 to 200 characters"}
+        return _err("invalid_argument", "Search query must be 1 to 200 characters")
     if not _valid_path_contains(path_contains):
-        return {"ok": False, "error": "path_contains must be at most 200 characters without newlines"}
+        return _err("invalid_argument", "path_contains must be at most 200 characters without newlines")
     requested = max(1, min(limit, 100))
-    safe_limit = min(requested, 10 if detail == "summary" else 30 if detail == "evidence" else 100)
-    grep = run_git(project, _search_grep_args(query, regex, ignore_case), output_limit=2_000_000)
-    if regex and grep["exit_code"] not in (0, 1):
-        return {"ok": False, "error": "Invalid regular expression"}
-    if grep["exit_code"] == 1:
-        return {"ok": True, "operation": "search", "detail": detail, "query": query, "search_mode": "regex" if regex else "fixed", "ignore_case": ignore_case, "path_contains": path_contains, "matches": [], "total_matches": 0, "truncated": False, "available_detail_levels": list(DETAIL_LEVELS), "next_recommended_action": "Try another query or inspect the repository overview."}
-    if not grep["ok"]:
-        return grep
-    raw_matches = grep["output"].splitlines()
-    safe_raw_matches: list[str] = []
+    safe_limit = min(requested, 50 if detail == "summary" else 30 if detail == "evidence" else 100)
+    budget = max(1, min(maximum_chars or {"summary": 20_000, "evidence": 40_000, "full": 60_000}[detail], 120_000))
+    fingerprint = _repo_fingerprint(project, "")
+    query_fp = _query_fingerprint({"tool": "worker_context", "project": project, "query": query,
+                                   "detail": detail, "regex": regex, "ignore_case": ignore_case,
+                                   "path_contains": path_contains})
+    offset, error = _decode_cursor(cursor, "worker_context", project, fingerprint, query_fp)
+    if error:
+        return error
+    window: list[tuple[str, int]] = []
+    total_matches = 0
     filtered_sensitive_matches = 0
-    for raw in raw_matches:
-        parsed = re.match(r"^(.+):(\d+):(.*)$", raw)
+
+    def sink(raw: str, _chars: int, _truncated: bool) -> None:
+        nonlocal total_matches, filtered_sensitive_matches
+        parsed = re.match(r"^(.+?):(\d+):", raw)
         if not parsed or safe_search_candidate(project, parsed.group(1)) is None:
             filtered_sensitive_matches += 1
-            continue
+            return
         if path_contains and path_contains not in parsed.group(1):
-            continue
-        safe_raw_matches.append(raw)
+            return
+        if offset <= total_matches < offset + safe_limit:
+            window.append((parsed.group(1), int(parsed.group(2))))
+        total_matches += 1
+
+    grep = run_git(project, _search_grep_args(query, regex, ignore_case), output_limit=0, line_sink=sink)
+    if regex and grep["exit_code"] not in (0, 1):
+        return _err("invalid_regex", "Invalid regular expression")
+    if grep["exit_code"] not in (0, 1):
+        return grep
+    if offset > total_matches:
+        return _err("cursor_invalid", "Cursor offset is beyond the result set; restart without cursor", stage="pagination")
     matches: list[dict[str, Any]] = []
     context_radius = 0 if detail == "summary" else 3 if detail == "evidence" else 12
-    source_cache = {}
+    source_cache: dict = {}
     unavailable = 0
     snippets_truncated = False
-    for raw in safe_raw_matches[:safe_limit]:
-        match = re.match(r"^(.+?):(\d+):(.*)$", raw)
-        if not match:
-            continue
-        path, line_text, _ = match.groups()
-        line_number = int(line_text)
+    returned_chars = 0
+    consumed = 0
+    for path, line_number in window:
         try:
             content, digest, redacted = _masked_search_source(project, path, "", source_cache)
             preview = content[line_number - 1]
         except (ValueError, OSError, UnicodeError, IndexError):
             unavailable += 1
+            consumed += 1
             continue
         clipped = len(preview) > 500
         item: dict[str, Any] = {"path": path, "line": line_number, "preview": preview[:500],
                                 "sha256": digest, "redacted": redacted, "preview_truncated": clipped}
         if context_radius:
-            start = max(1, line_number - context_radius)
-            end = min(len(content), line_number + context_radius)
-            context = "\n".join(content[start - 1:end])
+            start_line = max(1, line_number - context_radius)
+            end_line = min(len(content), line_number + context_radius)
+            context = "\n".join(content[start_line - 1:end_line])
             clipped |= len(context) > 12000
-            item.update({"context_start": start, "context_end": end, "context": context[:12000], "context_truncated": len(context) > 12000})
+            item.update({"context_start": start_line, "context_end": end_line, "context": context[:12000],
+                         "context_truncated": len(context) > 12000})
+        item_chars = len(json.dumps(item, ensure_ascii=False))
+        if matches and returned_chars + item_chars > budget:
+            break
         snippets_truncated |= clipped
         matches.append(item)
+        returned_chars += item_chars
+        consumed += 1
+    next_offset = offset + consumed
     return {
         "ok": True,
         "operation": "search",
@@ -1693,14 +2030,19 @@ def worker_context(
         "ignore_case": ignore_case,
         "path_contains": path_contains,
         "matches": matches,
-        "total_matches": len(safe_raw_matches),
+        "total_matches": total_matches,
         "filtered_sensitive_matches": filtered_sensitive_matches,
-        "truncated": bool(grep.get("truncated")) or len(safe_raw_matches) > len(matches) or snippets_truncated,
+        "offset": offset,
+        "maximum_chars": budget,
+        "returned_chars": returned_chars,
+        "budget_truncated": consumed < len(window),
+        "truncated": next_offset < total_matches or snippets_truncated,
         "unavailable_matches": unavailable,
+        "next_cursor": (_encode_cursor("worker_context", project, next_offset, fingerprint, query_fp)
+                        if next_offset < total_matches else None),
         "available_detail_levels": list(DETAIL_LEVELS),
         "next_recommended_action": "Request evidence before editing." if detail == "summary" else "Read exact target ranges; use full only when this evidence is insufficient.",
     }
-
 
 @mcp.tool()
 def prepare_change_context(
@@ -1709,23 +2051,26 @@ def prepare_change_context(
     search_terms: list[str],
     detail: Literal["summary", "evidence", "full"] = "summary",
     limit: int = 20,
+    maximum_chars: int = 40_000,
 ) -> dict:
     """Search several bounded terms in one call and rank the files that deserve exact reads before editing."""
     clean_objective = objective.strip()
     if not clean_objective or len(clean_objective) > 500:
-        return {"ok": False, "error": "Objective must be 1 to 500 characters"}
+        return _err("invalid_argument", "Objective must be 1 to 500 characters")
     if detail not in DETAIL_LEVELS:
-        return {"ok": False, "error": "Invalid detail level"}
+        return _err("invalid_argument", "Invalid detail level")
     terms = list(dict.fromkeys(term.strip() for term in search_terms if term.strip()))
     if not terms or len(terms) > 8 or any(len(term) > 200 for term in terms):
-        return {"ok": False, "error": "Provide 1 to 8 search terms, each at most 200 characters"}
+        return _err("invalid_argument", "Provide 1 to 8 search terms, each at most 200 characters")
     safe_limit = max(1, min(limit, 50))
+    budget = max(1, min(maximum_chars, 120_000))
+    per_term_budget = max(2_000, budget // len(terms))
     searches: list[dict[str, Any]] = []
     scores: dict[str, int] = {}
     unavailable: dict[str, str] = {}
     truncated = False
     for term in terms:
-        result = worker_context(project, operation="search", query=term, detail=detail, limit=safe_limit)
+        result = worker_context(project, operation="search", query=term, detail=detail, limit=safe_limit, maximum_chars=per_term_budget)
         if not result.get("ok"):
             unavailable[term] = str(result.get("error", "Search unavailable"))[:300]
             continue
@@ -1745,6 +2090,7 @@ def prepare_change_context(
         "searches": searches,
         "ranked_files": ranked,
         "truncated": truncated,
+        "maximum_chars": budget,
         "unavailable": unavailable,
         "next_recommended_action": "Read exact ranges in the top-ranked files before generating a patch.",
     }
@@ -1802,7 +2148,7 @@ def validate_project(project: ProjectName, extra_paths: list[str] = []) -> dict:
     """Run bounded static validation without executing repository code."""
     config = PROJECTS.get(project)
     if config is None:
-        return {"ok": False, "error": "Unknown project"}
+        return _err("unknown_project", "Unknown project")
     whitespace = validate_changes(project, staged=False)
     listed = run_git(project, ["ls-files"], output_limit=2_000_000)
     if not listed.get("ok"):
@@ -1852,17 +2198,17 @@ def validate_project(project: ProjectName, extra_paths: list[str] = []) -> dict:
 @mcp.tool()
 def sync_project(project: ProjectName) -> dict:
     """Fetch and fast-forward only the approved branch. Modifies the local clone."""
-    with WRITE_LOCK:
+    with project_lock(project):
         allowed, reason = guard_project(project, require_clean=True)
         if not allowed:
             audit("sync", project, False, reason)
-            return {"ok": False, "error": reason}
+            return _err("blocked_branch" if reason.startswith("Blocked branch") else "dirty_worktree" if reason == "Working tree must be clean" else "preflight_failed", reason, stage="preflight")
 
         if not audit("sync_preflight", project, True, "write preflight"):
-            return {"ok": False, "error": "Audit log unavailable; sync blocked"}
+            return _err("audit_unavailable", "Audit log unavailable; sync blocked", retryable=True, stage="audit")
         ok_branch, branch = current_branch(project)
         if not ok_branch:
-            return {"ok": False, "error": branch}
+            return _err("preflight_failed", branch, stage="preflight")
         fetch = run_git(project, ["fetch", "origin", branch], timeout=90, network=True)
         if not fetch["ok"]:
             audit("sync", project, False, fetch["error"])
@@ -1876,20 +2222,20 @@ def sync_project(project: ProjectName) -> dict:
 @mcp.tool()
 def checkout_branch(project: ProjectName, branch: str, confirmation: str = "") -> dict:
     """Switch the local clone to a writable branch. Requires a clean working tree."""
-    with WRITE_LOCK:
+    with project_lock(project):
         if project not in PROJECTS:
-            return {"ok": False, "error": "Unknown project"}
+            return _err("unknown_project", "Unknown project")
         if confirmation.strip() != f"CHECKOUT {project} {branch}":
-            return {"ok": False, "error": f"Confirmation must be 'CHECKOUT {project} {branch}'"}
+            return _err("confirmation_mismatch", f"Confirmation must be 'CHECKOUT {project} {branch}'", stage="preflight")
         if not branch_write_allowed(project, branch):
-            return {"ok": False, "error": f"Branch is not writable; allowed: {', '.join(writable_branches(project))}"}
+            return _err("blocked_branch", f"Branch is not writable; allowed: {', '.join(writable_branches(project))}", stage="preflight")
         status = run_git(project, ["status", "--porcelain"])
         if not status["ok"]:
             return status
         if status["output"].strip():
-            return {"ok": False, "error": "Working tree must be clean"}
+            return _err("dirty_worktree", "Working tree must be clean", stage="preflight")
         if not audit("checkout_preflight", project, True, branch):
-            return {"ok": False, "error": "Audit log unavailable; checkout blocked"}
+            return _err("audit_unavailable", "Audit log unavailable; checkout blocked", retryable=True, stage="audit")
         switched = run_git(project, ["checkout", branch])
         audit("checkout", project, switched["ok"], switched["error"] or branch)
         return switched
@@ -1898,28 +2244,28 @@ def checkout_branch(project: ProjectName, branch: str, confirmation: str = "") -
 @mcp.tool()
 def create_branch(project: ProjectName, branch: str, start_ref: str = "", confirmation: str = "") -> dict:
     """Create a writable branch from any ref and switch to it. Requires a clean working tree."""
-    with WRITE_LOCK:
+    with project_lock(project):
         if project not in PROJECTS:
-            return {"ok": False, "error": "Unknown project"}
+            return _err("unknown_project", "Unknown project")
         if confirmation.strip() != f"CREATE BRANCH {project} {branch}":
-            return {"ok": False, "error": f"Confirmation must be 'CREATE BRANCH {project} {branch}'"}
+            return _err("confirmation_mismatch", f"Confirmation must be 'CREATE BRANCH {project} {branch}'", stage="preflight")
         if not READ_REF_PATTERN.match(branch) or ".." in branch or branch.startswith("-"):
             return {"ok": False, "error": "Branch must be a simple name"}
         if not branch_write_allowed(project, branch):
-            return {"ok": False, "error": f"Branch is not writable; allowed: {', '.join(writable_branches(project))}"}
+            return _err("blocked_branch", f"Branch is not writable; allowed: {', '.join(writable_branches(project))}", stage="preflight")
         existing = run_git(project, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
         if existing["output"].strip():
-            return {"ok": False, "error": "Branch already exists; use checkout_branch"}
+            return _err("duplicate", "Branch already exists; use checkout_branch", stage="preflight")
         ref_ok, resolved_ref = resolve_read_ref(project, start_ref)
         if not ref_ok:
-            return {"ok": False, "error": resolved_ref}
+            return _err("invalid_argument", resolved_ref)
         status = run_git(project, ["status", "--porcelain"])
         if not status["ok"]:
             return status
         if status["output"].strip():
-            return {"ok": False, "error": "Working tree must be clean"}
+            return _err("dirty_worktree", "Working tree must be clean", stage="preflight")
         if not audit("create_branch_preflight", project, True, branch):
-            return {"ok": False, "error": "Audit log unavailable; branch creation blocked"}
+            return _err("audit_unavailable", "Audit log unavailable; branch creation blocked", retryable=True, stage="audit")
         arguments = ["checkout", "-b", branch]
         if resolved_ref:
             arguments.append(resolved_ref)
@@ -1931,25 +2277,25 @@ def create_branch(project: ProjectName, branch: str, start_ref: str = "", confir
 @mcp.tool()
 def delete_branch(project: ProjectName, branch: str, remote: bool = False, confirmation: str = "") -> dict:
     """Delete a writable branch locally and optionally on GitHub. Requires an agent-supplied operation marker for an authorized request."""
-    with WRITE_LOCK:
+    with project_lock(project):
         config = PROJECTS.get(project)
         if config is None:
-            return {"ok": False, "error": "Unknown project"}
+            return _err("unknown_project", "Unknown project")
         if confirmation.strip() != f"DELETE BRANCH {project} {branch}":
-            return {"ok": False, "error": f"Confirmation must be 'DELETE BRANCH {project} {branch}'"}
+            return _err("confirmation_mismatch", f"Confirmation must be 'DELETE BRANCH {project} {branch}'", stage="preflight")
         if not READ_REF_PATTERN.match(branch) or ".." in branch or branch.startswith("-"):
             return {"ok": False, "error": "Branch must be a simple name"}
         if branch == str(config["branch"]):
-            return {"ok": False, "error": "The registered default branch cannot be deleted"}
+            return _err("blocked_branch", "The registered default branch cannot be deleted", stage="preflight")
         if not branch_write_allowed(project, branch):
-            return {"ok": False, "error": f"Branch is not writable; allowed: {', '.join(writable_branches(project))}"}
+            return _err("blocked_branch", f"Branch is not writable; allowed: {', '.join(writable_branches(project))}", stage="preflight")
         ok_branch, active = current_branch(project)
         if not ok_branch:
             return {"ok": False, "error": active}
         if active == branch:
-            return {"ok": False, "error": "Check out another branch before deleting this one"}
+            return _err("preflight_failed", "Check out another branch before deleting this one", stage="preflight")
         if not audit("delete_branch_preflight", project, True, branch):
-            return {"ok": False, "error": "Audit log unavailable; branch deletion blocked"}
+            return _err("audit_unavailable", "Audit log unavailable; branch deletion blocked", retryable=True, stage="audit")
         local = run_git(project, ["branch", "--delete", "--force", branch])
         remote_result: dict[str, Any] | None = None
         if remote:
@@ -1971,16 +2317,16 @@ def apply_unified_patch(
         patch_text += "\n"
     encoded_size = len(patch_text.encode("utf-8", errors="ignore"))
     if not patch_text or encoded_size > MAX_PATCH_BYTES:
-        return {"ok": False, "error": "Patch must be 1 to 500000 bytes"}
+        return _err("invalid_argument", "Patch must be 1 to 500000 bytes", stage="preflight")
     if "\x00" in patch_text or "diff --git " not in patch_text:
-        return {"ok": False, "error": "Invalid unified Git patch"}
+        return _err("invalid_patch", "Invalid unified Git patch", stage="preflight")
     if re.search(SECRET_PATTERN, patch_text, flags=re.IGNORECASE):
-        return {"ok": False, "error": "Possible secret detected; patch blocked"}
+        return _err("secret_detected", "Possible secret detected; patch blocked", stage="preflight")
     unsafe_markers = ("rename " + "from ", "rename " + "to ", "copy " + "from ", "copy " + "to ",
                       "GIT binary " + "patch", "Binary files ")
     if any(line.startswith(unsafe_markers) or re.fullmatch(r"(?:new file mode|old mode|new mode) (?:120000|160000)", line.strip())
            for line in patch_text.splitlines()):
-        return {"ok": False, "error": "Rename, copy, binary, symlink and gitlink patches are blocked"}
+        return _err("invalid_patch", "Rename, copy, binary, symlink and gitlink patches are blocked", stage="preflight")
 
     patch_paths: list[str] = []
     metadata_prefixes = ("+++ b/", "--- a/", "rename from ", "rename to ", "copy from ", "copy to ")
@@ -1995,7 +2341,7 @@ def apply_unified_patch(
             try:
                 fields = shlex.split(line)
             except ValueError:
-                return {"ok": False, "error": "Invalid patch path metadata"}
+                return _err("invalid_patch", "Invalid patch path metadata", stage="preflight")
             for value in fields[2:4]:
                 patch_paths.append(value[2:] if value.startswith(("a/", "b/")) else value)
 
@@ -2004,18 +2350,18 @@ def apply_unified_patch(
         if not path or "\x00" in path or Path(path).is_absolute() or ".." in Path(path).parts
     ]
     if invalid_paths:
-        return {"ok": False, "error": "Patch contains an invalid path"}
+        return _err("invalid_patch", "Patch contains an invalid path", stage="preflight")
     if any(is_sensitive_path(path) for path in patch_paths):
-        return {"ok": False, "error": "Patch touches a blocked sensitive path"}
+        return _err("sensitive_path", "Patch touches a blocked sensitive path", stage="preflight")
 
-    with WRITE_LOCK:
+    with project_lock(project):
         allowed, reason = guard_project(project, require_clean=True)
         if not allowed:
             audit("apply_patch", project, False, reason)
-            return {"ok": False, "error": reason}
+            return _err("blocked_branch" if reason.startswith("Blocked branch") else "dirty_worktree" if reason == "Working tree must be clean" else "preflight_failed", reason, stage="preflight")
 
         if not check_only and not audit("apply_patch_preflight", project, True, "write preflight"):
-            return {"ok": False, "error": "Audit log unavailable; patch blocked"}
+            return _err("audit_unavailable", "Audit log unavailable; patch blocked", retryable=True, stage="audit")
         temporary_path: str | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -2075,27 +2421,29 @@ def apply_change_set(
 ) -> dict:
     """Serialize SHA checks, preflight, apply, validation and rollback; support regular new files."""
     if validation_profile not in {"whitespace", "static"}:
-        return {"ok": False, "error": "Invalid validation profile"}
-    if any(marker in patch_text for marker in ("rename from ", "copy from ", "GIT binary patch", " 120000")):
-        return {"ok": False, "error": "Transactional patches support regular text edits, additions and deletions only"}
-    with WRITE_LOCK:
+        return _err("invalid_argument", "Invalid validation profile")
+    if any(line.startswith(("rename " + "from ", "copy " + "from ", "GIT binary " + "patch"))
+           or re.fullmatch(r"(?:new file mode|old mode|new mode) (?:120000|160000)", line.strip())
+           for line in patch_text.splitlines()):
+        return _err("invalid_patch", "Transactional patches support regular text edits, additions and deletions only", stage="preflight")
+    with project_lock(project):
         preflight = apply_unified_patch(project, patch_text, check_only=True)
         if not preflight.get("ok"):
-            return {"ok": False, "stage": "preflight", "preflight": preflight}
+            return {"ok": False, "stage": "preflight", "error_code": preflight.get("error_code", "patch_check_failed"), "retryable": False, "error": preflight.get("error", "Patch preflight failed"), "preflight": preflight}
         paths = list(dict.fromkeys(preflight.get("paths", [])))
         root = PROJECTS[project]["path"].resolve()
         if any(".git" in Path(path).parts or any(part.is_symlink() for part in [(root / path), *(root / path).parents] if part != root and root in part.parents) for path in paths):
-            return {"ok": False, "error": "Unsafe patch path"}
+            return _err("invalid_patch", "Unsafe patch path", stage="preflight")
         if expected_head:
             head = run_git(project, ["rev-parse", "HEAD"])
             if not head.get("ok") or head["output"].strip() != expected_head:
-                return {"ok": False, "stage": "identity", "error": "HEAD changed; refresh the change context"}
+                return _err("source_changed", "HEAD changed; refresh the change context", stage="identity")
         for path, digest in expected_sha256.items():
             if path not in paths or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                return {"ok": False, "stage": "identity", "error": "Invalid expected file identity"}
+                return _err("invalid_argument", "Invalid expected file identity", stage="identity")
             candidate = root / path
             if not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
-                return {"ok": False, "stage": "identity", "error": "Source changed; refresh the target range", "path": path}
+                return _err("source_changed", "Source changed; refresh the target range", stage="identity", path=path)
         added_paths = [path for path in paths if not (root / path).exists()]
         tracked_paths = [path for path in paths if path not in added_paths]
         if check_only:
@@ -2103,7 +2451,7 @@ def apply_change_set(
                     "paths": paths, "sha_guarded": bool(expected_head or expected_sha256)}
         applied = apply_unified_patch(project, patch_text, check_only=False)
         if not applied.get("ok"):
-            return {"ok": False, "stage": "apply", "applied": applied}
+            return {"ok": False, "stage": "apply", "error_code": applied.get("error_code", "apply_failed"), "retryable": False, "error": applied.get("error", "Patch apply failed"), "applied": applied}
         try:
             validation = validate_project(project, extra_paths=added_paths) if validation_profile == "static" else validate_changes(project, staged=False)
             diff = git_diff(project, staged=False)
@@ -2125,93 +2473,115 @@ def apply_change_set(
         clean = run_git(project, ["status", "--porcelain"])
         clean_after_rollback = bool(clean.get("ok") and not clean.get("output", "").strip() and all(r.get("ok") for r in rollback))
         audit("apply_change_set_rollback", project, clean_after_rollback, validation.get("error", "validation failed"))
-        return {"ok": False, "stage": "validation", "error": "Validation failed; rollback attempted; check clean_after_rollback.",
+        return {"ok": False, "stage": "validation", "error_code": "validation_failed", "retryable": False, "error": "Validation failed; rollback attempted; check clean_after_rollback.",
                 "validation": validation, "rollback": rollback, "clean_after_rollback": clean_after_rollback,
                 "diff_before_rollback": diff}
 
 
 @mcp.tool()
-def commit_changes(project: ProjectName, message: str) -> dict:
-    """Validate and commit all current changes on the approved branch."""
-    clean_message = message.strip()
-    if (
-        len(clean_message) < 5
-        or len(clean_message) > 120
-        or "\n" in clean_message
-        or "\r" in clean_message
-    ):
-        return {"ok": False, "error": "Commit message must be 5 to 120 characters"}
+def commit_changes(project: ProjectName, message: str, expected_head: str = "", paths: list[str] = []) -> dict:
+    """Validate and commit changes on the approved branch.
 
-    with WRITE_LOCK:
+    Optional expected_head guards against a moved HEAD; optional paths
+    commits exactly that subset (refusing pre-staged work outside it).
+    Without them, all current changes are committed as before. Success
+    returns head_before/head_after for timeout reconciliation.
+    """
+    clean_message = message.strip()
+    if len(clean_message) < 5 or len(clean_message) > 120 or "\n" in clean_message or "\r" in clean_message:
+        return _err("invalid_argument", "Commit message must be 5 to 120 characters", stage="commit")
+    if expected_head and not re.fullmatch(r"[0-9a-f]{40,64}", expected_head):
+        return _err("invalid_argument", "expected_head must be a commit SHA", stage="identity")
+    requested = list(dict.fromkeys(paths))
+    if len(requested) > 500 or any(not path or "\x00" in path or Path(path).is_absolute()
+                                    or ".." in Path(path).parts or ".git" in Path(path).parts for path in requested):
+        return _err("invalid_argument", "Invalid commit path", stage="commit")
+
+    with project_lock(project):
         allowed, reason = guard_project(project, require_clean=False)
         if not allowed:
             audit("commit", project, False, reason)
-            return {"ok": False, "error": reason}
-
+            return _err("blocked_branch" if reason.startswith("Blocked branch") else "preflight_failed",
+                        reason, stage="preflight")
+        head_result = run_git(project, ["rev-parse", "HEAD"])
+        head_before = head_result.get("output", "").strip() if head_result.get("ok") else ""
+        if expected_head and head_before != expected_head:
+            return _err("source_changed", "HEAD changed; refresh the change context",
+                        stage="identity", head=head_before)
         if not audit("commit_preflight", project, True, "write preflight"):
-            return {"ok": False, "error": "Audit log unavailable; commit blocked"}
-        paths = changed_paths(project)
-        if not paths:
-            return {"ok": False, "error": "There are no changes to commit"}
-
-        blocked = [path for path in paths if is_sensitive_path(path)]
+            return _err("audit_unavailable", "Audit log unavailable; commit blocked", retryable=True, stage="audit")
+        changed = changed_paths(project)
+        if requested:
+            unchanged = [path for path in requested if path not in changed]
+            if unchanged:
+                return _err("invalid_argument", "Commit paths must currently be changed",
+                            stage="commit", unchanged_paths=unchanged)
+            staged = run_git(project, ["diff", "--cached", "--name-only", "-z"], output_limit=1_000_000)
+            staged_paths = [path for path in staged.get("output", "").split("\x00") if path]
+            outside = [path for path in staged_paths if path not in requested]
+            if outside:
+                return _err("invalid_argument", "Other changes are already staged outside the requested paths",
+                            stage="commit", staged_outside_paths=outside)
+            commit_paths = requested
+        else:
+            commit_paths = changed
+        if not commit_paths:
+            return _err("invalid_argument", "There are no changes to commit", stage="commit")
+        blocked = [path for path in commit_paths if is_sensitive_path(path)]
         if blocked:
-            return {
-                "ok": False,
-                "error": "Sensitive files are blocked",
-                "blocked_paths": blocked,
-            }
+            return _err("sensitive_path", "Sensitive files are blocked", stage="commit", blocked_paths=blocked)
 
-        whitespace = run_git(project, ["diff", "--check"])
+        scope = ["--", *commit_paths] if requested else []
+        whitespace = run_git(project, ["diff", "--check", *scope])
         if not whitespace["ok"]:
             return whitespace
-
-        added = run_git(project, ["add", "-A"])
+        added = run_git(project, ["add", "-A", *scope])
         if not added["ok"]:
             return added
-
-        staged_check = run_git(project, ["diff", "--cached", "--check"])
+        staged_check = run_git(project, ["diff", "--cached", "--check", *scope])
         if not staged_check["ok"]:
-            run_git(project, ["restore", "--staged", "--", *paths])
+            run_git(project, ["restore", "--staged", "--", *commit_paths])
             return staged_check
-
         secret_scan = run_git(
             project,
-            ["grep", "--cached", "-I", "-n", "-E", "-e", GIT_SECRET_PATTERN, "--", *paths],
+            ["grep", "--cached", "-I", "-n", "-E", "-e", GIT_SECRET_PATTERN, "--", *commit_paths],
             output_limit=1_000,
         )
         if secret_scan["exit_code"] == 0:
-            run_git(project, ["restore", "--staged", "--", *paths])
+            run_git(project, ["restore", "--staged", "--", *commit_paths])
             audit("commit", project, False, "Secret marker detected")
-            return {
-                "ok": False,
-                "error": "Possible secret detected; commit blocked",
-            }
+            return _err("secret_detected", "Possible secret detected; commit blocked", stage="commit")
         if secret_scan["exit_code"] not in (0, 1):
-            run_git(project, ["restore", "--staged", "--", *paths])
+            run_git(project, ["restore", "--staged", "--", *commit_paths])
             return secret_scan
-
-        committed = run_git(project, ["-c", "user.name=Moory Worker", "-c", "user.email=moory@localhost", "commit", "--no-verify", "-m", clean_message])
+        committed = run_git(project, ["-c", "user.name=Moory Worker", "-c", "user.email=moory@localhost",
+                                      "commit", "--no-verify", "-m", clean_message])
         if not committed["ok"]:
-            run_git(project, ["restore", "--staged", "--", *paths])
-        audit("commit", project, committed["ok"], clean_message)
+            if not committed.get("outcome_unknown"):
+                run_git(project, ["restore", "--staged", "--", *commit_paths])
+            audit("commit", project, False, clean_message)
+            return committed
+        head_after = run_git(project, ["rev-parse", "HEAD"]).get("output", "").strip()
+        audit("commit", project, True, clean_message)
+        committed["head_before"] = head_before
+        committed["head_after"] = head_after
+        committed["committed_paths"] = commit_paths
         return committed
-
 
 @mcp.tool()
 def push_project(project: ProjectName) -> dict:
     """Push the approved branch without force. Requires a clean working tree."""
-    with WRITE_LOCK:
+    with project_lock(project):
         allowed, reason = guard_project(project, require_clean=True)
         if not allowed:
             audit("push", project, False, reason)
-            return {"ok": False, "error": reason}
+            return _err("blocked_branch" if reason.startswith("Blocked branch") else "dirty_worktree" if reason == "Working tree must be clean" else "preflight_failed", reason, stage="preflight")
 
         if not audit("push_preflight", project, True, "write preflight"):
-            return {"ok": False, "error": "Audit log unavailable; push blocked"}
+            return _err("audit_unavailable", "Audit log unavailable; push blocked", retryable=True, stage="audit")
         ok_branch, branch = current_branch(project)
         if not ok_branch:
-            return {"ok": False, "error": branch}
+            return _err("preflight_failed", branch, stage="preflight")
         pushed = run_git(project, ["push", "--set-upstream", "origin", branch], timeout=90, network=True)
         audit("push", project, pushed["ok"], pushed["error"])
         return pushed
@@ -2800,7 +3170,7 @@ def github_create_issue(
         for item in existing:
             if "pull_request" not in item and str(item.get("title", "")).strip().casefold() == clean_title.casefold():
                 return {"ok": False, "error": "Issue with the same title already exists", "existing_issue": compact_issue(item)}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(
                 project, "/issues", method="POST",
                 body={"title": clean_title, "body": clean_body, "labels": clean_labels},
@@ -2842,7 +3212,7 @@ def github_update_issue(
                 payload["state_reason"] = "reopened"
         if not payload:
             return {"ok": False, "error": "No issue updates were supplied"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/issues/{number}", method="PATCH", body=payload, audit_action="github_update_issue")
         return {"ok": True, "status": result["status"], "issue": {**compact_issue(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
@@ -2863,7 +3233,7 @@ def github_comment_issue(project: ProjectName, issue_number: int, body: str) -> 
             return {"ok": False, "error": "Use github_comment_pull_request for pull requests"}
         duplicate = duplicate_comment(project, number, clean_body)
         if duplicate: return duplicate
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/issues/{number}/comments", method="POST", body={"body": clean_body}, audit_action="github_comment_issue")
         item = result["data"]
         return {"ok": True, "status": result["status"], "comment": {"id": item.get("id"), "body": item.get("body"), "author": compact_user(item.get("user")), "html_url": item.get("html_url")}}
@@ -2890,7 +3260,7 @@ def github_create_pull_request(
         existing = github_json(project, "/pulls", query={"state": "open", "head": f"{github_repo(project).split('/', 1)[0]}:{clean_head}", "base": clean_base, "per_page": 100})
         if existing:
             return {"ok": False, "error": "An open pull request already exists for these branches", "existing_pull_request": compact_pull(existing[0])}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(
                 project, "/pulls", method="POST",
                 body={"title": clean_title, "head": clean_head, "base": clean_base, "body": clean_body, "draft": bool(draft)},
@@ -2923,7 +3293,7 @@ def github_mark_pull_request_ready(
         if not pull.get("isDraft"):
             return {"ok": True, "changed": False, "pull_request": {"number": pull.get("number"), "state": pull.get("state"), "draft": False, "html_url": pull.get("url")}}
         mutation = "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{number state isDraft url}}}"
-        with WRITE_LOCK:
+        with project_lock(project):
             data = github_graphql(project, mutation, {"id": pull["id"]}, "github_mark_pull_request_ready")
         updated = (data.get("markPullRequestReadyForReview") or {}).get("pullRequest") or {}
         return {
@@ -2964,7 +3334,7 @@ def github_update_pull_request(
             payload["state"] = state
         if not payload:
             return {"ok": False, "error": "No pull request updates were supplied"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/pulls/{number}", method="PATCH", body=payload, audit_action="github_update_pull_request")
         return {"ok": True, "status": result["status"], "pull_request": {**compact_pull(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
@@ -2985,7 +3355,7 @@ def github_comment_pull_request(project: ProjectName, pull_number: int, body: st
             return {"ok": False, "error": "Pull request was not found"}
         duplicate = duplicate_comment(project, number, clean_body)
         if duplicate: return duplicate
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/issues/{number}/comments", method="POST", body={"body": clean_body}, audit_action="github_comment_pull_request")
         item = result["data"]
         return {"ok": True, "status": result["status"], "comment": {"id": item.get("id"), "body": item.get("body"), "author": compact_user(item.get("user")), "html_url": item.get("html_url")}}
@@ -3023,7 +3393,7 @@ def github_comment_pull_request_line(
                 and str(item.get("commit_id", "")).lower() == commit_id.lower()
             ):
                 return {"ok": False, "error": "Identical line comment already exists", "existing_comment_id": item.get("id"), "html_url": item.get("html_url")}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(
                 project, f"/pulls/{number}/comments", method="POST",
                 body={"body": clean_body, "commit_id": commit_id.lower(), "path": clean_path, "line": clean_line, "side": side},
@@ -3052,7 +3422,7 @@ def github_submit_pull_request_review(
         clean_body = validate_body(body, 30_000)
         if event == "REQUEST_CHANGES" and not clean_body:
             return {"ok": False, "error": "Request changes requires a review body"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/pulls/{number}/reviews", method="POST", body={"event": event, "body": clean_body}, audit_action="github_submit_review")
         item = result["data"]
         return {"ok": True, "status": result["status"], "review": {"id": item.get("id"), "state": item.get("state"), "body": item.get("body"), "html_url": item.get("html_url")}}
@@ -3083,7 +3453,7 @@ def github_merge_pull_request(
         payload: dict[str, Any] = {"merge_method": merge_method}
         if commit_title: payload["commit_title"] = validate_title(commit_title, "commit_title")
         if commit_message: payload["commit_message"] = validate_body(commit_message, 10_000)
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/pulls/{number}/merge", method="PUT", body=payload, audit_action="github_merge_pull_request")
         data = result["data"]
         return {"ok": bool(data.get("merged")), "status": result["status"], "merged": data.get("merged"), "message": data.get("message"), "sha": data.get("sha")}
@@ -3108,7 +3478,7 @@ def github_rerun_workflow(
         if current.get("status") != "completed":
             return {"ok": False, "error": "Only completed workflow runs can be rerun"}
         suffix = f"/actions/runs/{run}/rerun-failed-jobs" if failed_jobs_only else f"/actions/runs/{run}/rerun"
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, suffix, method="POST", body={}, audit_action="github_rerun_workflow")
         return {"ok": True, "status": result["status"], "run_id": run, "failed_jobs_only": failed_jobs_only}
     except Exception as error:
@@ -3126,7 +3496,7 @@ def github_cancel_workflow(project: ProjectName, run_id: int, confirmation: str 
         current = github_json(project, f"/actions/runs/{run}")
         if current.get("status") == "completed":
             return {"ok": False, "error": "Completed workflow runs cannot be cancelled"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/actions/runs/{run}/cancel", method="POST", body={}, audit_action="github_cancel_workflow")
         return {"ok": True, "status": result["status"], "run_id": run}
     except Exception as error:
@@ -3164,7 +3534,7 @@ def github_dispatch_workflow(
             ):
                 return {"ok": False, "error": "Invalid or sensitive workflow input"}
             clean_inputs[key] = text_value
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/actions/workflows/{clean_workflow}/dispatches", method="POST", body={"ref": clean_ref, "inputs": clean_inputs}, audit_action="github_dispatch_workflow")
         return {"ok": True, "status": result["status"], "workflow": clean_workflow, "ref": clean_ref}
     except Exception as error:
@@ -3196,7 +3566,7 @@ def github_create_release(
         if publish and confirmation.strip() != f"PUBLISH {tag}":
             return {"ok": False, "error": f"Publishing requires confirmation: PUBLISH {tag}"}
         payload = {"tag_name": tag, "name": clean_name, "body": clean_body, "target_commitish": target, "draft": not publish, "prerelease": bool(prerelease)}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, "/releases", method="POST", body=payload, audit_action="github_create_release")
         return {"ok": True, "status": result["status"], "release": {**compact_release(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
@@ -3238,7 +3608,7 @@ def github_update_release(
             payload["draft"] = not publish
         if not payload:
             return {"ok": False, "error": "No release updates were supplied"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/releases/{release}", method="PATCH", body=payload, audit_action="github_update_release")
         return {"ok": True, "status": result["status"], "release": {**compact_release(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
@@ -3312,7 +3682,7 @@ def github_create_deployment(project: ProjectName, ref: str, environment: str = 
             "description": clean_description, "auto_merge": False, "transient_environment": bool(transient_environment),
             "production_environment": bool(production_environment),
         }
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, "/deployments", method="POST", body=payload, audit_action="github_create_deployment")
         item = result["data"]
         return {"ok": True, "status": result["status"], "deployment": {"id": item.get("id"), "sha": item.get("sha"), "ref": item.get("ref"), "environment": item.get("environment"), "task": item.get("task"), "created_at": item.get("created_at")}}
@@ -3333,7 +3703,7 @@ def github_create_deployment_status(project: ProjectName, deployment_id: int, st
         if environment: payload["environment"] = validate_environment_name(environment)
         if log_url: payload["log_url"] = validate_external_url(log_url, "log_url")
         if environment_url: payload["environment_url"] = validate_external_url(environment_url, "environment_url")
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/deployments/{deployment}/statuses", method="POST", body=payload, audit_action="github_create_deployment_status")
         item = result["data"]
         return {"ok": True, "status": result["status"], "deployment_status": {"id": item.get("id"), "state": item.get("state"), "description": item.get("description"), "environment": item.get("environment"), "log_url": item.get("log_url"), "environment_url": item.get("environment_url"), "created_at": item.get("created_at")}}
@@ -3390,7 +3760,7 @@ def github_upsert_environment(project: ProjectName, environment: str, wait_timer
             "wait_timer": wait_timer, "prevent_self_review": bool(prevent_self_review),
             "reviewers": reviewers or None, "deployment_branch_policy": policy,
         }
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, "/environments/" + quote_path_value(name), method="PUT", body=payload, audit_action="github_upsert_environment")
         item = result["data"]
         return {"ok": True, "status": result["status"], "environment": {"id": item.get("id"), "name": item.get("name"), "url": item.get("html_url"), "protection_rules": item.get("protection_rules"), "deployment_branch_policy": item.get("deployment_branch_policy")}}
@@ -3448,7 +3818,7 @@ def github_upsert_actions_variable(project: ProjectName, name: str, value: str, 
         method: Literal["POST", "PATCH", "PUT"] = "PATCH" if exists else "POST"
         path = item_suffix if exists else suffix
         body = {"name": clean_name, "value": clean_value}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, path, method=method, body=body, audit_action="github_upsert_actions_variable")
         return {"ok": True, "status": result["status"], "action": action.lower(), "scope": scope, "environment": clean_environment or None, "name": clean_name, "value_redacted": True}
     except Exception as error:
@@ -3496,7 +3866,7 @@ def github_configure_pages(project: ProjectName, operation: Literal["create", "u
         if confirmation.strip() != required:
             return {"ok": False, "error": f"Pages configuration requires confirmation: {required}"}
         method: Literal["POST", "PATCH", "PUT"] = "POST" if operation == "create" else "PUT"
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, "/pages", method=method, body=payload, audit_action="github_configure_pages")
         site = github_json(project, "/pages")
         return {"ok": True, "status": result["status"], "operation": operation, "site": {"url": site.get("html_url"), "status": site.get("status"), "https_enforced": site.get("https_enforced"), "build_type": site.get("build_type"), "source": site.get("source")}}
@@ -3511,7 +3881,7 @@ def github_request_pages_build(project: ProjectName, confirmation: str = "") -> 
     try:
         if confirmation.strip() != "BUILD PAGES":
             return {"ok": False, "error": "Pages build requires confirmation: BUILD PAGES"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, "/pages/builds", method="POST", body={}, audit_action="github_request_pages_build")
         return {"ok": True, "status": result["status"], "build": {"url": result["data"].get("url"), "status": result["data"].get("status")}}
     except Exception as error:
@@ -3559,7 +3929,7 @@ def github_set_workflow_state(project: ProjectName, workflow: str, action: Liter
         required = f"{action.upper()} WORKFLOW {clean_workflow}"
         if confirmation.strip() != required:
             return {"ok": False, "error": f"Workflow state change requires confirmation: {required}"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/actions/workflows/{clean_workflow}/{action}", method="PUT", body={}, audit_action="github_set_workflow_state")
         return {"ok": True, "status": result["status"], "workflow": clean_workflow, "action": action}
     except Exception as error:
@@ -3615,7 +3985,7 @@ def github_create_check_run(project: ProjectName, name: str, head_sha: str, stat
             if not title or not summary:
                 return {"ok": False, "error": "Check output requires both title and summary"}
             payload["output"] = {"title": validate_title(title, "output title"), "summary": validate_body(summary, 65_535), "text": validate_body(text, 65_535)}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, "/check-runs", method="POST", body=payload, audit_action="github_create_check_run")
         item = result["data"]
         return {"ok": True, "status": result["status"], "check_run": {"id": item.get("id"), "name": item.get("name"), "head_sha": item.get("head_sha"), "status": item.get("status"), "conclusion": item.get("conclusion"), "html_url": item.get("html_url")}}
@@ -3645,7 +4015,7 @@ def github_update_check_run(project: ProjectName, check_run_id: int, status: Lit
             if not title or not summary:
                 return {"ok": False, "error": "Check output requires both title and summary"}
             payload["output"] = {"title": validate_title(title, "output title"), "summary": validate_body(summary, 65_535), "text": validate_body(text, 65_535)}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/check-runs/{check}", method="PATCH", body=payload, audit_action="github_update_check_run")
         item = result["data"]
         return {"ok": True, "status": result["status"], "check_run": {"id": item.get("id"), "name": item.get("name"), "head_sha": item.get("head_sha"), "status": item.get("status"), "conclusion": item.get("conclusion"), "html_url": item.get("html_url")}}
@@ -3686,7 +4056,7 @@ def github_create_commit_status(project: ProjectName, sha: str, state: Literal["
         required = f"SET STATUS {clean_context} {state} ON {clean_sha}"
         if confirmation.strip() != required:
             return {"ok": False, "error": f"Commit status requires confirmation: {required}"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/statuses/{clean_sha}", method="POST", body=payload, audit_action="github_create_commit_status")
         item = result["data"]
         return {"ok": True, "status": result["status"], "commit_status": {"id": item.get("id"), "sha": item.get("sha"), "state": item.get("state"), "context": item.get("context"), "description": item.get("description"), "target_url": item.get("target_url"), "created_at": item.get("created_at")}}
@@ -3777,7 +4147,7 @@ def github_update_secret_scanning_alert(project: ProjectName, alert_number: int,
         payload: dict[str, Any] = {"state": state}
         if resolution is not None: payload["resolution"] = resolution
         if resolution_comment: payload["resolution_comment"] = validate_body(resolution_comment, 10_000)
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/secret-scanning/alerts/{number}", method="PATCH", body=payload, audit_action="github_update_secret_scanning_alert")
         item = result["data"]
         return {"ok": True, "status": result["status"], "secrets_redacted": True, "alert": {"number": item.get("number"), "state": item.get("state"), "resolution": item.get("resolution"), "resolved_at": item.get("resolved_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url")}}
@@ -3828,7 +4198,7 @@ def github_update_code_scanning_alert(project: ProjectName, alert_number: int, s
         payload: dict[str, Any] = {"state": state}
         if dismissed_reason is not None: payload["dismissed_reason"] = dismissed_reason
         if dismissed_comment: payload["dismissed_comment"] = validate_body(dismissed_comment, 10_000)
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/code-scanning/alerts/{number}", method="PATCH", body=payload, audit_action="github_update_code_scanning_alert")
         item = result["data"]
         return {"ok": True, "status": result["status"], "alert": {"number": item.get("number"), "state": item.get("state"), "dismissed_reason": item.get("dismissed_reason"), "dismissed_at": item.get("dismissed_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url")}}
@@ -3950,7 +4320,7 @@ def github_create_repository_security_advisory(project: ProjectName, summary: st
         vulnerability = {"package": {"ecosystem": ecosystem, "name": clean_package}, "vulnerable_version_range": clean_range, "patched_versions": validate_body(patched_versions, 256) or None}
         payload: dict[str, Any] = {"summary": clean_summary, "description": clean_description, "severity": severity, "vulnerabilities": [vulnerability]}
         if clean_cwes: payload["cwe_ids"] = clean_cwes
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, "/security-advisories", method="POST", body=payload, audit_action="github_create_repository_security_advisory")
         item = result["data"]
         return {"ok": True, "status": result["status"], "advisory": {"ghsa_id": item.get("ghsa_id"), "summary": item.get("summary"), "severity": item.get("severity"), "state": item.get("state"), "created_at": item.get("created_at"), "html_url": item.get("html_url")}}
@@ -3977,7 +4347,7 @@ def github_update_repository_security_advisory(project: ProjectName, ghsa_id: st
         if state == "published": required = f"PUBLISH SECURITY ADVISORY {ghsa}"
         if confirmation.strip() != required:
             return {"ok": False, "error": f"Security advisory update requires confirmation: {required}"}
-        with WRITE_LOCK:
+        with project_lock(project):
             result = github_write_json(project, f"/security-advisories/{ghsa}", method="PATCH", body=payload, audit_action="github_update_repository_security_advisory")
         item = result["data"]
         return {"ok": True, "status": result["status"], "advisory": {"ghsa_id": item.get("ghsa_id"), "summary": item.get("summary"), "severity": item.get("severity"), "state": item.get("state"), "updated_at": item.get("updated_at"), "published_at": item.get("published_at"), "closed_at": item.get("closed_at"), "html_url": item.get("html_url")}}
@@ -4046,7 +4416,7 @@ def github_create_attestation(project: ProjectName, bundle: dict[str, Any], conf
             return {"ok": False, "error": "Invalid or oversized Sigstore bundle"}
         if redact_github_text(encoded) != encoded: return {"ok": False, "error": "Sensitive attestation bundle blocked"}
         if confirmation.strip() != "CREATE ATTESTATION": return {"ok": False, "error": "Attestation creation requires confirmation: CREATE ATTESTATION"}
-        with WRITE_LOCK: result = github_write_json(project, "/attestations", method="POST", body={"bundle": bundle}, audit_action="github_create_attestation")
+        with project_lock(project): result = github_write_json(project, "/attestations", method="POST", body={"bundle": bundle}, audit_action="github_create_attestation")
         return {"ok": True, "status": result["status"], "attestation": result["data"]}
     except Exception as error:
         audit("github_create_attestation", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4060,7 +4430,7 @@ def github_submit_dependency_snapshot(project: ProjectName, snapshot: dict[str, 
         if len(encoded) > 5_000_000 or not required.issubset(snapshot) or redact_github_text(encoded) != encoded:
             return {"ok": False, "error": "Invalid, sensitive, or oversized dependency snapshot"}
         if confirmation.strip() != "SUBMIT DEPENDENCY SNAPSHOT": return {"ok": False, "error": "Dependency submission requires confirmation: SUBMIT DEPENDENCY SNAPSHOT"}
-        with WRITE_LOCK: result = github_write_json(project, "/dependency-graph/snapshots", method="POST", body=snapshot, audit_action="github_submit_dependency_snapshot")
+        with project_lock(project): result = github_write_json(project, "/dependency-graph/snapshots", method="POST", body=snapshot, audit_action="github_submit_dependency_snapshot")
         return {"ok": True, "status": result["status"], "snapshot": result["data"]}
     except Exception as error:
         audit("github_submit_dependency_snapshot", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4089,7 +4459,7 @@ def github_create_artifact_storage_record(project: ProjectName, name: str, subje
         if artifact_url: payload["artifact_url"] = validate_external_url(artifact_url, "artifact_url")
         if version: payload["version"] = validate_title(version, "version")
         if repository: payload["repository"] = validate_title(repository, "registry repository")
-        with WRITE_LOCK: result = github_org_write_json(project, "/artifacts/metadata/storage-record", body=payload, audit_action="github_create_artifact_storage_record")
+        with project_lock(project): result = github_org_write_json(project, "/artifacts/metadata/storage-record", body=payload, audit_action="github_create_artifact_storage_record")
         return {"ok": True, "status": result["status"], "records": result["data"]}
     except Exception as error:
         audit("github_create_artifact_storage_record", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4106,7 +4476,7 @@ def github_create_artifact_deployment_record(project: ProjectName, name: str, su
         if physical_environment: payload["physical_environment"] = validate_title(physical_environment, "physical environment")
         if cluster: payload["cluster"] = validate_title(cluster, "cluster")
         if version: payload["version"] = validate_title(version, "version")
-        with WRITE_LOCK: result = github_org_write_json(project, "/artifacts/metadata/deployment-record", body=payload, audit_action="github_create_artifact_deployment_record")
+        with project_lock(project): result = github_org_write_json(project, "/artifacts/metadata/deployment-record", body=payload, audit_action="github_create_artifact_deployment_record")
         return {"ok": True, "status": result["status"], "records": result["data"]}
     except Exception as error:
         audit("github_create_artifact_deployment_record", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4135,7 +4505,7 @@ def github_upsert_label(project: ProjectName, name: str, color: str, description
         path = "/labels/" + quote_path_value(clean_name); payload = {"new_name": validate_title(new_name, "new label name") if new_name else clean_name, "color": clean_color, "description": validate_body(description, 100, "description")}
         try: github_json(project, path); method = "PATCH"
         except Exception: path = "/labels"; method = "POST"; payload["name"] = payload.pop("new_name")
-        with WRITE_LOCK: result = github_write_json(project, path, method=method, body=payload, audit_action="github_upsert_label")
+        with project_lock(project): result = github_write_json(project, path, method=method, body=payload, audit_action="github_upsert_label")
         return {"ok": True, "status": result["status"], "label": result["data"]}
     except Exception as error:
         audit("github_upsert_label", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4164,7 +4534,7 @@ def github_upsert_milestone(project: ProjectName, title: str, milestone_number: 
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", due_on): return {"ok": False, "error": "due_on must be an ISO UTC timestamp"}
             payload["due_on"] = due_on
         path = "/milestones" if milestone_number <= 0 else f"/milestones/{require_positive_id(milestone_number, 'milestone number')}"; method = "POST" if milestone_number <= 0 else "PATCH"
-        with WRITE_LOCK: result = github_write_json(project, path, method=method, body=payload, audit_action="github_upsert_milestone")
+        with project_lock(project): result = github_write_json(project, path, method=method, body=payload, audit_action="github_upsert_milestone")
         return {"ok": True, "status": result["status"], "milestone": result["data"]}
     except Exception as error:
         audit("github_upsert_milestone", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4192,7 +4562,7 @@ def github_request_pull_request_reviewers(project: ProjectName, pull_number: int
         if not clean_users and not clean_teams: return {"ok": False, "error": "At least one reviewer or team is required"}
         required = f"REQUEST REVIEWERS PR #{number}"
         if confirmation.strip() != required: return {"ok": False, "error": f"Review request requires confirmation: {required}"}
-        with WRITE_LOCK: result = github_write_json(project, f"/pulls/{number}/requested_reviewers", method="POST", body={"reviewers": clean_users, "team_reviewers": clean_teams}, audit_action="github_request_pull_request_reviewers")
+        with project_lock(project): result = github_write_json(project, f"/pulls/{number}/requested_reviewers", method="POST", body={"reviewers": clean_users, "team_reviewers": clean_teams}, audit_action="github_request_pull_request_reviewers")
         return {"ok": True, "status": result["status"], "review_request": result["data"]}
     except Exception as error:
         audit("github_request_pull_request_reviewers", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4206,7 +4576,7 @@ def github_add_issue_assignees(project: ProjectName, issue_number: int, assignee
         if not clean: return {"ok": False, "error": "At least one assignee is required"}
         required = f"ASSIGN ISSUE #{number}"
         if confirmation.strip() != required: return {"ok": False, "error": f"Assignment requires confirmation: {required}"}
-        with WRITE_LOCK: result = github_write_json(project, f"/issues/{number}/assignees", method="POST", body={"assignees": clean}, audit_action="github_add_issue_assignees")
+        with project_lock(project): result = github_write_json(project, f"/issues/{number}/assignees", method="POST", body={"assignees": clean}, audit_action="github_add_issue_assignees")
         return {"ok": True, "status": result["status"], "issue": compact_issue(result["data"])}
     except Exception as error:
         audit("github_add_issue_assignees", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4250,7 +4620,7 @@ def github_create_discussion(project: ProjectName, category_id: str, title: str,
         owner, repo = github_repo(project).split("/", 1)
         repository_query = "query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){id}}"; repository_id = github_graphql(project, repository_query, {"owner": owner, "repo": repo})["repository"]["id"]
         query = "mutation($repository:ID!,$category:ID!,$title:String!,$body:String!){createDiscussion(input:{repositoryId:$repository,categoryId:$category,title:$title,body:$body}){discussion{id number title url}}}"
-        with WRITE_LOCK: data = github_graphql(project, query, {"repository": repository_id, "category": validate_title(category_id, "category id"), "title": clean_title, "body": clean_body}, "github_create_discussion")
+        with project_lock(project): data = github_graphql(project, query, {"repository": repository_id, "category": validate_title(category_id, "category id"), "title": clean_title, "body": clean_body}, "github_create_discussion")
         return {"ok": True, "discussion": data["createDiscussion"]["discussion"]}
     except Exception as error:
         audit("github_create_discussion", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4264,7 +4634,7 @@ def github_comment_discussion(project: ProjectName, discussion_id: str, body: st
         required = f"COMMENT DISCUSSION {clean_id}"
         if confirmation.strip() != required: return {"ok": False, "error": f"Discussion comment requires confirmation: {required}"}
         query = "mutation($discussion:ID!,$body:String!,$reply:ID){addDiscussionComment(input:{discussionId:$discussion,body:$body,replyToId:$reply}){comment{id body url createdAt}}}"
-        with WRITE_LOCK: data = github_graphql(project, query, {"discussion": clean_id, "body": clean_body, "reply": validate_title(reply_to_id, "reply id") if reply_to_id else None}, "github_comment_discussion")
+        with project_lock(project): data = github_graphql(project, query, {"discussion": clean_id, "body": clean_body, "reply": validate_title(reply_to_id, "reply id") if reply_to_id else None}, "github_comment_discussion")
         return {"ok": True, "comment": data["addDiscussionComment"]["comment"]}
     except Exception as error:
         audit("github_comment_discussion", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4294,7 +4664,7 @@ def github_set_pull_request_queue_state(project: ProjectName, pull_number: int, 
         if not pull: return {"ok": False, "error": "Pull request not found"}
         if action == "enqueue": mutation = "mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{id position state estimatedTimeToMerge}}}"; variables = {"id": pull["id"]}; key = "enqueuePullRequest"
         else: mutation = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id position state}}}"; variables = {"id": pull["id"]}; key = "dequeuePullRequest"
-        with WRITE_LOCK: data = github_graphql(project, mutation, variables, "github_set_pull_request_queue_state")
+        with project_lock(project): data = github_graphql(project, mutation, variables, "github_set_pull_request_queue_state")
         return {"ok": True, "action": action, "merge_queue_entry": data[key].get("mergeQueueEntry")}
     except Exception as error:
         audit("github_set_pull_request_queue_state", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4310,7 +4680,7 @@ def github_update_discussion(project: ProjectName, discussion_id: str, title: st
         if confirmation.strip() != required: return {"ok": False, "error": f"Discussion update requires confirmation: {required}"}
         variables = {"id": clean_id, "title": validate_title(title, "discussion title") if title is not None else None, "body": validate_body(body, 60000, "discussion body") if body is not None else None, "category": validate_title(category_id, "category id") if category_id is not None else None}
         query = "mutation($id:ID!,$title:String,$body:String,$category:ID){updateDiscussion(input:{discussionId:$id,title:$title,body:$body,categoryId:$category}){discussion{id number title body url category{id name} updatedAt}}}"
-        with WRITE_LOCK: data = github_graphql(project, query, variables, "github_update_discussion")
+        with project_lock(project): data = github_graphql(project, query, variables, "github_update_discussion")
         return {"ok": True, "discussion": data["updateDiscussion"]["discussion"]}
     except Exception as error:
         audit("github_update_discussion", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4343,7 +4713,7 @@ def github_update_repository_settings(project: ProjectName, name: str | None = N
         if not payload: return {"ok": False, "error": "At least one repository setting is required"}
         required = "UPDATE REPOSITORY SETTINGS"
         if confirmation.strip() != required: return {"ok": False, "error": f"Repository settings update requires confirmation: {required}"}
-        with WRITE_LOCK: result = github_write_json(project, "", method="PATCH", body=payload, audit_action="github_update_repository_settings")
+        with project_lock(project): result = github_write_json(project, "", method="PATCH", body=payload, audit_action="github_update_repository_settings")
         return {"ok": True, "status": result["status"], "updated": sorted(payload), "settings": result["data"]}
     except Exception as error:
         audit("github_update_repository_settings", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4369,7 +4739,7 @@ def github_upsert_collaborator(project: ProjectName, username: str, permission: 
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", clean): return {"ok": False, "error": "Invalid GitHub username"}
         required = f"GRANT {permission} TO {clean}"
         if confirmation.strip() != required: return {"ok": False, "error": f"Collaborator change requires confirmation: {required}"}
-        with WRITE_LOCK: result = github_write_json(project, f"/collaborators/{quote_path_value(clean)}", method="PUT", body={"permission": permission}, audit_action="github_upsert_collaborator")
+        with project_lock(project): result = github_write_json(project, f"/collaborators/{quote_path_value(clean)}", method="PUT", body={"permission": permission}, audit_action="github_upsert_collaborator")
         invitation = result["data"] if isinstance(result["data"], dict) else {}
         return {"ok": True, "status": result["status"], "username": clean, "permission": permission, "invitation": {"id": invitation.get("id"), "html_url": invitation.get("html_url")}}
     except Exception as error:
@@ -4429,7 +4799,7 @@ def github_upsert_ruleset(project: ProjectName, name: str, target: Literal["bran
             required = f"CREATE RULESET {clean_name}"
             suffix = "/rulesets"; method = "POST"
         if confirmation.strip() != required: return {"ok": False, "error": f"Ruleset change requires confirmation: {required}"}
-        with WRITE_LOCK: result = github_write_json(project, suffix, method=method, body=payload, audit_action="github_upsert_ruleset")
+        with project_lock(project): result = github_write_json(project, suffix, method=method, body=payload, audit_action="github_upsert_ruleset")
         return {"ok": True, "status": result["status"], "ruleset": result["data"]}
     except Exception as error:
         audit("github_upsert_ruleset", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
@@ -4461,7 +4831,7 @@ def github_update_custom_property_values(project: ProjectName, properties: list[
         if len(encoded) > 100_000 or redact_github_text(encoded) != encoded: return {"ok": False, "error": "Oversized or sensitive custom property payload"}
         required = "UPDATE CUSTOM PROPERTIES"
         if confirmation.strip() != required: return {"ok": False, "error": f"Custom property update requires confirmation: {required}"}
-        with WRITE_LOCK: result = github_write_json(project, "/properties/values", method="PATCH", body={"properties": normalized}, audit_action="github_update_custom_property_values")
+        with project_lock(project): result = github_write_json(project, "/properties/values", method="PATCH", body={"properties": normalized}, audit_action="github_update_custom_property_values")
         return {"ok": True, "status": result["status"], "updated": [item["property_name"] for item in normalized]}
     except Exception as error:
         audit("github_update_custom_property_values", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}

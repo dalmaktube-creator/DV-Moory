@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Phase 1a infrastructure: per-project write locks (different projects write in parallel, same project stays serial) with a dedicated audit lock; streaming Git output that keeps the head of stdout, exact byte/character/line counts and process-group timeouts; exact totals with fingerprint cursor pagination and character budgets for search, worker context, tracked-file listing and diff; structured errors (`error_code`/`retryable`/`stage`, GitHub 429 retry hints); `commit_changes` gains optional `expected_head` and subset `paths` guards and returns before/after heads.
+
 - Harden defaults: projects without explicit `write_branches` may write only their registered branch (existing explicit patterns are unchanged); Git hooks/fsmonitor/external diff are disabled and commits use `--no-verify`; sensitive paths are omitted from `git_diff`/`list_tracked_files`; rename/copy/binary/symlink/gitlink patches are rejected by `apply_unified_patch`; GitHub credentials are materialized only for fetch/push; the previously omitted worker-key disclosure test now runs in CI.
 
 - Add extended-regex search (`regex=true`), `ignore_case`, and `path_contains` to `worker_context` search and `search_tracked_code`; describe the summary/evidence/full context levels and search options in tool descriptions, server instructions, and `moory_capabilities` so connected agents can discover them.
