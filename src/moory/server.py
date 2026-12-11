@@ -4853,13 +4853,180 @@ def github_get_actions_log(
         return {"ok": False, "error": redact_github_text(str(error))[:500]}
 
 
+# --- CI root-cause summary ---------------------------------------------------
+# Input is the already-redacted snapshot text ([file] prefix per line).
+# Pure: returns causes with char offsets; caller builds evidence requests.
+
+_CI_TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z\s*")
+_CI_PYTEST_RE = re.compile(
+    r"^(FAILED|ERROR)\s+(\S+?\.py(?:::[\w.\[\]-]+)+)\s*(?:-\s*(.*))?$")
+_CI_PYTEST_LOC_RE = re.compile(
+    r"^(\S+?\.py):(\d+):\s+(\w*(?:Error|Exception|Failure)\b.*)$")
+_CI_KOTLIN_RE = re.compile(
+    r"^e:\s+(?:file://)?(\S+?\.(?:kt|kts)):(\d+)(?::(\d+))?:?\s+(?:error:\s*)?(.*)$")
+_CI_JAVA_RE = re.compile(
+    r"^(?:\[ERROR\]\s*)?(\S+?\.java):(?:\[(\d+),(\d+)\]|(\d+)):\s*"
+    r"(?:error:\s*)?(.*)$")
+_CI_GRADLE_TASK_RE = re.compile(
+    r"Execution failed for task '([^']+)'\.?\s*(.*)$")
+_CI_GENERIC_RE = re.compile(
+    r"\b(error|failed|failure|exception|traceback|fatal|panic|timed out)\b",
+    re.IGNORECASE)
+_CI_NOISE_RE = re.compile(
+    r"Process completed with exit code|BUILD FAILED|Task :\S+ FAILED\s*$"
+    r"|^##\[error\]Process completed", re.IGNORECASE)
+
+
+def _ci_clean_line(raw: str) -> str:
+    line = re.sub(r"^\[[^\]]+\]\s*", "", raw)          # snapshot [file] prefix
+    line = _CI_TS_RE.sub("", line)                     # Actions timestamp
+    return re.sub(r"^##\[(?:error|warning)\]\s*", "", line).strip()
+
+
+def _ci_short_path(path: str) -> str:
+    path = path.replace("\\", "/")
+    for marker in ("/src/", "src/"):
+        if marker in path:
+            return "src/" + path.split(marker, 1)[1]
+    parts = [p for p in path.split("/") if p]
+    return "/".join(parts[-4:]) if len(parts) > 4 else path
+
+
+def _ci_root_causes(text: str, *, max_causes: int = CI_MAX_CAUSES,
+                    budget_chars: int = CI_SUMMARY_BUDGET_CHARS) -> dict:
+    lines = text.splitlines()
+    offsets, pos = [], 0
+    for raw in text.splitlines(keepends=True):
+        offsets.append(pos); pos += len(raw)
+    clean = [_ci_clean_line(raw) for raw in lines]
+    # pytest assertion detail: "E   assert ..." under "____ test_x ____"
+    assert_detail: dict[str, str] = {}
+    current_test = ""
+    for line in clean:
+        header = re.match(r"^_{3,}\s+(.+?)\s+_{3,}$", line)
+        if header:
+            current_test = header.group(1)
+        elif current_test and line.startswith("E ") and \
+                current_test not in assert_detail:
+            assert_detail[current_test] = line[2:].strip()
+    candidates: list[dict[str, Any]] = []
+
+    def add(rank: int, index: int, parser: str, confidence: str,
+            message: str, file: str = "", line_no: int | None = None,
+            column: int | None = None, test: str = "") -> None:
+        message = _mask_sensitive_text(message.strip())[0][:240]
+        if not message:
+            return
+        cause: dict[str, Any] = {
+            "parser": parser, "confidence": confidence, "message": message,
+            "log_line": index + 1,
+            "evidence_offset": offsets[index] if index < len(offsets) else 0}
+        if file:
+            cause["file"] = _ci_short_path(file)[:160]
+        if line_no is not None:
+            cause["line"] = line_no
+        if column is not None:
+            cause["column"] = column
+        if test:
+            cause["test"] = test[:160]
+        cause["_rank"] = rank
+        candidates.append(cause)
+
+    for i, line in enumerate(clean):
+        if not line or _CI_NOISE_RE.search(line):
+            continue
+        m = _CI_PYTEST_RE.match(line)
+        if m:
+            node, detail = m.group(2), (m.group(3) or "").strip()
+            test_name = node.rsplit("::", 1)[-1]
+            if not detail:
+                detail = assert_detail.get(test_name, "")
+            add(0, i, "pytest", "high", detail or f"{m.group(1)} {node}",
+                file=node.split("::")[0], test=node)
+            continue
+        m = _CI_KOTLIN_RE.match(line)
+        if m:
+            add(0, i, "kotlin_compile", "high", m.group(4), file=m.group(1),
+                line_no=int(m.group(2)),
+                column=int(m.group(3)) if m.group(3) else None)
+            continue
+        m = _CI_JAVA_RE.match(line) if ".java" in line else None
+        if m and ("error" in line or "[ERROR]" in line):
+            add(0, i, "java_compile", "high", m.group(5), file=m.group(1),
+                line_no=int(m.group(2) or m.group(4)),
+                column=int(m.group(3)) if m.group(3) else None)
+            continue
+        m = _CI_PYTEST_LOC_RE.match(line)
+        if m:
+            add(1, i, "pytest_assertion", "medium", m.group(3),
+                file=m.group(1), line_no=int(m.group(2)))
+            continue
+        m = _CI_GRADLE_TASK_RE.search(line)
+        if m:
+            detail = m.group(2).strip()
+            for nxt in clean[i + 1:i + 4]:  # "> cause" lines follow
+                if nxt.startswith(">"):
+                    detail = (detail + " " + nxt.lstrip("> ")).strip()
+                    break
+            add(2, i, "gradle_task", "medium",
+                f"task {m.group(1)}: {detail}".strip(": "), test=m.group(1))
+            continue
+        if line.startswith("* What went wrong:"):
+            detail = next((n for n in clean[i + 1:i + 4] if n), "")
+            add(1, i, "gradle_what_went_wrong", "medium", detail)
+            continue
+        if _CI_GENERIC_RE.search(line):
+            add(3, i, "generic", "low", line)
+    # Wrappers duplicate the real cause: drop gradle_task/what-went-wrong
+    # when a compile/pytest cause exists, and pytest_assertion when the
+    # FAILED summary already covers that file.
+    if any(c["_rank"] == 0 for c in candidates):
+        candidates = [c for c in candidates if c["parser"] not in
+                      {"gradle_task", "gradle_what_went_wrong"}]
+    if any(c["_rank"] < 3 for c in candidates):  # generic is fallback only
+        candidates = [c for c in candidates if c["parser"] != "generic"]
+    pytest_files = {c.get("file") for c in candidates
+                    if c["parser"] == "pytest"}
+    candidates = [c for c in candidates
+                  if not (c["parser"] == "pytest_assertion"
+                          and c.get("file") in pytest_files)]
+    # Specific parsers beat generic noise; within a rank, first wins.
+    candidates.sort(key=lambda c: (c["_rank"], c["log_line"]))
+    seen: set[tuple] = set()
+    causes: list[dict[str, Any]] = []
+    for cause in candidates:
+        key = (cause["parser"], cause.get("file", ""), cause.get("line"),
+               cause.get("test", ""),
+               re.sub(r"\d+", "#", cause["message"].casefold())[:120])
+        if key in seen:
+            continue
+        seen.add(key)
+        causes.append(cause)
+    total = len(causes)
+    causes = causes[:max(0, max_causes)]
+    for cause in causes:
+        cause.pop("_rank", None)
+    truncated = total > len(causes)
+    while causes and len(json.dumps(causes, ensure_ascii=False)) > budget_chars:
+        if len(causes) > 1:
+            causes.pop(); truncated = True
+        else:
+            causes[0]["message"] = causes[0]["message"][:120]
+            break
+    return {"root_causes": causes, "total_candidates": total,
+            "causes_omitted": total - len(causes), "truncated": truncated,
+            "summary_chars": len(json.dumps(causes, ensure_ascii=False)),
+            "budget_chars": budget_chars,
+            "note": "Parsed heuristically; verify against full evidence."}
+
+
 @mcp.tool()
 def inspect_ci_failure(
     project: ProjectName,
     run_id: int,
     detail: Literal["summary", "evidence", "full"] = "summary",
 ) -> dict:
-    """Scan all bounded logs, return compact failure groups, and retain an exact full-evidence cursor."""
+    """Scan bounded logs; summary returns up to 3 parsed root causes (pytest/Gradle/Kotlin) plus an exact full-evidence cursor."""
     if detail not in DETAIL_LEVELS:
         return {"ok": False, "error": "Invalid detail level"}
     data = github_get_workflow_run(project, run_id)
@@ -4873,11 +5040,25 @@ def inspect_ci_failure(
     result = {"ok": True, "partial": False, "detail": detail, "available_detail_levels": list(DETAIL_LEVELS),
               "workflow_run": data.get("workflow_run"), "failed_jobs": failed_jobs, "truncated": False,
               "next_recommended_action": "Request evidence before editing; full logs are available through github_get_actions_log start_offset=0."}
-    if detail == "summary":
-        return result
     try:
         source = _actions_log_snapshot(project, run_id)
         text = source.pop("output")
+    except Exception as error:
+        result.update({"partial": True, "root_causes": [],
+                       "unavailable": {"logs": redact_github_text(str(error))[:500]}})
+        return result
+    causes = _ci_root_causes(text)
+    for cause in causes["root_causes"]:
+        cause["evidence_request"] = {"project": project, "run_id": run_id,
+                                     "start_offset": cause.pop("evidence_offset"),
+                                     "expected_sha256": source["source_sha256"]}
+    result.update(causes)
+    result["source"] = source
+    result["full_evidence_request"] = {"project": project, "run_id": run_id, "start_offset": 0,
+                                       "expected_sha256": source["source_sha256"]}
+    if detail == "summary":
+        return result
+    try:
         raw_lines = text.splitlines()
         pattern = re.compile(r"\b(error|failed|failure|exception|traceback|fatal|panic|timed out)\b", re.IGNORECASE)
         seen = set()
