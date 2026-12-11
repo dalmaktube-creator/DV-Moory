@@ -30,9 +30,8 @@ rollback() {
     mv "$PREVIOUS_VENV" "$ROOT/venv"
   fi
   cp -a "$BACKUP/server.py" "$ROOT/app/server.py"
-  cp -a "$BACKUP/identity.py" "$ROOT/app/identity.py"
-install -o moory -g moory -m 640 "$SOURCE/src/moory/oauth.py" "$ROOT/app/oauth.py"
-install -d -o moory -g moory -m 750 "$ROOT/state" 2>/dev/null || true
+  cp -a "$BACKUP/identity.py" "$ROOT/app/identity.py" 2>/dev/null || true
+  cp -a "$BACKUP/oauth.py" "$ROOT/app/oauth.py" 2>/dev/null || true
   cp -a "$BACKUP/moory" "$BACKUP/moory-setup" "$BACKUP/moory-configure-caddy" /usr/local/bin/
   rm -rf /usr/local/lib/moory
   cp -a "$BACKUP/lib-moory" /usr/local/lib/moory
