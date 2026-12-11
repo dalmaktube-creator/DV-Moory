@@ -56,7 +56,7 @@ def load_projects() -> dict[str, dict[str, Any]]:
             raise ValueError("Invalid GitHub repository in registry")
         if not re.fullmatch(r"[A-Za-z0-9._/-]+", branch) or ".." in branch:
             raise ValueError("Invalid branch in registry")
-        raw_write_branches = config.get("write_branches", ["*"])
+        raw_write_branches = config.get("write_branches", [])
         if isinstance(raw_write_branches, str):
             raw_write_branches = [raw_write_branches]
         if not isinstance(raw_write_branches, list) or len(raw_write_branches) > 20:
@@ -820,6 +820,7 @@ def run_git(
     input_text: str | None = None,
     timeout: int = 45,
     output_limit: int = 200_000,
+    network: bool = False,
 ) -> dict:
     config = PROJECTS.get(project)
     if config is None:
@@ -840,12 +841,15 @@ def run_git(
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_NOSYSTEM": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
     }
 
     askpass_path: Path | None = None
     temporary_token_path: Path | None = None
-    auth_config = load_key_value_file(GITHUB_AUTH_CONFIG)
+    # Credentials are materialized only for network operations (fetch/push).
+    auth_config = load_key_value_file(GITHUB_AUTH_CONFIG) if network else {}
     if auth_config.get("GITHUB_AUTH_MODE") == "fine_grained_pat":
         token_path = Path(auth_config.get("GITHUB_TOKEN_PATH", "")).resolve()
         allowed_token_path = (ROOT / "config/github-token").resolve()
@@ -884,7 +888,9 @@ def run_git(
 
     try:
         result = subprocess.run(
-            ["git", "-C", str(path), *arguments],
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=",
+             "-c", "core.pager=cat", "-c", "diff.external=", "-c", "protocol.ext.allow=never",
+             "-C", str(path), *arguments],
             input=input_text,
             stdin=None if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1118,17 +1124,39 @@ def recent_commits(project: ProjectName, limit: int = 10, ref: str = "") -> dict
 
 @mcp.tool()
 def git_diff(project: ProjectName, staged: bool = False, ref: str = "", compare_to: str = "") -> dict:
-    """Diff the working tree, or compare any two refs read-only."""
-    arguments = ["diff", "--no-ext-diff"]
+    """Diff the working tree, or compare any two refs read-only; sensitive paths are omitted."""
+    base = ["diff", "--no-ext-diff", "--no-textconv"]
     if staged:
-        arguments.append("--cached")
+        base.append("--cached")
     for candidate in (ref, compare_to):
         if candidate:
             ref_ok, resolved_ref = resolve_read_ref(project, candidate)
             if not ref_ok:
                 return {"ok": False, "error": resolved_ref}
-            arguments.append(resolved_ref)
-    return run_git(project, arguments)
+            base.append(resolved_ref)
+    names = run_git(project, [*base, "--name-status", "-z"], output_limit=1_000_000)
+    if not names.get("ok"):
+        return names
+    fields = [field for field in names["output"].split("\x00") if field]
+    safe_paths: list[str] = []
+    filtered = 0
+    index = 0
+    while index < len(fields):
+        status = fields[index]
+        count = 2 if status[:1] in {"R", "C"} else 1
+        paths = fields[index + 1:index + 1 + count]
+        index += 1 + count
+        if any(is_sensitive_path(path) for path in paths):
+            filtered += 1
+        else:
+            safe_paths.extend(paths)
+    if not safe_paths:
+        return {"ok": True, "exit_code": 0, "output": "", "error": "", "truncated": False,
+                "output_characters": 0, "error_characters": 0,
+                "filtered_sensitive_files": filtered}
+    result = run_git(project, [*base, "--", *dict.fromkeys(safe_paths)])
+    result["filtered_sensitive_files"] = filtered
+    return result
 
 
 @mcp.tool()
@@ -1149,11 +1177,15 @@ def list_tracked_files(
 
     safe_limit = max(1, min(limit, 500))
     query = contains.lower().strip()
-    files = [
+    matched = [
         line for line in result["output"].splitlines()
         if not query or query in line.lower()
     ]
+    files = [line for line in matched if not is_sensitive_path(line)]
     result["output"] = "\n".join(files[:safe_limit])
+    result["total_files"] = len(files)
+    result["filtered_sensitive_files"] = len(matched) - len(files)
+    result["truncated"] = bool(result.get("truncated")) or len(files) > safe_limit
     return result
 
 
@@ -1831,7 +1863,7 @@ def sync_project(project: ProjectName) -> dict:
         ok_branch, branch = current_branch(project)
         if not ok_branch:
             return {"ok": False, "error": branch}
-        fetch = run_git(project, ["fetch", "origin", branch], timeout=90)
+        fetch = run_git(project, ["fetch", "origin", branch], timeout=90, network=True)
         if not fetch["ok"]:
             audit("sync", project, False, fetch["error"])
             return fetch
@@ -1921,7 +1953,7 @@ def delete_branch(project: ProjectName, branch: str, remote: bool = False, confi
         local = run_git(project, ["branch", "--delete", "--force", branch])
         remote_result: dict[str, Any] | None = None
         if remote:
-            remote_result = run_git(project, ["push", "origin", "--delete", branch], timeout=90)
+            remote_result = run_git(project, ["push", "origin", "--delete", branch], timeout=90, network=True)
         succeeded = local["ok"] and (remote_result is None or remote_result["ok"])
         audit("delete_branch", project, succeeded, branch)
         return {"ok": succeeded, "branch": branch, "local": local, "remote": remote_result}
@@ -1944,6 +1976,11 @@ def apply_unified_patch(
         return {"ok": False, "error": "Invalid unified Git patch"}
     if re.search(SECRET_PATTERN, patch_text, flags=re.IGNORECASE):
         return {"ok": False, "error": "Possible secret detected; patch blocked"}
+    unsafe_markers = ("rename " + "from ", "rename " + "to ", "copy " + "from ", "copy " + "to ",
+                      "GIT binary " + "patch", "Binary files ")
+    if any(line.startswith(unsafe_markers) or re.fullmatch(r"(?:new file mode|old mode|new mode) (?:120000|160000)", line.strip())
+           for line in patch_text.splitlines()):
+        return {"ok": False, "error": "Rename, copy, binary, symlink and gitlink patches are blocked"}
 
     patch_paths: list[str] = []
     metadata_prefixes = ("+++ b/", "--- a/", "rename from ", "rename to ", "copy from ", "copy to ")
@@ -2154,7 +2191,7 @@ def commit_changes(project: ProjectName, message: str) -> dict:
             run_git(project, ["restore", "--staged", "--", *paths])
             return secret_scan
 
-        committed = run_git(project, ["-c", "user.name=Moory Worker", "-c", "user.email=moory@localhost", "commit", "-m", clean_message])
+        committed = run_git(project, ["-c", "user.name=Moory Worker", "-c", "user.email=moory@localhost", "commit", "--no-verify", "-m", clean_message])
         if not committed["ok"]:
             run_git(project, ["restore", "--staged", "--", *paths])
         audit("commit", project, committed["ok"], clean_message)
@@ -2175,7 +2212,7 @@ def push_project(project: ProjectName) -> dict:
         ok_branch, branch = current_branch(project)
         if not ok_branch:
             return {"ok": False, "error": branch}
-        pushed = run_git(project, ["push", "--set-upstream", "origin", branch], timeout=90)
+        pushed = run_git(project, ["push", "--set-upstream", "origin", branch], timeout=90, network=True)
         audit("push", project, pushed["ok"], pushed["error"])
         return pushed
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Harden defaults: projects without explicit `write_branches` may write only their registered branch (existing explicit patterns are unchanged); Git hooks/fsmonitor/external diff are disabled and commits use `--no-verify`; sensitive paths are omitted from `git_diff`/`list_tracked_files`; rename/copy/binary/symlink/gitlink patches are rejected by `apply_unified_patch`; GitHub credentials are materialized only for fetch/push; the previously omitted worker-key disclosure test now runs in CI.
+
 - Add extended-regex search (`regex=true`), `ignore_case`, and `path_contains` to `worker_context` search and `search_tracked_code`; describe the summary/evidence/full context levels and search options in tool descriptions, server instructions, and `moory_capabilities` so connected agents can discover them.
 
 - Refresh the Moory terminal menu with grouped, adaptive color styling while preserving option numbers. Show the separate laptop lab connection URL and optionally reveal its token locally in option 6.
