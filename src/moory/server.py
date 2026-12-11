@@ -90,8 +90,8 @@ def load_projects() -> dict[str, dict[str, Any]]:
 
 
 PROJECTS = load_projects()
-IDENTITY_STORE = IdentityStore(ROOT / "config/identities.json")
-OAUTH_STORE = OAuthStore(ROOT / "config/oauth.json")
+IDENTITY_STORE = IdentityStore(ROOT / "state/identities.json")
+OAUTH_STORE = OAuthStore(ROOT / "state/oauth.json")
 AUDIT_LOG = ROOT / "logs/audit.jsonl"
 PATCH_TMP_DIR = ROOT / "logs"
 GITHUB_AUTH_CONFIG = ROOT / "config/github-auth.env"

@@ -838,7 +838,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def main(argv: list[str] | None = None) -> int:
     root = Path(os.environ.get("MOORY_ROOT", "/srv/moory"))
     parser = argparse.ArgumentParser(prog="moory-oauth")
-    parser.add_argument("--store", default=str(root / "config/oauth.json"))
+    parser.add_argument("--store", default=str(root / "state/oauth.json"))
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("enroll-passkey")
     sub.add_parser("list-clients")

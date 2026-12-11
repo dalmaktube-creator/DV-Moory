@@ -31,7 +31,8 @@ rollback() {
   fi
   cp -a "$BACKUP/server.py" "$ROOT/app/server.py"
   cp -a "$BACKUP/identity.py" "$ROOT/app/identity.py"
-install -o moory -g moory -m 640 "$SOURCE/src/moory/oauth.py" "$ROOT/app/oauth.py" 2>/dev/null || true
+install -o moory -g moory -m 640 "$SOURCE/src/moory/oauth.py" "$ROOT/app/oauth.py"
+install -d -o moory -g moory -m 750 "$ROOT/state" 2>/dev/null || true
   cp -a "$BACKUP/moory" "$BACKUP/moory-setup" "$BACKUP/moory-configure-caddy" /usr/local/bin/
   rm -rf /usr/local/lib/moory
   cp -a "$BACKUP/lib-moory" /usr/local/lib/moory
@@ -56,6 +57,7 @@ VENV_SWAPPED=1
 install -o moory -g moory -m 640 "$SOURCE/src/moory/server.py" "$ROOT/app/server.py"
 install -o moory -g moory -m 640 "$SOURCE/src/moory/identity.py" "$ROOT/app/identity.py"
 install -o moory -g moory -m 640 "$SOURCE/src/moory/oauth.py" "$ROOT/app/oauth.py"
+install -d -o moory -g moory -m 750 "$ROOT/state"
 install -o root -g root -m 755 "$SOURCE/scripts/moory" /usr/local/bin/moory
 install -o root -g root -m 755 "$SOURCE/scripts/moory-setup" /usr/local/bin/moory-setup
 install -o root -g root -m 755 "$SOURCE/scripts/configure-caddy.sh" /usr/local/bin/moory-configure-caddy
