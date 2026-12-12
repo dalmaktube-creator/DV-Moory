@@ -4484,7 +4484,7 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
     affected_tests); empty means the profile default (whole tests/
     tree).  No command, argv, env or resource choice is accepted.
     Execution is offline on a read-only snapshot with the operator's
-    CPU/RAM allocation (default 1 core/1024MB; menu option 18),
+    CPU/RAM allocation (default 1 core/1024MB; menu option 12),
     5 minutes, one job server-wide.  Returns a job_id;
     poll test_job_status.  Full CI remains the final gate."""
     config = PROJECTS.get(project)

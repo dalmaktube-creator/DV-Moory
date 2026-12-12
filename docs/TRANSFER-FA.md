@@ -23,7 +23,7 @@
 
 ```bash
 sudo moory
-# گزینه‌ی 17) Transfer to new server
+# گزینه‌ی 6) Transfer to new server
 # گزینه‌ی 1) Create one-time transfer link
 ```
 

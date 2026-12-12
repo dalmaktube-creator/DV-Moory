@@ -18,6 +18,8 @@ REPOS_DIR="$ROOT/repos"
 SSH_DIR="$ROOT/.ssh"
 PROJECTS_FILE="$CONFIG_DIR/projects.json"
 SERVICE=moory
+TEST_ACTIVATION=/usr/local/lib/moory/test_activation.py
+TEST_JOBS_DIR=/var/lib/moory-test-broker/jobs
 
 # Opening `moory` as a normal user automatically asks for sudo and continues.
 if [[ ${EUID} -ne 0 ]]; then
@@ -25,11 +27,11 @@ if [[ ${EUID} -ne 0 ]]; then
 fi
 
 # Keep terminal styling subtle; honor NO_COLOR and non-interactive output.
-C_RESET=''; C_BOLD=''; C_DIM=''; C_BLUE=''; C_CYAN=''; C_GREEN=''; C_YELLOW=''; C_RED=''; C_WHITE=''
+C_RESET=''; C_BOLD=''; C_DIM=''; C_BLUE=''; C_CYAN=''; C_GREEN=''; C_YELLOW=''; C_ORANGE=''; C_RED=''; C_WHITE=''
 if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-} != dumb ]]; then
   C_RESET='\033[0m'; C_BOLD='\033[1m'; C_DIM='\033[2m'
   C_BLUE='\033[38;5;67m'; C_CYAN='\033[38;5;80m'; C_GREEN='\033[38;5;114m'
-  C_YELLOW='\033[38;5;221m'; C_RED='\033[38;5;203m'; C_WHITE='\033[38;5;255m'
+  C_YELLOW='\033[38;5;221m'; C_ORANGE='\033[38;5;215m'; C_RED='\033[38;5;203m'; C_WHITE='\033[38;5;255m'
 fi
 
 need_root() { [[ ${EUID} -eq 0 ]] || { error "Run with sudo: sudo moory"; exit 1; }; }
@@ -362,48 +364,185 @@ test_resources_menu() {
   test_execution_cli set-resources "$cpu" "$ram"
 }
 
-menu_pair() {
-  local left_number=$1 left_text=$2 right_number=${3:-} right_text=${4:-}
-  printf "  ${C_CYAN}%2s${C_RESET}  %-27s" "$left_number" "$left_text"
-  if [[ -n $right_number ]]; then printf "  ${C_CYAN}%2s${C_RESET}  %s" "$right_number" "$right_text"; fi
-  printf '\n'
+test_execution_summary() {
+  # One line for the menu header: ON/OFF|UNKNOWN, CPU cores, RAM MB.
+  # Read through the activation helper so the header shows the real
+  # policy and allocation, never a cached guess.
+  local json=""
+  if [[ -f $TEST_ACTIVATION ]]; then
+    json=$(python3 "$TEST_ACTIVATION" --root "$ROOT" status 2>/dev/null || true)
+  fi
+  if [[ -z $json ]]; then
+    printf 'UNKNOWN|1|1024'
+    return
+  fi
+  printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    resources = data.get("resources") or {}
+    current = resources.get("current") or {}
+    cpu = current.get("cpu_cores", 1)
+    ram = current.get("memory_mb", 1024)
+    state = "ON" if data.get("policy_enabled") else "OFF"
+    print(f"{state}|{cpu:g}|{ram}")
+except Exception:
+    print("UNKNOWN|1|1024")
+'
 }
-menu_single() { printf "  ${C_CYAN}%2s${C_RESET}  %s\n" "$1" "$2"; }
-menu_heading() { printf "\n  ${C_BOLD}${C_BLUE}%s${C_RESET}\n" "$1"; }
-render_menu() {
+
+test_execution_enabled() {
+  [[ $(test_execution_summary | cut -d'|' -f1) == ON ]]
+}
+
+test_execution_toggle() {
+  need_root; ensure_layout; header
+  printf "${C_BOLD}TEST EXECUTION${C_RESET}\n\n"
+  if test_execution_enabled; then
+    info "Sandboxed test execution is ON."
+    if confirm "Turn it off? Policy, profiles and the broker will be disabled"; then
+      test_execution_cli disable
+    else
+      warn "No settings were changed"
+    fi
+    return
+  fi
+  info "Sandboxed test execution is OFF."
+  info "Turning it on first runs the sandbox escape self-test on this server,"
+  info "then enables only dv-moory/dv-lab (python-unit, offline, capped),"
+  info "starts the broker and gates on the health check; any failure"
+  info "rolls back to OFF. It does not grant any agent access: an agent"
+  info "still needs a token explicitly created with the moory:execute scope."
+  if confirm "Run the self-test and turn test execution on?"; then
+    test_execution_cli enable
+  else
+    warn "No settings were changed"
+  fi
+}
+
+test_execution_status_menu() {
+  need_root; ensure_layout; header
+  printf "${C_BOLD}TEST EXECUTION STATUS${C_RESET}\n\n"
+  test_execution_cli status
+  printf '\n'
+  info "Agents also need a token explicitly granted the moory:execute scope;"
+  info "turning execution on here does not grant that scope to anyone."
+}
+
+recent_test_jobs() {
+  need_root; header
+  printf "${C_BOLD}RECENT TEST JOBS${C_RESET}\n\n"
+  python3 - "$TEST_JOBS_DIR" <<'PYEOF'
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+try:
+    entries = sorted(directory.glob("*.json"),
+                       key=lambda path: path.stat().st_mtime, reverse=True)
+except OSError:
+    entries = []
+shown = 0
+for entry in entries:
+    if shown >= 10:
+        break
+    try:
+        job = json.loads(entry.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        continue
+    if not isinstance(job, dict):
+        continue
+    exit_code = job.get("exit_code")
+    print("  {job_id}  {project}  {status}  {created}  exit={exit}".format(
+        job_id=str(job.get("job_id", entry.stem))[:16],
+        project=str(job.get("project", "?"))[:20],
+        status=str(job.get("status", "?"))[:12],
+        created=str(job.get("created_at", ""))[:19],
+        exit="-" if exit_code is None else exit_code))
+    shown += 1
+if not shown:
+    print("  No test jobs yet.")
+PYEOF
+}
+
+# Model D: vertical boxed sections, one table per section.
+MENU_BOX_WIDTH=66
+menu_box_width() {
   local width
   width=$(terminal_width)
-  if (( width >= 70 )); then
-    printf "\n  ${C_BOLD}${C_BLUE}%-31s %s${C_RESET}\n" 'SYSTEM & MAINTENANCE' 'REPOSITORIES'
-    menu_pair 1 'System status'          2 'Add repository'
-    menu_pair 7 'Restart MCP service'    3 'List repositories'
-    menu_pair 8 'View service logs'      4 'Remove repository'
-    menu_pair 9 'Backup & restore'      14 'Safe repository fetch'
-    menu_pair 11 'Update Moory'          17 'Transfer to new server'
-    menu_pair 18 'Test execution resources'
-    printf "\n  ${C_BOLD}${C_BLUE}%-31s %s${C_RESET}\n" 'CONNECTION & SECURITY' 'LAPTOP LAB'
-    menu_pair 5 'GitHub authentication' 15 'Install isolated lab'
-    menu_pair 6 'Notion connection info' 16 'Enable lab HTTPS (reload)'
-    menu_pair 10 'Rotate Bearer token'
-    menu_pair 12 'Domain, port & HTTPS'
-  else
-    menu_heading 'SYSTEM & MAINTENANCE'
-    menu_single 1 'System status'; menu_single 7 'Restart MCP service'; menu_single 8 'View service logs'; menu_single 9 'Backup & restore'; menu_single 11 'Update Moory'; menu_single 17 'Transfer to new server'; menu_single 18 'Test execution resources'
-    menu_heading 'REPOSITORIES'
-    menu_single 2 'Add repository'; menu_single 3 'List repositories'; menu_single 4 'Remove repository'; menu_single 14 'Safe repository fetch'
-    menu_heading 'CONNECTION & SECURITY'
-    menu_single 5 'GitHub authentication'; menu_single 6 'Notion connection info'; menu_single 10 'Rotate Bearer token'; menu_single 12 'Domain, port & HTTPS'
-    menu_heading 'LAPTOP LAB'
-    menu_single 15 'Install isolated lab'; menu_single 16 'Enable lab HTTPS (reload)'
+  (( width > 76 )) && width=76
+  (( width < 32 )) && width=32
+  printf '%s' "$width"
+}
+menu_rule() {
+  local count=$1 rule
+  printf -v rule '%*s' "$count" ''
+  printf '%s' "${rule// /─}"
+}
+menu_box_top() {
+  local title=$1 color=${2:-$C_BLUE} width inner pad
+  width=$(menu_box_width); inner=$((width - 2))
+  printf "\n${C_BLUE}╭%s╮${C_RESET}\n" "$(menu_rule "$inner")"
+  pad=$((inner - ${#title} - 2)); (( pad < 0 )) && pad=0
+  printf "${C_BLUE}│${C_RESET} ${C_BOLD}${color}%s${C_RESET}%*s${C_BLUE}│${C_RESET}\n" \
+    "$title" "$pad" ''
+  printf "${C_BLUE}├%s┤${C_RESET}\n" "$(menu_rule "$inner")"
+}
+menu_box_item() {
+  local number=$1 label=$2 color=${3:-$C_CYAN} width inner text pad
+  width=$(menu_box_width); inner=$((width - 2))
+  printf -v text '%2s  %s' "$number" "$label"
+  pad=$((inner - ${#text} - 2)); (( pad < 0 )) && pad=0
+  printf "${C_BLUE}│${C_RESET} ${color}%2s${C_RESET}  %s%*s${C_BLUE}│${C_RESET}\n" \
+    "$number" "$label" "$pad" ''
+}
+menu_box_bottom() {
+  local width inner
+  width=$(menu_box_width); inner=$((width - 2))
+  printf "${C_BLUE}╰%s╯${C_RESET}\n" "$(menu_rule "$inner")"
+}
+render_menu() {
+  local summary state cpu ram title
+  summary=$(test_execution_summary)
+  IFS='|' read -r state cpu ram <<< "$summary"
+  menu_box_top 'SYSTEM'
+  menu_box_item 1 'System status'
+  menu_box_item 2 'Restart MCP service'
+  menu_box_item 3 'View service logs'
+  menu_box_item 4 'Backup & restore'
+  menu_box_item 5 'Update Moory'
+  menu_box_item 6 'Transfer to new server'
+  menu_box_bottom
+  menu_box_top 'REPOSITORIES'
+  menu_box_item 7 'Add repository'
+  menu_box_item 8 'List repositories'
+  menu_box_item 9 'Remove repository'
+  menu_box_item 10 'Safe repository fetch'
+  menu_box_bottom
+  title="TEST EXECUTION  ● $state   CPU $cpu core · RAM $ram MB"
+  if (( $(menu_box_width) < 58 )); then
+    title="TEST EXECUTION  ● $state"
   fi
+  menu_box_top "$title" "$C_ORANGE"
+  menu_box_item 11 'Turn on / off'
+  menu_box_item 12 'Allocate CPU & RAM'
+  menu_box_item 13 'Execution status'
+  menu_box_item 14 'Recent test jobs'
+  menu_box_bottom
+  menu_box_top 'CONNECTION & SECURITY'
+  menu_box_item 15 'GitHub authentication'
+  menu_box_item 16 'Connection info'
+  menu_box_item 17 'Rotate Bearer token'
+  menu_box_item 18 'Domain, port & HTTPS'
+  menu_box_bottom
+  menu_box_top 'LAPTOP LAB'
+  menu_box_item 19 'Install isolated lab'
+  menu_box_item 20 'Enable lab HTTPS'
+  menu_box_item 21 'Full uninstall' "$C_RED"
+  menu_box_item 0 'Exit'
+  menu_box_bottom
   printf '\n'
-  if (( width >= 70 )); then
-    printf "  ${C_RED}%2s${C_RESET}  %-27s  ${C_CYAN}%2s${C_RESET}  %s\n\n" 13 'Full uninstall' 0 'Exit'
-  else
-    printf "  ${C_RED}%2s${C_RESET}  %s\n" 13 'Full uninstall'
-    menu_single 0 'Exit'
-    printf '\n'
-  fi
 }
 
 main_menu() {
@@ -414,16 +553,22 @@ main_menu() {
     footer
     local choice; choice=$(ask "Choose an option")
     case "$choice" in
-      1) system_status; pause;; 2) add_project; pause;; 3) list_projects; pause;;
-      4) remove_project; pause;; 5) /usr/local/bin/moory-setup; pause;;
-      6) show_connection; pause;; 7) restart_service; pause;; 8) show_logs; pause;;
-      9) backup_restore_menu; pause;; 10) rotate_token; pause;; 11) /usr/local/lib/moory/update.sh; pause;;
-      12) configure_endpoint; pause;; 13) /usr/local/lib/moory/uninstall.sh; exit 0;;
-      14) safe_fetch_menu; pause;;
-      17) transfer_menu; pause;;
-      18) test_resources_menu; pause;;
-      15) domain=$(ask "Lab domain (separate from Moory)"); /opt/moory/scripts/install-lab.sh "$domain"; pause;;
-      16) domain=$(ask "Lab domain"); /opt/moory/scripts/configure-lab-caddy.sh "$domain"; pause;;
+      1) system_status; pause;; 2) restart_service; pause;;
+      3) show_logs; pause;; 4) backup_restore_menu; pause;;
+      5) /usr/local/lib/moory/update.sh; pause;;
+      6) transfer_menu; pause;;
+      7) add_project; pause;; 8) list_projects; pause;;
+      9) remove_project; pause;; 10) safe_fetch_menu; pause;;
+      11) test_execution_toggle; pause;;
+      12) test_resources_menu; pause;;
+      13) test_execution_status_menu; pause;;
+      14) recent_test_jobs; pause;;
+      15) /usr/local/bin/moory-setup; pause;;
+      16) show_connection; pause;; 17) rotate_token; pause;;
+      18) configure_endpoint; pause;;
+      19) domain=$(ask "Lab domain (separate from Moory)"); /opt/moory/scripts/install-lab.sh "$domain"; pause;;
+      20) domain=$(ask "Lab domain"); /opt/moory/scripts/configure-lab-caddy.sh "$domain"; pause;;
+      21) /usr/local/lib/moory/uninstall.sh; exit 0;;
       0) clear 2>/dev/null || true; exit 0;; *) warn "Invalid option"; sleep 1;;
     esac
   done

@@ -225,7 +225,8 @@ class ActivationTests(unittest.TestCase):
     def test_cli_and_installer_wiring(self):
         menu = (ROOT / "scripts/moory").read_text()
         self.assertIn("test-execution) shift; test_execution_cli", menu)
-        self.assertIn("18 'Test execution resources'", menu)
+        self.assertIn("12 'Allocate CPU & RAM'", menu)
+        self.assertIn("11 'Turn on / off'", menu)
         self.assertIn("test_resources_menu", menu)
         self.assertIn("set-resources", menu)
         self.assertIn("test-broker.py --self-test", menu)
