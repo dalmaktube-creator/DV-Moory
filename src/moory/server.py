@@ -240,8 +240,9 @@ LOCAL_READ_TOOLS = frozenset({
     "find_references", "repo_map", "review_diff",
 })
 CORE_TOOLS = LOCAL_READ_TOOLS | frozenset({
-    "sync_project", "checkout_branch", "create_branch", "apply_change_set",
-    "apply_unified_patch", "commit_changes", "push_project", "github_health",
+    "sync_project", "checkout_branch", "create_branch", "discard_local_changes",
+    "apply_change_set", "apply_unified_patch", "commit_changes", "push_project",
+    "github_health",
     "github_get_actions_log", "github_get_workflow_run", "github_list_workflow_runs",
     "github_get_pull_request", "github_create_pull_request",
 })
@@ -490,7 +491,9 @@ mcp = CompactMCPServer(
         "Search/list results paginate with opaque next_cursor values and maximum_chars budgets; a cursor_stale "
         "error means restart from page one. Errors carry error_code/retryable/stage; outcome_unknown=true means "
         "verify state before retrying. Use review_diff and apply_change_set check_only (syntax) before applying, "
-        "and inspect_ci_failure detail=summary for parsed root causes. "
+        "and inspect_ci_failure detail=summary for parsed root causes. A dirty tree that must be "
+        "abandoned is recovered with discard_local_changes: preview first (check_only), then execute "
+        "with its required_confirmation; untracked files need include_untracked=true. "
         + OPERATION_AUTHORIZATION_GUIDANCE
     ),
 )
@@ -1889,6 +1892,7 @@ def moory_capabilities() -> dict:
         "errors": "Failures carry error_code, retryable and stage beside the legacy error text. outcome_unknown=true (e.g. git_timeout on a mutation) means verify current state before retrying.",
         "ci": "inspect_ci_failure detail=summary returns up to 3 parsed root causes (pytest/Gradle/Kotlin) with evidence_request offsets; detail=evidence/full keep grouped logs and the full-log cursor.",
         "commit_guards": "commit_changes accepts expected_head and subset paths; a moved HEAD or pre-staged work outside the paths is refused.",
+        "discard": "discard_local_changes previews tracked staged/unstaged changes (check_only=true default) and only executes with the preview-bound required_confirmation, so unseen changes are never discarded. Untracked files are kept unless include_untracked=true; sensitive untracked and ignored files are never deleted; branches/commits are untouched (no reset).",
         "core_tools": sorted(CORE_TOOLS),
         "rules": [
             "Check find_references excluded counts and confidence before renaming or deleting a symbol.",
@@ -1993,9 +1997,9 @@ TOOL_GROUPS: dict[str, list[str]] = {
              "find_references", "code_outline", "review_diff",
              "validate_changes", "validate_project", "worker_benchmark",
              "release_readiness", "inspect_ci_failure", "sync_project",
-             "checkout_branch", "create_branch", "apply_change_set",
-             "apply_unified_patch", "commit_changes", "push_project",
-             "github_health", "github_get_actions_log",
+             "checkout_branch", "create_branch", "discard_local_changes",
+             "apply_change_set", "apply_unified_patch", "commit_changes",
+             "push_project", "github_health", "github_get_actions_log",
              "github_get_workflow_run", "github_list_workflow_runs",
              "github_get_pull_request", "github_create_pull_request"],
     "git": ["delete_branch", "merge_branch", "rename_branch"],
@@ -4269,6 +4273,346 @@ def delete_branch(project: ProjectName, branch: str, remote: bool = False, confi
         succeeded = local["ok"] and (remote_result is None or remote_result["ok"])
         audit("delete_branch", project, succeeded, branch)
         return {"ok": succeeded, "branch": branch, "local": local, "remote": remote_result}
+
+
+def _discard_status_entries(project: ProjectName) -> tuple[list[dict[str, Any]] | None, dict | None]:
+    """Parse porcelain v1 -z status (untracked expanded, ignored omitted)."""
+    result = run_git(project, ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                     output_limit=2_000_000)
+    if not result["ok"]:
+        return None, result
+    if result.get("output_truncated"):
+        return None, _err("status_too_large", "Too many changed paths to preview safely; "
+                          "narrow the working tree first", stage="preflight")
+    fields = result["output"].split("\x00")
+    entries: list[dict[str, Any]] = []
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if len(field) < 4:
+            continue
+        status, path = field[:2], field[3:]
+        entry: dict[str, Any] = {
+            "path": path,
+            "status": status,
+            "kind": "untracked" if status == "??" else "tracked",
+            "staged": status[0] not in " ?!",
+            "unstaged": status[1] not in " ?!",
+            "sensitive": is_sensitive_path(path),
+        }
+        if ("R" in status or "C" in status) and index < len(fields):
+            entry["rename_from"] = fields[index]
+            index += 1
+        entries.append(entry)
+    return entries, None
+
+
+def _valid_discard_path(path: Any) -> bool:
+    return (isinstance(path, str) and 1 <= len(path) <= 1000
+            and not any(char in path for char in "\x00\n\r")
+            and not Path(path).is_absolute() and not path.endswith("/")
+            and all(part not in ("", ".", "..", ".git") for part in path.split("/")))
+
+
+def _worktree_fingerprint(root: Path, path: str) -> str:
+    """Content identity of one worktree path without following symlinks."""
+    target = root / path
+    try:
+        info = target.lstat()
+    except OSError:
+        return "missing"
+    if target.is_symlink():
+        return "symlink:" + os.readlink(target)
+    if not target.is_file():
+        return f"other:{info.st_mode:o}"
+    digest = hashlib.sha256()
+    try:
+        with target.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(262_144), b""):
+                digest.update(chunk)
+    except OSError:
+        return "unreadable"
+    return f"file:{info.st_mode & 0o777:o}:{digest.hexdigest()}"
+
+
+@mcp.tool()
+def discard_local_changes(
+    project: ProjectName,
+    paths: list[str] = [],
+    include_untracked: bool = False,
+    check_only: bool = True,
+    confirmation: str = "",
+) -> dict:
+    """Preview (check_only=true, default) or discard local working-tree changes.
+
+    Tracked staged/unstaged changes are restored from HEAD (index and
+    worktree); branches and commits are never touched and this is not a
+    reset. Untracked files are kept unless include_untracked=true, and
+    sensitive untracked files are never deleted. Ignored files are never
+    touched. paths=[] selects every tracked change (plus untracked when
+    requested); explicit paths select exactly those changed paths, with
+    staged renames expanding to both sides. Preview returns the exact
+    change list and required_confirmation, which binds project, branch,
+    HEAD and the content fingerprint of the previewed selection: if
+    anything changed since the preview, execution refuses and returns a
+    fresh preview instead of discarding unseen work. Requires a writable
+    branch and moory:write scope; execution is audit-logged with identity.
+    """
+    config = PROJECTS.get(project)
+    if config is None:
+        return _err("unknown_project", "Unknown project")
+    requested = list(dict.fromkeys(paths))
+    if len(requested) > 500 or any(not _valid_discard_path(path) for path in requested):
+        return _err("invalid_argument", "Discard paths must be relative paths inside the project",
+                    stage="preflight")
+    root = config["path"].resolve()
+
+    with project_lock(project):
+        entries, failure = _discard_status_entries(project)
+        if entries is None:
+            return failure or _err("preflight_failed", "Could not read status", stage="preflight")
+        ok_branch, branch = current_branch(project)
+        if not ok_branch:
+            branch = ""
+        head_result = run_git(project, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        head = head_result["output"].strip() if head_result["ok"] else ""
+        git_dir_result = run_git(project, ["rev-parse", "--git-dir"])
+        git_dir = Path(git_dir_result["output"].strip()) if git_dir_result["ok"] else Path(".git")
+        if not git_dir.is_absolute():
+            git_dir = root / git_dir
+        operation_in_progress = any((git_dir / name).exists() for name in
+                                    ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                                     "rebase-merge", "rebase-apply"))
+
+        untracked = [entry for entry in entries if entry["kind"] == "untracked"]
+        tracked = [entry for entry in entries if entry["kind"] == "tracked"]
+        if requested:
+            selected: list[dict[str, Any]] = []
+            unchanged: list[str] = []
+            needs_untracked_flag: list[str] = []
+            for path in requested:
+                matches = [entry for entry in entries
+                           if entry["path"] == path
+                           or ("R" in entry["status"] and entry.get("rename_from") == path)]
+                if not matches:
+                    unchanged.append(path)
+                    continue
+                for entry in matches:
+                    if entry["kind"] == "untracked" and not include_untracked:
+                        if not any(item["path"] == path and item["kind"] == "tracked"
+                                   for item in matches):
+                            needs_untracked_flag.append(path)
+                        continue
+                    if entry not in selected:
+                        selected.append(entry)
+            if unchanged:
+                return _err("invalid_argument", "Discard paths must currently be changed",
+                            stage="preflight", unchanged_paths=unchanged)
+            if needs_untracked_flag:
+                return _err("invalid_argument",
+                            "Untracked paths need include_untracked=true to be discarded",
+                            stage="preflight", untracked_paths=needs_untracked_flag)
+        else:
+            selected = list(tracked) + (list(untracked) if include_untracked else [])
+        if len(selected) > 1000:
+            return _err("invalid_argument", "Too many changed paths selected (max 1000); "
+                        "discard an explicit paths subset instead", stage="preflight",
+                        selected_count=len(selected))
+
+        selected_untracked = [entry for entry in selected if entry["kind"] == "untracked"]
+        restore_paths: list[str] = []
+        for entry in selected:
+            if entry["kind"] != "tracked":
+                continue
+            for candidate in (entry["path"], entry.get("rename_from", "")):
+                # A staged rename discards both sides; a copy source is not
+                # part of the change and must keep its own modifications.
+                if candidate and (candidate == entry["path"] or "R" in entry["status"]):
+                    if candidate not in restore_paths:
+                        restore_paths.append(candidate)
+        selected_untracked_paths = {entry["path"] for entry in selected_untracked}
+        present_untracked_paths = {entry["path"] for entry in untracked}
+
+        # Gitlinks (submodules) cannot be restored to a clean state by
+        # restoring paths, so they are blocked rather than half-discarded.
+        gitlink_paths: set[str] = set()
+        if restore_paths:
+            for arguments in (["ls-files", "-s", "-z", "--"],
+                              ["ls-tree", "-z", "HEAD", "--"] if head else None):
+                if arguments is None:
+                    continue
+                listing = run_git(project, ["--literal-pathspecs", *arguments, *restore_paths],
+                                  output_limit=1_000_000)
+                if listing["ok"]:
+                    for field in listing["output"].split("\x00"):
+                        meta, _, listed = field.partition("\t")
+                        if meta.startswith("160000") and listed:
+                            gitlink_paths.add(listed)
+
+        unselected_untracked = present_untracked_paths - selected_untracked_paths
+        clash = sorted(path for path in unselected_untracked
+                       if path in restore_paths
+                       or any(path.startswith(restore + "/") or restore.startswith(path + "/")
+                              for restore in restore_paths))
+        for entry in selected:
+            blocked = ""
+            if entry["kind"] == "untracked":
+                target = root / entry["path"]
+                parents = [root.joinpath(*entry["path"].split("/")[:i])
+                           for i in range(1, len(entry["path"].split("/")))]
+                if entry["sensitive"]:
+                    blocked = "sensitive untracked files are never deleted"
+                elif any(parent.is_symlink() for parent in parents):
+                    blocked = "untracked path crosses a symlinked directory"
+                elif not (target.is_symlink() or target.is_file()):
+                    blocked = "untracked path is not a regular file or symlink"
+            else:
+                if not head:
+                    blocked = "no HEAD commit to restore from"
+                elif entry["path"] in gitlink_paths or entry.get("rename_from") in gitlink_paths:
+                    blocked = "submodule (gitlink) changes cannot be discarded by path"
+                else:
+                    # Restoring must never silently overwrite untracked work
+                    # that was not explicitly selected for deletion.
+                    own = [path for path in (entry["path"], entry.get("rename_from", ""))
+                           if path in restore_paths]
+                    entry_clash = [path for path in clash
+                                   if path in own or any(
+                                       path.startswith(restore + "/")
+                                       or restore.startswith(path + "/") for restore in own)]
+                    if entry_clash:
+                        blocked = ("untracked files would be overwritten: "
+                                   + ", ".join(entry_clash[:5])
+                                   + "; select them with include_untracked=true")
+            if blocked:
+                entry["blocked"] = blocked
+        blocked_entries = [entry for entry in selected if entry.get("blocked")]
+        branch_allowed = branch_write_allowed(project, branch)
+        can_execute = branch_allowed and not blocked_entries
+
+        index_state = ""
+        if restore_paths:
+            listing = run_git(project, ["--literal-pathspecs", "ls-files", "-s", "-z", "--",
+                                        *restore_paths], output_limit=1_000_000)
+            index_state = listing["output"] if listing["ok"] else "unavailable"
+        fingerprint = hashlib.sha256(json.dumps({
+            "project": project, "branch": branch, "head": head,
+            "include_untracked": include_untracked,
+            "selected": sorted([entry["kind"], entry["status"], entry["path"],
+                                entry.get("rename_from", "")] for entry in selected),
+            "restore_paths": sorted(restore_paths),
+            "index": index_state,
+            "worktree": {path: _worktree_fingerprint(root, path)
+                         for path in sorted(set(restore_paths) | selected_untracked_paths)},
+        }, sort_keys=True).encode()).hexdigest()
+        required_confirmation = (
+            f"DISCARD {project} {fingerprint[:12]}"
+            + (" UNTRACKED" if selected_untracked else "")) if can_execute else None
+        preview = {
+            "ok": True,
+            "project": project,
+            "branch": branch,
+            "branch_write_allowed": branch_allowed,
+            "head": head or None,
+            "check_only": check_only,
+            "include_untracked": include_untracked,
+            "changes": selected,
+            "selected_count": len(selected),
+            "tracked_count": len(selected) - len(selected_untracked),
+            "untracked_selected_count": len(selected_untracked),
+            "untracked_present_count": len(untracked),
+            "remaining_count": len(entries) - len(selected),
+            "blocked_count": len(blocked_entries),
+            "can_execute": can_execute,
+            "preview_fingerprint": fingerprint,
+            "required_confirmation": required_confirmation,
+            "ignored_files_touched": False,
+            "git_operation_in_progress": operation_in_progress,
+        }
+        if check_only:
+            preview["next_recommended_action"] = (
+                "Review changes, then re-call with check_only=false and "
+                "confirmation=required_confirmation to discard exactly this selection."
+                if can_execute else
+                "Resolve blocked entries or the branch guard before discarding.")
+            return preview
+        if not branch_allowed:
+            audit("discard_local_changes", project, False, f"blocked branch {branch}")
+            return _err("blocked_branch",
+                        f"Blocked branch: {branch}; allowed: {', '.join(writable_branches(project))}",
+                        stage="preflight", preview=preview)
+        if blocked_entries:
+            audit("discard_local_changes", project, False,
+                  f"blocked entries={len(blocked_entries)}")
+            return _err("discard_blocked", "Some selected changes cannot be discarded safely; "
+                        "see preview.changes blocked reasons", stage="preflight", preview=preview)
+        if confirmation.strip() != required_confirmation:
+            return _err("preview_stale", "Confirmation does not match the current preview; "
+                        "review preview.changes and use its required_confirmation",
+                        stage="preflight", preview=preview)
+        if not audit("discard_local_changes_preflight", project, True,
+                     f"tracked={len(restore_paths)} untracked={len(selected_untracked)} "
+                     f"fingerprint={fingerprint[:12]} branch={branch}"):
+            return _err("audit_unavailable", "Audit log unavailable; discard blocked",
+                        retryable=True, stage="audit")
+
+        discarded_untracked: list[str] = []
+        for entry in selected_untracked:
+            target = root / entry["path"]
+            try:
+                target.unlink()
+            except OSError as error:
+                audit("discard_local_changes", project, False,
+                      f"untracked delete failed {entry['path']}: {error}")
+                return _err("discard_failed", f"Could not delete untracked {entry['path']}: {error}",
+                            stage="discard", discarded_untracked=discarded_untracked,
+                            outcome_unknown=True)
+            discarded_untracked.append(entry["path"])
+            parent = target.parent
+            while parent != root and root in parent.parents:
+                try:
+                    parent.rmdir()  # only succeeds while empty
+                except OSError:
+                    break
+                parent = parent.parent
+        for start in range(0, len(restore_paths), 100):
+            batch = restore_paths[start:start + 100]
+            restored = run_git(project, ["--literal-pathspecs", "restore", "--source=HEAD",
+                                         "--staged", "--worktree", "--", *batch])
+            if not restored["ok"]:
+                audit("discard_local_changes", project, False,
+                      restored["error"] or "restore failed")
+                return {**restored, "discarded_untracked": discarded_untracked,
+                        "discarded_tracked": restore_paths[:start]}
+        remaining, _ = _discard_status_entries(project)
+        remaining = remaining or []
+        still_selected = [entry for entry in remaining
+                          if entry["path"] in set(restore_paths) | selected_untracked_paths
+                          or entry.get("rename_from") in restore_paths]
+        if still_selected:
+            audit("discard_local_changes", project, False,
+                  f"incomplete remaining={len(still_selected)}")
+            return _err("discard_incomplete", "Some selected changes remain after discard",
+                        stage="discard", remaining_changes=still_selected,
+                        discarded_untracked=discarded_untracked,
+                        discarded_tracked=restore_paths, outcome_unknown=True)
+        audit("discard_local_changes", project, True,
+              f"tracked={len(restore_paths)} untracked={len(discarded_untracked)} "
+              f"fingerprint={fingerprint[:12]} branch={branch}")
+        return {
+            "ok": True,
+            "project": project,
+            "branch": branch,
+            "head": head or None,
+            "discarded_tracked": restore_paths,
+            "discarded_untracked": discarded_untracked,
+            "remaining_changes": remaining,
+            "remaining_count": len(remaining),
+            "git_operation_in_progress": operation_in_progress,
+            "clean": not remaining and not operation_in_progress,
+            "preview_fingerprint": fingerprint,
+        }
 
 
 @mcp.tool()
