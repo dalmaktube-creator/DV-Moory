@@ -37,7 +37,8 @@ class Discoverability(unittest.TestCase):
         flat = [name for names in groups.values() for name in names]
         self.assertEqual(len(flat), len(set(flat)))
         self.assertEqual(set(flat), set(self.m.mcp._moory_registered_names))
-        for name in ("find_symbol", "find_references", "repo_map", "review_diff"):
+        for name in ("find_symbol", "find_references", "repo_map", "review_diff",
+                     "affected_tests"):
             self.assertIn(name, flat)
 
     def test_capabilities_document_conventions(self):

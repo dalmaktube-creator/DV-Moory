@@ -31,6 +31,7 @@ Moory keeps reasoning with the connected agent and moves deterministic repositor
 - `moory_tool_catalog` exposes compact `core`, `git`, and `github` profiles while keeping the full tool escape hatch.
 - Repository file maps are cached by the exact commit SHA while worktree status remains live.
 - `worker_benchmark` reports measured JSON bytes and calls without claiming exact token savings.
+- `affected_tests` selects Python tests affected by a diff (base..head, explicit paths, or working tree) from a static AST import graph with a reason and confidence per test; uncertainty expands the selection and full CI remains the final gate.
 - `inspect_ci_failure` combines failed jobs with bounded, deduplicated, redacted error groups and nearby log context.
 - `github_permission_diagnostics` probes safe read capabilities without mutating repositories.
 - `validate_project` parses tracked Python, JSON, and TOML files without executing repository code.
