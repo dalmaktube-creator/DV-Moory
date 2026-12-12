@@ -100,6 +100,7 @@ Known platform limits:
 - `docs/SECURITY-FA.md` — security guide
 - `docs/ARCHITECTURE-FA.md` — architecture
 - `docs/MIGRATION-FA.md` — migration
+- `docs/TRANSFER-FA.md` — transfer to a new server (one-time link, one command, DNS only)
 - `SECURITY.md` — vulnerability reporting
 
 ## License
