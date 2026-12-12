@@ -171,7 +171,13 @@ import json,sys,tempfile,os
 from pathlib import Path
 path=Path(sys.argv[1]); data=json.loads(path.read_text()) if path.exists() else {}
 write_branches=[part.strip() for part in (sys.argv[6] if len(sys.argv)>6 else '').split(',') if part.strip()]
-data[sys.argv[2]]={'repo':sys.argv[3],'branch':sys.argv[4],'write_branches':write_branches,'path':sys.argv[5]}
+entry={'repo':sys.argv[3],'branch':sys.argv[4],'write_branches':write_branches,'path':sys.argv[5]}
+# Re-registering a project must not silently drop its operator-defined
+# test-execution allowlist (phase 2b profiles live in this registry).
+previous=data.get(sys.argv[2])
+if isinstance(previous,dict) and isinstance(previous.get('test_profiles'),dict):
+    entry['test_profiles']=previous['test_profiles']
+data[sys.argv[2]]=entry
 tmp=path.with_suffix('.tmp'); tmp.write_text(json.dumps(data,indent=2,sort_keys=True)+'\n'); os.chmod(tmp,0o640); tmp.replace(path)
 PY
   chown root:moory "$PROJECTS_FILE"; chmod 640 "$PROJECTS_FILE"

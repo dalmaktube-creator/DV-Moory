@@ -154,8 +154,10 @@ class Sandbox:
                 (source / 'scripts' / path.name).write_text(
                     self.patch(path.read_text()))
                 (source / 'scripts' / path.name).chmod(0o755)
-        for name in ('server.py', 'identity.py', 'oauth.py'):
-            (source / 'src/moory' / name).write_text('# fixture\n')
+        # Every app module the installer/updater may copy, so adding a
+        # module never breaks this fixture (phase 2b generic copy).
+        for module in (ROOT / 'src/moory').glob('*.py'):
+            (source / 'src/moory' / module.name).write_text('# fixture\n')
         for name in ('moory.service', 'moory-fetch.service',
                      'moory-fetch.timer'):
             (source / 'systemd' / name).write_text(

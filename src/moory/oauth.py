@@ -30,6 +30,11 @@ try:
 except ImportError:
     from moory.identity import Identity, SCOPES
 
+# OAuth never issues moory:execute (or admin) in phase 2b: ChatGPT/Claude
+# connectors stay read/write at most, and a read-only OAuth client can
+# never run repository code.  Execute is a per-agent static-token grant.
+OAUTH_SCOPES = ("moory:read", "moory:write")
+
 CIMD_HOSTS = {"chatgpt.com", "claude.ai", "claude.com"}
 EXACT_REDIRECTS = {
     "https://chatgpt.com/connector_platform_oauth_redirect",
@@ -147,6 +152,7 @@ class OAuthStore:
     # -- tokens ------------------------------------------------------------
     def issue_tokens(self, client_id: str, agent_id: str, scopes: list[str],
                      resource: str, family: str = "") -> dict[str, Any]:
+        scopes = [s for s in scopes if s in OAUTH_SCOPES] or ["moory:read"]
         family = family or secrets.token_hex(8)
         access = f"moory_oauth_{secrets.token_hex(4)}_{secrets.token_urlsafe(32)}"
         refresh = f"moory_refresh_{secrets.token_hex(4)}_{secrets.token_urlsafe(32)}"
@@ -177,13 +183,14 @@ class OAuthStore:
             return None
         if resource and record.get("resource") != resource:
             return None
-        scopes = list(record.get("scopes", []))
+        # Strip anything OAuth must never carry, even from a stored
+        # record written by older/other code (execute, admin).
+        scopes = [s for s in record.get("scopes", []) if s in OAUTH_SCOPES]
         return Identity(agent_id=str(record.get("agent_id", "oauth")),
                         display_name=str(record.get("agent_id", "oauth")),
                         auth_method="oauth", scopes=scopes, projects=["*"],
                         tool_profile="all",
-                        read_only="moory:write" not in scopes
-                        and "moory:admin" not in scopes,
+                        read_only="moory:write" not in scopes,
                         token_id=_hash(token)[:8],
                         client_id=str(record.get("client_id", ""))[:120])
 
@@ -548,7 +555,7 @@ class OAuthHandler:
         resource = params.get("resource", "")
         if resource and self.resource and resource != self.resource:
             return None, "invalid_target"
-        scopes = [s for s in params.get("scope", "moory:read").split() if s in SCOPES]
+        scopes = [s for s in params.get("scope", "moory:read").split() if s in OAUTH_SCOPES]
         if not scopes:
             scopes = ["moory:read"]
         return {"client": client, "scopes": scopes}, ""

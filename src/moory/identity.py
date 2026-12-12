@@ -22,7 +22,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-SCOPES = ("moory:read", "moory:write", "moory:admin")
+# moory:execute (phase 2b) is deliberately separate from write/admin:
+# running repository code is an explicit operator grant per identity.
+SCOPES = ("moory:read", "moory:write", "moory:admin", "moory:execute")
+EXECUTE_SCOPE = "moory:execute"
 PROFILES = ("core", "research", "github", "all")
 _AGENT_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}\Z")
 _TOKEN_RE = re.compile(r"moory_([a-z0-9]{8})_([A-Za-z0-9_-]{32,})\Z")
@@ -44,6 +47,12 @@ class Identity:
     revoked_at: str = ""
 
     def has_scope(self, scope: str) -> bool:
+        if scope == EXECUTE_SCOPE:
+            # Execute is never implied: not by admin, not by write, and
+            # never for a read-only identity.  The legacy shared token
+            # (admin) and OAuth read-only clients therefore cannot run
+            # code; only an identity explicitly granted moory:execute can.
+            return EXECUTE_SCOPE in self.scopes and not self.read_only
         if scope in self.scopes or "moory:admin" in self.scopes:
             return True
         return scope == "moory:read" and "moory:write" in self.scopes
@@ -248,6 +257,8 @@ def legacy_token() -> str:
 
 
 def legacy_identity() -> Identity:
+    # No moory:execute here, and has_scope never implies it from admin:
+    # the legacy shared token must not become a code-execution key.
     return Identity(agent_id="legacy", display_name="Legacy shared token",
                     auth_method="legacy_token",
                     scopes=["moory:read", "moory:write", "moory:admin"],
