@@ -151,6 +151,54 @@ class SandboxPropertyTests(BrokerFixture):
         self.assertIn(f"BindReadOnlyPaths={self.root}/venv:/opt/moory-venv",
                       props)
 
+    def test_operator_allocation_reaches_sandbox_properties(self):
+        profile = tp.python_unit_profile(enabled=True, cpu_percent=150,
+                                         memory_mb=2048)
+        capacity = {"cpu_cores": 2, "cpu_percent": 200, "memory_mb": 4096}
+        self.policy.cpu_percent = 50
+        self.policy.memory_mb = 512
+        props, _ = broker_mod.sandbox_properties(
+            self.policy, profile, self.root / "snap", capacity)
+        self.assertIn("MemoryMax=512M", props)
+        self.assertIn("CPUQuota=50%", props)
+        # Allocation above the profile cannot widen the profile.
+        self.policy.cpu_percent = 200
+        self.policy.memory_mb = 4096
+        props, _ = broker_mod.sandbox_properties(
+            self.policy, profile, self.root / "snap", capacity)
+        self.assertIn("MemoryMax=2048M", props)
+        self.assertIn("CPUQuota=150%", props)
+        # Transferred allocation above this server is clamped.
+        small = {"cpu_cores": 1, "cpu_percent": 100, "memory_mb": 1024}
+        props, _ = broker_mod.sandbox_properties(
+            self.policy, profile, self.root / "snap", small)
+        self.assertIn("MemoryMax=1024M", props)
+        self.assertIn("CPUQuota=100%", props)
+
+    def test_policy_loads_resources_file_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "test-execution.json"
+            policy_path.write_text(json.dumps(
+                {"enabled": True, "root": "/srv/moory"}))
+            loaded = broker_mod.load_policy(policy_path)
+            self.assertTrue(loaded.enabled)
+            self.assertEqual((loaded.cpu_percent, loaded.memory_mb),
+                             (100, 1024))
+            resources = Path(tmp) / "test-resources.json"
+            resources.write_text(json.dumps(
+                {"cpu_percent": 50, "memory_mb": 512}))
+            loaded = broker_mod.load_policy(policy_path)
+            self.assertTrue(loaded.enabled)
+            self.assertEqual((loaded.cpu_percent, loaded.memory_mb),
+                             (50, 512))
+            for bad in ({"cpu_percent": 10, "memory_mb": 512},
+                        {"cpu_percent": 50},
+                        {"cpu_percent": 50, "memory_mb": 512, "x": 1},
+                        {"cpu_percent": "50", "memory_mb": 512}):
+                resources.write_text(json.dumps(bad))
+                self.assertFalse(
+                    broker_mod.load_policy(policy_path).enabled, bad)
+
     def test_policy_defaults_disabled_and_caps(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = broker_mod.load_policy(Path(tmp) / "nope.json")

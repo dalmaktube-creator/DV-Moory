@@ -3,8 +3,10 @@ Description=Moory sandboxed test jobs (aggregate caps, phase 2b)
 Before=slices.target
 
 [Slice]
-# One job at a time on the 2-core server: aggregate caps match the
-# per-profile hard caps, so even a broker bug cannot exceed them.
+# One job at a time.  These aggregate caps are the default allocation
+# (1 core / 1 GB); the operator's menu allocation overrides them via
+# moory-tests.slice.d/10-resources.conf, so even a broker bug cannot
+# exceed the allocation in aggregate.
 MemoryMax=1G
 MemorySwapMax=0
 CPUQuota=100%

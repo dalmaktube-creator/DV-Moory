@@ -65,6 +65,10 @@ STATIC_FILES: dict[str, tuple[bool, int]] = {
     "etc/moory/caddy.env": (False, 0o600),
     "etc/moory/domain": (False, 0o600),
     "etc/moory/install-manifest.json": (False, 0o640),
+    # Operator test-resource allocation travels; the enabled policy
+    # (test-execution.json) deliberately does not, so execution stays
+    # off on the new server until the operator enables it there.
+    "etc/moory/test-resources.json": (False, 0o640),
     "srv/moory/config/projects.json": (True, 0o640),
     "srv/moory/config/github-auth.env": (False, 0o640),
     "srv/moory/config/github-token": (False, 0o640),

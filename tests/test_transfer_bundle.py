@@ -59,6 +59,10 @@ def make_server(base: Path, *, dirty=False, lab=True) -> transfer.Layout:
     write("etc/moory/caddy.env", "MOORY_TOKEN=legacy-placeholder\n")
     write("etc/moory/install-manifest.json",
           json.dumps({"schema": 1, "source_commit": "a" * 40}))
+    write("etc/moory/test-resources.json",
+          json.dumps({"cpu_percent": 50, "memory_mb": 512}), 0o640)
+    write("etc/moory/test-execution.json",
+          json.dumps({"enabled": True, "root": "/srv/moory"}), 0o640)
     repo = layout.p("srv/moory/repos/demo")
     repo.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
@@ -137,6 +141,11 @@ class BundleTests(unittest.TestCase):
         self.assertIn("srv/moory/config/github-token", payload)
         self.assertIn("srv/moory/.ssh/id_demo", payload)
         self.assertIn("etc/moory-lab/api.token", payload)
+        # The operator test-resource allocation travels; the enabled
+        # execution policy deliberately does not.
+        self.assertEqual(json.loads(payload["etc/moory/test-resources.json"]),
+                         {"cpu_percent": 50, "memory_mb": 512})
+        self.assertNotIn("etc/moory/test-execution.json", payload)
         self.assertIn("var/lib/moory-lab/queue.sqlite", payload)
         self.assertNotIn("srv/moory/logs/askpass.tmp", payload)
         self.assertNotIn("srv/moory/.ssh/known_hosts", payload)
@@ -151,6 +160,9 @@ class BundleTests(unittest.TestCase):
             (self.dst.p("srv/moory/config/github-token")).read_text(), "gh-placeholder")
         mode = stat.S_IMODE(os.stat(self.dst.p("etc/moory/caddy.env")).st_mode)
         self.assertEqual(mode, 0o600)
+        self.assertEqual(
+            json.loads(self.dst.p("etc/moory/test-resources.json").read_text()),
+            {"cpu_percent": 50, "memory_mb": 512})
         state = self.dst.transfer_state()
         self.assertEqual((state["epoch"], state["state"]), (3, "staging"))
 
