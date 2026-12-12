@@ -37,7 +37,8 @@ class OperationAuthorization(unittest.TestCase):
                 checks = [node for node in ast.walk(func) if isinstance(node, ast.If) and any(isinstance(part, ast.Name) and part.id == "confirmation" for part in ast.walk(node.test))]
                 self.assertTrue(checks, func.name)
                 guarded[func.name] = len(checks)
-        self.assertEqual(len(guarded), 42)
+        self.assertIn("discard_local_changes", guarded)
+        self.assertEqual(len(guarded), 43)
 
     def test_internal_marker_reaches_write_only_for_authorized_call(self):
         m = self.m
