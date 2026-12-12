@@ -202,7 +202,8 @@ for marker in ("CIMD_HOSTS", "redirect_allowed", "code_challenge", "passkey"):
 assert "Auth is enforced inside Moory" in caddy
 assert "X-Forwarded-For" in caddy
 assert 'public endpoint must reject unauthenticated requests' in health
-assert 'if /usr/local/lib/moory/healthcheck.sh; then' in update
+assert 'if /usr/local/lib/moory/healthcheck.sh &&' in update
+assert '/usr/local/lib/moory/healthcheck.sh --public' in update
 assert 'Updated runtime failed end-to-end health checks' in update
 print("In-app identity authentication checks passed")
 

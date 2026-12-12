@@ -53,6 +53,7 @@ rollback() {
   local status=$?
   trap - ERR
   set +e
+  [[ -z ${TMP_CONFIG:-} ]] || rm -f "$TMP_CONFIG"
   for path in "${MANAGED_PATHS[@]}"; do rm -f "/$path"; done
   tar -C / -xzf "$BACKUP_DIR/config.tar.gz"
   for port in "${OPENED_UFW_PORTS[@]}"; do ufw --force delete allow "$port/tcp" >/dev/null; done
@@ -65,16 +66,36 @@ rollback() {
 trap rollback ERR
 
 install -d -o root -g moory -m 750 /etc/moory
-PRESERVED_PROFILE=$(grep -E '^(MOORY_TOOL_PROFILE|MOORY_READ_ONLY|MOORY_LEGACY_TOKEN_DISABLED)=' "$INSTALL_CONFIG" 2>/dev/null || true)
-cat > "$INSTALL_CONFIG" <<EOF
-MOORY_ROOT=$CURRENT_ROOT
-MOORY_PORT=$PORT
-MOORY_DOMAIN=$DOMAIN
-MOORY_HTTPS_PORT=$HTTPS_PORT
-MOORY_PUBLIC_URL=https://${DOMAIN}$(if [[ $HTTPS_PORT != 443 ]]; then printf ':%s' "$HTTPS_PORT"; fi)
-EOF
-if [[ -n $PRESERVED_PROFILE ]]; then printf '%s\n' "$PRESERVED_PROFILE" >> "$INSTALL_CONFIG"; fi
-chown root:moory "$INSTALL_CONFIG"; chmod 640 "$INSTALL_CONFIG"
+# Preserve every extra install.env key verbatim (tool profile, read-only,
+# the legacy-token flag, the pinned source ref/commit, operator or future
+# keys); only the endpoint keys managed here are replaced. Dropping
+# MOORY_LEGACY_TOKEN_DISABLED would silently resurrect the legacy token.
+MANAGED_KEYS=" MOORY_ROOT MOORY_PORT MOORY_DOMAIN MOORY_HTTPS_PORT MOORY_PUBLIC_URL MOORY_CADDY_CONFIGURED "
+declare -A PRESERVED=()
+PRESERVED_ORDER=()
+if [[ -r $INSTALL_CONFIG ]]; then
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^([A-Z][A-Z0-9_]*)= ]] || continue
+    key=${BASH_REMATCH[1]}
+    [[ $MANAGED_KEYS == *" $key "* ]] && continue
+    [[ -n ${PRESERVED[$key]+set} ]] || PRESERVED_ORDER+=("$key")
+    PRESERVED[$key]=$line
+  done < "$INSTALL_CONFIG"
+fi
+TMP_CONFIG=$(mktemp /etc/moory/.install.env.XXXXXX)
+{
+  printf 'MOORY_ROOT=%s\n' "$CURRENT_ROOT"
+  printf 'MOORY_PORT=%s\n' "$PORT"
+  printf 'MOORY_DOMAIN=%s\n' "$DOMAIN"
+  printf 'MOORY_HTTPS_PORT=%s\n' "$HTTPS_PORT"
+  printf 'MOORY_PUBLIC_URL=https://%s' "$DOMAIN"
+  [[ $HTTPS_PORT == 443 ]] || printf ':%s' "$HTTPS_PORT"
+  printf '\n'
+  printf 'MOORY_CADDY_CONFIGURED=1\n'
+  for key in "${PRESERVED_ORDER[@]}"; do printf '%s\n' "${PRESERVED[$key]}"; done
+} > "$TMP_CONFIG"
+chown root:moory "$TMP_CONFIG"; chmod 640 "$TMP_CONFIG"
+mv "$TMP_CONFIG" "$INSTALL_CONFIG"
 
 install -d -o root -g root -m 755 /etc/caddy/conf.d /etc/systemd/system/caddy.service.d
 if [[ ! -f /etc/moory/caddy.env ]]; then

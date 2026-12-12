@@ -78,9 +78,23 @@ install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.timer" /etc/systemd/
 "$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py"
 systemctl daemon-reload
 systemctl restart moory
+# Local health always gates the update. Public health additionally gates
+# it when a public endpoint is configured, so an upgrade that breaks the
+# public path (for example a surviving pre-auth Caddy rule) still rolls
+# back; it no longer needs the legacy token once that is disabled.
+# MOORY_HEALTHCHECK_PUBLIC=0 skips the public gate (staged server whose
+# DNS does not point here yet).
+PUBLIC_HEALTH=0
+if [[ -n ${MOORY_DOMAIN:-} && ${MOORY_CADDY_CONFIGURED:-1} != 0 ]]; then
+  PUBLIC_HEALTH=1
+fi
+case "${MOORY_HEALTHCHECK_PUBLIC:-}" in
+  0|false) PUBLIC_HEALTH=0 ;;
+  1|true) PUBLIC_HEALTH=1 ;;
+esac
 HEALTHY=0
 for attempt in {1..10}; do
-  if /usr/local/lib/moory/healthcheck.sh; then
+  if /usr/local/lib/moory/healthcheck.sh && { [[ $PUBLIC_HEALTH -eq 0 ]] || /usr/local/lib/moory/healthcheck.sh --public; }; then
     HEALTHY=1
     break
   fi
@@ -95,6 +109,45 @@ fi
 rm -rf "$PREVIOUS_VENV"
 VENV_SWAPPED=0
 rm -rf "$BACKUP"; trap - ERR
+# Record the exact source now running (update tracks main) in install.env
+# and the install manifest, preserving every other install.env key, so a
+# later transfer pins to this commit. Best-effort: the update is already
+# proven healthy, so a manifest failure warns instead of rolling back.
+record_source_version() {
+  local commit tmp_config tmp_manifest https_port
+  commit=$(git -C "$SOURCE" rev-parse --verify HEAD) || return 1
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || return 1
+  tmp_config=$(mktemp /etc/moory/.install.env.XXXXXX) || return 1
+  {
+    grep -Ev '^(MOORY_SOURCE_REF|MOORY_SOURCE_COMMIT)=' "$INSTALL_CONFIG" || true
+    printf 'MOORY_SOURCE_REF=main\n'
+    printf 'MOORY_SOURCE_COMMIT=%s\n' "$commit"
+  } > "$tmp_config" || { rm -f "$tmp_config"; return 1; }
+  chown root:moory "$tmp_config"; chmod 640 "$tmp_config"
+  mv "$tmp_config" "$INSTALL_CONFIG" || return 1
+  https_port=${MOORY_HTTPS_PORT:-}
+  if [[ -z $https_port ]]; then
+    if [[ -n ${MOORY_DOMAIN:-} ]]; then https_port=443; else https_port=8443; fi
+  fi
+  [[ ${MOORY_DOMAIN:-} =~ ^[A-Za-z0-9.-]*$ && ${MOORY_PORT:-8787} =~ ^[0-9]+$ && $https_port =~ ^[0-9]+$ ]] || return 1
+  tmp_manifest=$(mktemp /etc/moory/.install-manifest.XXXXXX) || return 1
+  {
+    printf '{\n'
+    printf '  "schema": 1,\n'
+    printf '  "source_ref": "main",\n'
+    printf '  "source_commit": "%s",\n' "$commit"
+    printf '  "root": "%s",\n' "$ROOT"
+    printf '  "port": %s,\n' "${MOORY_PORT:-8787}"
+    printf '  "domain": "%s",\n' "${MOORY_DOMAIN:-}"
+    printf '  "https_port": %s,\n' "$https_port"
+    printf '  "unattended": false,\n'
+    printf '  "installed_at": "%s"\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '}\n'
+  } > "$tmp_manifest" || { rm -f "$tmp_manifest"; return 1; }
+  chown root:moory "$tmp_manifest"; chmod 640 "$tmp_manifest"
+  mv "$tmp_manifest" /etc/moory/install-manifest.json
+}
+record_source_version || echo "WARNING: Moory updated, but recording the source version in the install manifest failed." >&2
 if [[ -f /etc/systemd/system/moory-lab-mcp.service ]]; then
   if ! "$SOURCE/scripts/update-lab.sh"; then
     echo "WARNING: Moory updated, but the lab sidecar update failed. Check its logs and service status; rollback may have been attempted." >&2
