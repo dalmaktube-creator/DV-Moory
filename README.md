@@ -35,6 +35,7 @@ Moory keeps reasoning with the connected agent and moves deterministic repositor
 - `github_permission_diagnostics` probes safe read capabilities without mutating repositories.
 - `validate_project` parses tracked Python, JSON, and TOML files without executing repository code.
 - `apply_change_set` preflights tracked-file patches, runs static validation by default, and rolls back on validation failure.
+- `discard_local_changes` previews local changes first and only discards the exact previewed selection (tracked changes restored from HEAD; untracked files only with `include_untracked=true`), so a dirty clone can be recovered without a reset or touching branches/commits.
 - `release_readiness` reports branch, worktree, remote divergence, latest CI, changelog, and tag checks without mutation.
 
 The original granular read tools remain available, so agents can always inspect exact files and line ranges when compact context is insufficient.
