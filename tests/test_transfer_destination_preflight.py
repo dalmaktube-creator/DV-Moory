@@ -55,11 +55,11 @@ class PreflightUnitTests(unittest.TestCase):
         script = transfer.bootstrap_script(
             {"source_commit": "a" * 40, "domain": "moory.example.org",
              "https_port": 443}, "tok")
-        preflight = script.index("بررسی خودکار سرور جدید")
+        preflight = script.index("Checking the new server")
         self.assertLess(preflight, script.index("apt-get install -y git"))
         self.assertLess(preflight, script.index("transfer.py receive"))
-        self.assertIn("از بیرون", script)
-        self.assertIn("لینک با این بررسی مصرف نشده", script)
+        self.assertIn("reachable from outside", script)
+        self.assertIn("the link was not used", script)
 
 
 class PortCheckEndpointTests(unittest.TestCase):

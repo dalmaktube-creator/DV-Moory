@@ -168,5 +168,17 @@ class MenuUITests(unittest.TestCase):
         self.assertIn('Laptop lab is not installed',out)
         self.assertNotIn('lab-placeholder',out)
 
+    def test_no_persian_in_menu_or_cli_output(self):
+        # Owner rule: terminal menus/CLI are English only (docs may
+        # stay Persian). Scan every operator-facing script source.
+        persian = re.compile(r'[\u0600-\u06FF]')
+        paths = [ROOT / 'install.sh'] + sorted((ROOT / 'scripts').iterdir())
+        for path in paths:
+            if path.is_file():
+                self.assertIsNone(
+                    persian.search(path.read_text(encoding='utf-8',
+                                                  errors='ignore')),
+                    f'Persian text in {path.relative_to(ROOT)}')
+
 if __name__ == '__main__':
     unittest.main()
