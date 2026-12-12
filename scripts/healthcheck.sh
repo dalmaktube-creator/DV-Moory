@@ -103,6 +103,14 @@ local_metadata=$(curl --fail-with-body -sS --max-time 5 "http://127.0.0.1:${PORT
 grep -q 'authorization_servers' <<<"${local_metadata:-}" || fail "local OAuth protected-resource metadata response"
 
 python3 -c 'import json,sys; from pathlib import Path; data=json.load(open(sys.argv[1], encoding="utf-8")); root=Path(sys.argv[2]).resolve(); assert isinstance(data,dict) and len(data)<=50; assert all(root in Path(v["path"]).resolve().parents for v in data.values())' "$ROOT/config/projects.json" "$ROOT/repos" || fail "projects registry validation"
+# Self-heal migration: updaters before the logs-ownership fix set
+# $ROOT/logs to root:root 700 at the start of an update, before the
+# fixed updater could be installed, so the fix could never apply
+# itself. When run as root (the update gate), restore the ownership
+# the service needs, then verify audit writability as before.
+if [[ ${EUID} -eq 0 && -d $ROOT/logs && ! -L $ROOT/logs ]]; then
+  install -d -o moory -g moory -m 750 "$ROOT/logs" || true
+fi
 if command -v runuser >/dev/null; then
   runuser -u moory -- test -w "$ROOT/logs/audit.jsonl" || fail "audit log is not writable by moory"
 else

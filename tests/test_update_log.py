@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HELPER = ROOT / "scripts/update-log.py"
 UPDATE = (ROOT / "scripts/update.sh").read_text(encoding="utf-8")
 INSTALL = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
+HEALTHCHECK = (ROOT / "scripts/healthcheck.sh").read_text(encoding="utf-8")
 
 
 def run_helper(*args, data=b""):
@@ -124,6 +125,17 @@ class UpdateScriptTests(unittest.TestCase):
         self.assertIn(
             'install -d -o root -g root -m 700 "$UPDATE_LOG_DIR"', UPDATE)
         self.assertNotIn('-o root -g root -m 700 "$ROOT/logs"', UPDATE)
+
+    def test_healthcheck_self_heals_logs_ownership(self):
+        # The broken updater sets logs root-only before pulling the
+        # fix, so the newly installed health check must repair the
+        # ownership (as root) before verifying audit writability.
+        self.assertIn(
+            'install -d -o moory -g moory -m 750 "$ROOT/logs"',
+            HEALTHCHECK)
+        self.assertIn(
+            'runuser -u moory -- test -w "$ROOT/logs/audit.jsonl"',
+            HEALTHCHECK)
 
     def test_minimal_line_bar_style(self):
         # Thin ━/─ line without brackets; mint Download, orange
