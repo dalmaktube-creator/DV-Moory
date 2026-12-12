@@ -702,17 +702,278 @@ def check_session(layout: Layout, token: str, recipient: str | None = None) -> d
     return session
 
 
+# Destination preflight, embedded verbatim into the bootstrap script so it
+# runs on the new server BEFORE apt installs prerequisites, before the
+# pinned checkout and before any bundle is requested (the one-time link
+# is not consumed by a failed preflight; fix the problem and rerun the
+# same command).  Messages are simple Persian for the operator.  External
+# port reachability is proven for real: the destination briefly listens
+# on the port and the source server connects back to the destination's
+# public IP and verifies a one-time nonce, so a closed provider
+# firewall/security group is caught here, not after the DNS change.
+DEST_PREFLIGHT_PY = r'''
+import email.utils, json, os, platform, secrets, shutil, socket, subprocess
+import sys, threading, time, urllib.error, urllib.request
+
+FAILURES = []
+def ok(msg): print("  ✓ " + msg, flush=True)
+def bad(msg):
+    FAILURES.append(msg); print("  ✗ " + msg, flush=True)
+def note(msg): print("  • " + msg, flush=True)
+
+def parse_os_release(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"')
+    return out
+
+def parse_meminfo(text):
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(":"):
+            try: out[parts[0][:-1]] = int(parts[1]) * 1024
+            except ValueError: pass
+    return out
+
+def port_free(port):
+    for family, addr in ((socket.AF_INET6, ("::", port)),
+                         (socket.AF_INET, ("0.0.0.0", port))):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        try:
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            sock.bind(addr); sock.close(); return True
+        except OSError:
+            sock.close()
+    return False
+
+def ufw_allows(status_text, port):
+    if "Status: active" not in status_text:
+        return None  # ufw not enforcing; nothing to prove here
+    for line in status_text.splitlines():
+        low = line.lower()
+        if "allow" not in low:
+            continue
+        if f"{port}/tcp" in low or f"{port} " in low or low.startswith(f"{port}"):
+            return True
+        if port in (80, 443) and ("apache full" in low or "nginx full" in low):
+            return True
+    return False
+
+def iptables_allows(rules_text, port):
+    policy_drop = "-P INPUT DROP" in rules_text or "-P INPUT REJECT" in rules_text
+    if not policy_drop:
+        return None
+    for line in rules_text.splitlines():
+        if "--dport" in line and f"--dport {port}" in line and "-j ACCEPT" in line:
+            return True
+    return False
+
+def clock_skew_seconds(date_header, now):
+    try:
+        dt = email.utils.parsedate_to_datetime(date_header)
+    except (TypeError, ValueError):
+        return None
+    return abs(dt.timestamp() - now)
+
+def https_reachable(url, timeout=10):
+    """(reachable, date_header, error). Any HTTP status proves reachability."""
+    req = urllib.request.Request(url, method="HEAD",
+                                 headers={"User-Agent": "moory-transfer-preflight"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return True, resp.headers.get("Date"), ""
+    except urllib.error.HTTPError as exc:
+        return True, exc.headers.get("Date") if exc.headers else None, ""
+    except Exception as exc:
+        return False, None, f"{type(exc).__name__}: {exc}"
+
+def external_port_probe(server, token, port, timeout=25):
+    """Listen briefly; ask the source server to connect back + nonce."""
+    nonce = secrets.token_hex(16)
+    listener = None
+    for family, addr in ((socket.AF_INET6, ("::", port)),
+                         (socket.AF_INET, ("0.0.0.0", port))):
+        try:
+            listener = socket.socket(family, socket.SOCK_STREAM)
+            if family == socket.AF_INET6:
+                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            listener.bind(addr); listener.listen(1); break
+        except OSError:
+            if listener: listener.close()
+            listener = None
+    if listener is None:
+        return False, "پورت برای تست باز نشد"
+    listener.settimeout(timeout)
+    def serve():
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall((nonce + "\n").encode())
+        except OSError:
+            pass
+    thread = threading.Thread(target=serve, daemon=True); thread.start()
+    try:
+        body = json.dumps({"token": token, "port": port,
+                           "nonce": nonce}).encode()
+        req = urllib.request.Request(
+            server.rstrip("/") + "/moory-transfer/port-check", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            result = json.loads(resp.read() or b"{}")
+        return bool(result.get("ok")), ""
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        listener.close(); thread.join(timeout=2)
+
+def run_cmd(argv, timeout=15):
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout)
+        return proc.returncode, proc.stdout + proc.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+def main(argv):
+    server, https_port = argv[1], int(argv[2])
+    token = os.environ.get("MOORY_TRANSFER_TOKEN", "")
+    ports = sorted({80, 443, https_port})
+    print("بررسی خودکار سرور جدید (قبل از نصب و انتقال):", flush=True)
+    if os.geteuid() == 0:
+        ok("دسترسی root داری")
+    else:
+        bad("با sudo اجرا نشده؛ دستور را با sudo بزن")
+    try:
+        osr = parse_os_release(open("/etc/os-release").read())
+    except OSError:
+        osr = {}
+    if osr.get("ID") == "ubuntu" and osr.get("VERSION_ID") == "24.04":
+        ok("سیستم‌عامل Ubuntu 24.04 است")
+    else:
+        bad("فقط Ubuntu 24.04 پشتیبانی می‌شود؛ این سرور "
+            f"{osr.get('PRETTY_NAME', 'نامشخص')} است")
+    if platform.machine() in ("x86_64", "aarch64"):
+        ok(f"معماری پردازنده پشتیبانی می‌شود ({platform.machine()})")
+    else:
+        bad(f"معماری پردازنده پشتیبانی نمی‌شود ({platform.machine()})")
+    if os.path.isdir("/run/systemd/system"):
+        ok("systemd فعال است")
+    else:
+        bad("systemd فعال نیست؛ سرور باید با systemd بوت شده باشد")
+    free = shutil.disk_usage("/").free
+    if free >= 5 * 1024 ** 3:
+        ok(f"فضای دیسک آزاد کافی است ({free // 1024 ** 3} گیگابایت)")
+    else:
+        bad(f"فضای دیسک آزاد کم است ({free // 1024 ** 2} مگابایت)؛ "
+            "دست‌کم ۵ گیگابایت آزاد لازم است")
+    try:
+        mem = parse_meminfo(open("/proc/meminfo").read())
+    except OSError:
+        mem = {}
+    total, avail = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
+    if total >= 800 * 1024 ** 2 and avail >= 256 * 1024 ** 2:
+        ok(f"رم کافی است (کل {total // 1024 ** 2} مگابایت، "
+           f"آزاد {avail // 1024 ** 2} مگابایت)")
+    else:
+        bad(f"رم کم است (کل {total // 1024 ** 2} مگابایت، "
+            f"آزاد {avail // 1024 ** 2} مگابایت)؛ دست‌کم ۱ گیگابایت رم لازم است")
+    if os.path.isfile("/etc/moory/install.env"):
+        note("روی این سرور قبلاً موری نصب شده؛ اگر ادامه‌ی تلاش قبلی نیست، "
+             "سرور تازه انتخاب کن")
+    for port in ports:
+        if port_free(port):
+            ok(f"پورت {port} روی خود سرور آزاد است")
+        else:
+            bad(f"پورت {port} روی این سرور اشغال است؛ برنامه‌ای که گرفته‌اش "
+                "را متوقف کن یا سرور تازه انتخاب کن")
+    if shutil.which("ufw"):
+        _, out = run_cmd(["ufw", "status"])
+        for port in ports:
+            allowed = ufw_allows(out, port)
+            if allowed is False:
+                bad(f"فایروال ufw فعال است و پورت {port} را باز نکرده؛ "
+                    f"با «ufw allow {port}/tcp» بازش کن")
+            elif allowed:
+                ok(f"فایروال ufw پورت {port} را اجازه می‌دهد")
+    if shutil.which("iptables"):
+        _, out = run_cmd(["iptables", "-S", "INPUT"])
+        for port in ports:
+            allowed = iptables_allows(out, port)
+            if allowed is False:
+                bad(f"فایروال iptables ورودی را بسته و برای پورت {port} "
+                    "اجازه ندارد؛ آن را باز کن")
+    reachable, date_header, err = https_reachable(server + "/")
+    if reachable:
+        ok("به سرور فعلی موری دسترسی اینترنتی هست")
+    else:
+        bad(f"به سرور فعلی موری نمی‌رسد ({err})؛ اینترنت/DNS این سرور را درست کن")
+    for label, url in (("گیت‌هاب", "https://github.com/"),
+                       ("مخزن اوبونتو", "https://archive.ubuntu.com/")):
+        good, dh, err = https_reachable(url)
+        date_header = date_header or dh
+        if good:
+            ok(f"به {label} دسترسی هست")
+        else:
+            bad(f"به {label} نمی‌رسد ({err})؛ اینترنت این سرور را درست کن")
+    if date_header:
+        skew = clock_skew_seconds(date_header, time.time())
+        if skew is not None and skew > 300:
+            bad(f"ساعت سرور حدود {int(skew)} ثانیه اختلاف دارد؛ "
+                "اول ساعتش را درست کن (NTP)، وگرنه گواهی و ورود خراب می‌شود")
+        elif skew is not None:
+            ok("ساعت سرور درست است")
+    if reachable and token and not FAILURES:
+        for port in ports:
+            good, err = external_port_probe(server, token, port)
+            if good:
+                ok(f"پورت {port} از بیرون (از سرور فعلی) واقعاً قابل رسیدن است")
+            else:
+                bad(f"پورت {port} از بیرون قابل رسیدن نیست؛ فایروال پنل "
+                    "ارائه‌دهنده/سکیوریتی‌گروپ و فایروال خود سرور را برای "
+                    f"پورت {port} باز کن. جزئیات: {err or 'پاسخی نیامد'}")
+    elif reachable and token:
+        note("تست رسیدن پورت از بیرون انجام نشد، چون بررسی‌های قبلی خطا داشت")
+    if FAILURES:
+        print("\nانتقال شروع نشد و هیچ چیزی نصب یا منتقل نشد. "
+              "مشکل‌های بالا را درست کن و همان دستور را دوباره بزن؛ "
+              "لینک با این بررسی مصرف نشده (اگر ۳۰ دقیقه گذشت، از منو "
+              "لینک تازه بساز).", flush=True)
+        return 1
+    print("همه‌ی بررسی‌ها موفق بود؛ نصب و انتقال شروع می‌شود.\n", flush=True)
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+'''
+
 def bootstrap_script(session: dict, token: str) -> str:
     commit = session["source_commit"]
     authority = session["domain"]
     if session["https_port"] != 443:
         authority += f":{session['https_port']}"
     return f"""#!/usr/bin/env bash
-# Moory transfer bootstrap (one-time link). Installs the pinned version
-# and hands over to the transfer receiver; no prompts, no secrets typed.
+# Moory transfer bootstrap (one-time link). First runs the automatic
+# destination preflight (ports free + reachable from outside, OS, disk,
+# RAM, firewall, internet, clock) and stops before installing or
+# transferring anything if a check fails; the link is not consumed.
+# Then installs the pinned version and hands over to the receiver.
 set -Eeuo pipefail
-[[ ${{EUID}} -eq 0 ]] || {{ echo "Run with sudo." >&2; exit 1; }}
+[[ ${{EUID}} -eq 0 ]] || {{ echo "با sudo اجرا کن." >&2; exit 1; }}
 export DEBIAN_FRONTEND=noninteractive
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 برای بررسی خودکار لازم است؛ فقط همان نصب می‌شود..."
+  apt-get update
+  apt-get install -y python3
+fi
+MOORY_TRANSFER_TOKEN={token} python3 - https://{authority} {session["https_port"]} <<'MOORY_PREFLIGHT_EOF'
+{DEST_PREFLIGHT_PY}MOORY_PREFLIGHT_EOF
 apt-get update
 apt-get install -y git curl ca-certificates age python3
 REPO_URL=https://github.com/dalmaktube-creator/DV-Moory.git
@@ -760,6 +1021,40 @@ def caddy_route(layout: Layout, *, add: bool) -> None:
     if str(layout.prefix) == "/":
         run(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"])
         run(["systemctl", "reload", "caddy"], check=False)
+
+
+
+def _client_ip(headers, peer: str) -> str:
+    """Real destination IP: last X-Forwarded-For entry (appended by our
+    Caddy; earlier entries are client-spoofable and ignored), else peer.
+    Only global or loopback addresses are ever probed, so the endpoint
+    cannot be used to reach the source server's LAN."""
+    import ipaddress
+    forwarded = headers.get("X-Forwarded-For", "") if headers else ""
+    candidate = forwarded.rsplit(",", 1)[-1].strip() if forwarded else peer
+    try:
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        raise TransferError("could not determine the new server's IP")
+    if not (ip.is_global or ip.is_loopback):
+        raise TransferError("new server IP is not a public address; "
+                            "external port check is not possible")
+    return str(ip)
+
+
+def probe_destination_port(ip: str, port: int, nonce: str,
+                           timeout: float = 6.0) -> bool:
+    """Connect back to the destination and verify its one-time nonce."""
+    import socket
+    if not re.fullmatch(r"[0-9a-f]{32}", nonce or ""):
+        return False
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as conn:
+            conn.settimeout(timeout)
+            data = conn.recv(256)
+    except OSError:
+        return False
+    return nonce.encode() in data
 
 
 class TransferDaemon:
@@ -815,7 +1110,19 @@ class TransferDaemon:
                 try:
                     body = self._body()
                     token = body.get("token", "")
-                    if self.path == "/hello":
+                    if self.path == "/port-check":
+                        session = check_session(daemon.layout,
+                                                body.get("token", ""))
+                        port = int(body.get("port") or 0)
+                        allowed = {80, 443, int(session["https_port"])}
+                        if port not in allowed:
+                            raise TransferError("port check not allowed")
+                        ip = _client_ip(self.headers,
+                                        self.client_address[0])
+                        ok = probe_destination_port(
+                            ip, port, str(body.get("nonce", "")))
+                        self._json(200, {"ok": ok, "port": port})
+                    elif self.path == "/hello":
                         session = check_session(daemon.layout, token,
                                                 body.get("recipient", ""))
                         plaintext = build_bundle(
