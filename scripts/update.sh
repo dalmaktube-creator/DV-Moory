@@ -71,7 +71,7 @@ for stale in "$ROOT"/app/*.py; do
 done
 for module in "$SOURCE"/src/moory/*.py; do
   name=$(basename "$module")
-  [[ $name =~ ^[a-z][a-z0-9_]*\.py$ && ! -L $module ]] || { echo "Unsafe app module: $module" >&2; exit 1; }
+  [[ $name =~ ^(__init__|[a-z][a-z0-9_]*)\.py$ && ! -L $module ]] || { echo "Unsafe app module: $module" >&2; exit 1; }
   install -o moory -g moory -m 640 "$module" "$ROOT/app/$name"
 done
 install -d -o moory -g moory -m 750 "$ROOT/state"
