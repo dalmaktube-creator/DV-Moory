@@ -493,6 +493,25 @@ def apply_bundle(layout: Layout, manifest: dict, payload: dict[str, bytes],
         raise TransferError(
             f"bundle epoch {manifest['epoch']} is older than this server's "
             f"epoch {current.get('epoch')}; refusing to roll state backwards")
+    if manifest.get("new_domain"):
+        # Same-domain keeps passkey/OAuth alive; a new domain cannot:
+        # RP ID and token resource are the hostname.  Rewrite endpoint
+        # config here; finish() prints the reconnect checklist.
+        nd = manifest["new_domain"]
+        payload = dict(payload)
+        env_text = payload["etc/moory/install.env"].decode()
+        env_text = re.sub(r"^MOORY_DOMAIN=.*$", f"MOORY_DOMAIN={nd}",
+                          env_text, flags=re.M)
+        port = manifest.get("https_port", 443)
+        public = f"https://{nd}" + ("" if port == 443 else f":{port}")
+        if re.search(r"^MOORY_PUBLIC_URL=", env_text, re.M):
+            env_text = re.sub(r"^MOORY_PUBLIC_URL=.*$",
+                              f"MOORY_PUBLIC_URL={public}", env_text, flags=re.M)
+        else:
+            env_text += f"MOORY_PUBLIC_URL={public}\n"
+        payload["etc/moory/install.env"] = env_text.encode()
+        if "etc/moory/domain" in payload:
+            payload["etc/moory/domain"] = (nd + "\n").encode()
     modes = {f["dest"]: f["mode"] for f in manifest["files"]}
     for dest, data in sorted(payload.items()):
         target = layout.p(dest)
@@ -516,7 +535,10 @@ def apply_bundle(layout: Layout, manifest: dict, payload: dict[str, bytes],
     layout.write_transfer_state({
         "epoch": manifest["epoch"], "state": state,
         "source_commit": manifest["source_commit"],
-        "domain": manifest.get("domain", ""), "kind": manifest.get("kind"),
+        "domain": manifest.get("new_domain") or manifest.get("domain", ""),
+        "original_domain": manifest.get("domain", ""),
+        "new_domain": manifest.get("new_domain", ""),
+        "kind": manifest.get("kind"),
         "applied_at": int(time.time()),
         "fetch_timer_enabled": manifest.get("fetch_timer_enabled", False),
         "lab": manifest.get("lab", {"enabled": False}),
@@ -1123,6 +1145,20 @@ def activate_new(layout: Layout, manifest: dict) -> None:
              str(manifest.get("https_port", 443))], timeout=300)
     if manifest.get("fetch_timer_enabled"):
         _systemctl(layout, "enable", "--now", "moory-fetch.timer")
+    lab = manifest.get("lab") or {}
+    if lab.get("enabled") and lab.get("domain"):
+        # Preserve transferred lab tokens/queue; fresh install would
+        # rotate them and break worker/API connections.
+        env = dict(os.environ, MOORY_LAB_PRESERVE="1")
+        proc = subprocess.run(
+            ["/opt/moory/scripts/install-lab.sh", lab["domain"]],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=900)
+        if proc.returncode != 0:
+            raise TransferError("lab activation failed: "
+                                + proc.stderr.decode(errors="replace")[:300])
+        run(["/opt/moory/scripts/configure-lab-caddy.sh", lab["domain"]],
+            check=False, timeout=300)
     layout.write_transfer_state({
         "epoch": manifest["epoch"], "state": "active", "domain": domain,
         "source_commit": manifest["source_commit"],
@@ -1142,6 +1178,12 @@ def dns_instructions(manifest: dict) -> str:
         f"  Point A (and AAAA, if present) for {domain}",
         "  to THIS new server's IP address.",
     ]
+    if manifest.get("new_domain"):
+        lines += [
+            "  NEW DOMAIN: passkey must be re-enrolled (moory oauth",
+            "  enroll-passkey) and OAuth clients (ChatGPT/Claude) must",
+            "  reconnect; per-agent and legacy tokens keep working.",
+        ]
     if lab.get("enabled") and lab.get("domain"):
         lines.append(f"  Also point {lab['domain']} to this server (lab).")
     lines += [
@@ -1213,7 +1255,14 @@ def finish_new(layout: Layout) -> dict:
         # One-time key and bundle have done their job.
         layout.p("etc/moory/transfer-age.key").unlink(missing_ok=True)
         layout.p("run/moory-transfer/bundle.age").unlink(missing_ok=True)
-    return {"ok": ok, "checks": checks,
+    warnings = []
+    if state.get("new_domain"):
+        warnings = [
+            "new domain: re-enroll passkey (moory oauth enroll-passkey)",
+            "new domain: reconnect OAuth clients (ChatGPT/Claude)",
+            "new domain: update client URLs to the new domain",
+        ]
+    return {"ok": ok, "checks": checks, "warnings": warnings,
             "next": ("Verify Muse connects with the same token and passkey "
                      "login works, then delete the old server and rotate "
                      "the GitHub credential." if ok else
