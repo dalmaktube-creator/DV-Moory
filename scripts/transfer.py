@@ -825,7 +825,9 @@ def _token_hash(token: str) -> str:
 
 def create_session(layout: Layout, *, allow_dirty: bool = False,
                    include_lab: bool = True, new_domain: str = "",
-                   ttl: int = SESSION_TTL) -> dict:
+                   ttl: int = SESSION_TTL, source_ip: str | None = None,
+                   spki_pin: str | None = None,
+                   cert_pin: str | None = None) -> dict:
     report = preflight(layout)
     if not report["domain"]:
         raise TransferError("no public domain is configured; configure the "
@@ -865,6 +867,8 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
         "state": "awaiting", "failed_attempts": 0,
         "source_commit": report["source_commit"], "domain": report["domain"],
         "https_port": report["https_port"],
+        "source_ip": source_ip, "spki_pin": spki_pin,
+        "cert_pin": cert_pin,
     }
     layout.session_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = layout.session_file.with_suffix(".tmp")
@@ -875,7 +879,10 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
     if report["https_port"] != 443:
         authority += f":{report['https_port']}"
     link = f"https://{authority}/moory-transfer/bootstrap/{token}"
-    return {"link": link, "command": f"curl -fsSL {link} | sudo bash",
+    command = bootstrap_command(report["domain"], report["https_port"],
+                                token, source_ip, spki_pin)
+    return {"link": link, "command": command,
+            "source_ip": source_ip, "ip_pinned": bool(source_ip and spki_pin),
             "epoch": session["epoch"], "expires_at": session["expires_at"],
             "attention": report["attention"], "lab": report["lab"],
             "projects": [p["name"] for p in report["projects"]]}
@@ -1175,7 +1182,14 @@ def bootstrap_script(session: dict, token: str) -> str:
     authority = session["domain"]
     if session["https_port"] != 443:
         authority += f":{session['https_port']}"
-    return f"""#!/usr/bin/env bash
+    source_ip = session.get("source_ip", "")
+    cert_pin = session.get("cert_pin", "")
+    receive_extra = ""
+    if source_ip:
+        receive_extra = f" --source-ip {source_ip}"
+        if cert_pin:
+            receive_extra += f" --cert-pin {cert_pin}"
+    script = f"""#!/usr/bin/env bash
 # Moory transfer bootstrap (one-time link). First runs the automatic
 # destination preflight (ports free + reachable from outside, OS, disk,
 # RAM, firewall, internet, clock) and stops before installing or
@@ -1206,8 +1220,17 @@ else
 fi
 [[ $(git -C /opt/moory rev-parse HEAD) == {commit} ]] || {{ echo "Pinned commit checkout failed" >&2; exit 1; }}
 exec python3 /opt/moory/scripts/transfer.py receive \\
-  --server https://{authority} --token {token}
+  --server https://{authority} --token {token}{receive_extra}
 """
+    if source_ip:
+        # Hand the pinned endpoint to the embedded preflight too, so
+        # its reachability + port-check calls also bypass DNS and
+        # verify this server's certificate before sending the token.
+        script = script.replace(
+            "MOORY_TRANSFER_TOKEN=",
+            f"MOORY_SOURCE_IP={source_ip} MOORY_CERT_PIN={cert_pin} "
+            "MOORY_TRANSFER_TOKEN=", 1)
+    return script
 
 
 CADDY_ROUTE = """    handle_path /moory-transfer/* {
