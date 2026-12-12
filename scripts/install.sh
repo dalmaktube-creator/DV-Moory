@@ -288,7 +288,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl caddy
+NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl caddy age
 python3 - <<'PY'
 import sys
 if sys.version_info < (3, 12):
@@ -351,6 +351,7 @@ install -o root -g root -m 755 "$SOURCE_DIR/scripts/healthcheck.sh" /usr/local/l
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/migrate-caddy-auth.sh" /usr/local/lib/moory/migrate-caddy-auth.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/fetch.sh" /usr/local/lib/moory/fetch.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/restore.sh" /usr/local/lib/moory/restore.sh
+install -o root -g root -m 755 "$SOURCE_DIR/scripts/transfer.py" /usr/local/lib/moory/transfer.py
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/moory-setup" /usr/local/bin/moory-setup
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/configure-caddy.sh" /usr/local/bin/moory-configure-caddy
 sed "s|@MOORY_ROOT@|$ROOT|g" "$SOURCE_DIR/systemd/moory.service" > /etc/systemd/system/moory.service
