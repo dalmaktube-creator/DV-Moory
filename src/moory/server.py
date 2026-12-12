@@ -3664,7 +3664,7 @@ _AFFECTED_DYNAMIC_NAMES = {
 _AFFECTED_CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1}
 
 
-def _is_test_path(path: str) -> bool:
+def _affected_is_test_path(path: str) -> bool:
     name = Path(path).name.lower()
     return path.lower().endswith(".py") and (
         name.startswith("test_") or name.endswith(("_test.py", "_tests.py")))
@@ -3680,7 +3680,7 @@ def _affected_classify(path: str) -> str:
             or (name.startswith("requirements") and name.endswith(".txt")) \
             or name.endswith(".lock"):
         return "global"
-    if _is_test_path(path):
+    if _affected_is_test_path(path):
         return "test"
     if lower.endswith(".py"):
         return "python"
@@ -3816,11 +3816,11 @@ def _affected_graph(indexes: list[dict[str, Any]],
     # every same-stem candidate otherwise: homonyms expand, never narrow).
     by_stem: dict[str, list[str]] = {}
     for node in nodes:
-        if node.lower().endswith(".py") and not _is_test_path(node) \
+        if node.lower().endswith(".py") and not _affected_is_test_path(node) \
                 and Path(node).name != "__init__.py":
             by_stem.setdefault(Path(node).stem, []).append(node)
     for node in nodes:
-        if not _is_test_path(node):
+        if not _affected_is_test_path(node):
             continue
         stem = Path(node).stem
         stem = stem[5:] if stem.startswith("test_") else \
@@ -3865,9 +3865,9 @@ def _affected_tests_in_indexes(
     # (untracked) is still selectable, a deleted one is not runnable.
     changed_paths = [c["path"] for c in changed if c.get("path")]
     deleted = {c["path"] for c in changed if c.get("status") == "D"}
-    tests = sorted({p for p in head_files if _is_test_path(p)}
+    tests = sorted({p for p in head_files if _affected_is_test_path(p)}
                    | {p for p in changed_paths
-                      if _is_test_path(p) and p not in deleted})
+                      if _affected_is_test_path(p) and p not in deleted})
     test_set = set(tests)
     selected: dict[str, list[dict[str, Any]]] = {}
     expansions: list[dict[str, Any]] = []
@@ -4028,7 +4028,7 @@ def _affected_tests_in_indexes(
         "threshold": AFFECTED_ALL_THRESHOLD,
         "selected_tests": rendered, "expansions": expansions,
         "uncertainties": uncertainties,
-        "deleted_tests": sorted(p for p in deleted if _is_test_path(p)),
+        "deleted_tests": sorted(p for p in deleted if _affected_is_test_path(p)),
         "truncated": False, "budget_truncated": False, "omitted_selected": 0,
         "note": "Static selection only; full CI remains the final gate. "
                 "Uncertainty expands the selection, never narrows it.",
