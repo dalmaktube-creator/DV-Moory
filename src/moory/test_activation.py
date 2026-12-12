@@ -292,7 +292,7 @@ def enable(registry_path: Path, policy_path: Path, marker_path: Path,
     except ProfileError as error:
         raise ActivationError(
             f"{error}; set an allocation for this server first "
-            "(menu option 18, or `moory test-execution resources`)") \
+            "(menu option 12, or `moory test-execution resources`)") \
             from error
     registry = _read_json(registry_path, None)
     if not isinstance(registry, dict):

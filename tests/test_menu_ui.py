@@ -35,22 +35,76 @@ class MenuUITests(unittest.TestCase):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
 
     def test_wide_and_narrow_layout_and_option_numbers(self):
-        labels = {1:'System status', 2:'Add repository', 3:'List repositories',
-                  4:'Remove repository', 5:'GitHub authentication', 6:'Notion connection info',
-                  7:'Restart MCP service', 8:'View service logs', 9:'Backup & restore',
-                  10:'Rotate Bearer token', 11:'Update Moory', 12:'Domain, port & HTTPS',
-                  13:'Full uninstall', 14:'Safe repository fetch', 15:'Install isolated lab',
-                  16:'Enable lab HTTPS (reload)', 17:'Transfer to new server',
-                  18:'Test execution resources', 0:'Exit'}
-        for width in (80,40):
+        labels = {1:'System status', 2:'Restart MCP service',
+                  3:'View service logs', 4:'Backup & restore',
+                  5:'Update Moory', 6:'Transfer to new server',
+                  7:'Add repository', 8:'List repositories',
+                  9:'Remove repository', 10:'Safe repository fetch',
+                  11:'Turn on / off', 12:'Allocate CPU & RAM',
+                  13:'Execution status', 14:'Recent test jobs',
+                  15:'GitHub authentication', 16:'Connection info',
+                  17:'Rotate Bearer token', 18:'Domain, port & HTTPS',
+                  19:'Install isolated lab', 20:'Enable lab HTTPS',
+                  21:'Full uninstall', 0:'Exit'}
+        for width in (80, 40):
             with self.subTest(width=width):
-                result = self.run_shell('\nheader; render_menu; footer\n', width)
+                result = self.run_shell(
+                    "\ntest_execution_summary() { printf 'OFF|0.5|512'; }; "
+                    "header; render_menu; footer\n", width)
                 self.assertNotIn('\x1b[', result)
-                self.assertTrue(all(len(line) <= width for line in result.splitlines()))
+                self.assertTrue(all(len(line) <= width
+                                    for line in result.splitlines()))
                 for number, label in labels.items():
-                    self.assertRegex(result, rf'(?<!\d){number}\s+{re.escape(label)}')
-                for heading in ('SYSTEM & MAINTENANCE','REPOSITORIES','CONNECTION & SECURITY','LAPTOP LAB'):
-                    self.assertIn(heading,result)
+                    self.assertRegex(result,
+                                     rf'(?<!\d){number}\s+{re.escape(label)}')
+                for heading in ('SYSTEM', 'REPOSITORIES', 'TEST EXECUTION',
+                                'CONNECTION & SECURITY', 'LAPTOP LAB'):
+                    self.assertIn(heading, result)
+                # Model D: vertical boxed sections.
+                self.assertGreaterEqual(result.count('╭'), 5)
+                self.assertGreaterEqual(result.count('╰'), 5)
+                self.assertIn('● OFF', result)
+                if width >= 58:
+                    self.assertIn('CPU 0.5 core', result)
+                    self.assertIn('RAM 512 MB', result)
+
+    def test_test_execution_toggle_uses_safe_enable_disable(self):
+        # OFF + confirm -> existing enable flow (self-test/broker/health);
+        # ON + confirm -> disable flow; no confirmation -> no change.
+        out = self.run_shell(
+            "\ntest_execution_summary() { printf 'OFF|1|1024'; }; "
+            "confirm() { return 0; }; ensure_layout() { :; }; header() { :; }; "
+            "test_execution_cli() { echo CLI:$1; }; "
+            "test_execution_toggle\n")
+        self.assertIn('CLI:enable', out)
+        self.assertIn('moory:execute', out)
+        out = self.run_shell(
+            "\ntest_execution_summary() { printf 'ON|1|1024'; }; "
+            "confirm() { return 0; }; ensure_layout() { :; }; header() { :; }; "
+            "test_execution_cli() { echo CLI:$1; }; "
+            "test_execution_toggle\n")
+        self.assertIn('CLI:disable', out)
+        out = self.run_shell(
+            "\ntest_execution_summary() { printf 'OFF|1|1024'; }; "
+            "confirm() { return 1; }; ensure_layout() { :; }; header() { :; }; "
+            "test_execution_cli() { echo CLI:$1; }; "
+            "test_execution_toggle\n")
+        self.assertNotIn('CLI:', out)
+        self.assertIn('No settings were changed', out)
+
+    def test_recent_test_jobs_lists_without_output(self):
+        jobs = Path(self.tmp.name) / 'jobs'
+        jobs.mkdir()
+        (jobs / 'abc123.json').write_text(
+            '{"job_id":"abc123","project":"dv-moory",'
+            '"status":"passed","created_at":"2026-12-13T01:00:00",'
+            '"exit_code":0,"output":"secret-output"}')
+        out = self.run_shell(
+            f"\nTEST_JOBS_DIR={jobs}; header() {{ :; }}; "
+            "recent_test_jobs\n")
+        self.assertIn('abc123', out)
+        self.assertIn('dv-moory', out)
+        self.assertNotIn('secret-output', out)
 
     def test_interactive_color_and_no_color_override(self):
         import pty
