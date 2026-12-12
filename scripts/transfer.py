@@ -1956,6 +1956,8 @@ def main(argv: list[str] | None = None) -> int:
     link.add_argument("--new-domain", default="")
     link.add_argument("--interactive", action="store_true",
                       help="ask about dirty projects instead of stopping")
+    link.add_argument("--accept-high-ttl", action="store_true",
+                      help="consciously proceed despite a high DNS TTL")
     sub.add_parser("serve", help="run the loopback transfer daemon (session)")
     sub.add_parser("status", help="show transfer session/state")
     sub.add_parser("finish", help="proof checklist on the new server")
@@ -1965,6 +1967,8 @@ def main(argv: list[str] | None = None) -> int:
     recv = sub.add_parser("receive", help="new-server staged receive")
     recv.add_argument("--server", required=True)
     recv.add_argument("--token", required=True)
+    recv.add_argument("--source-ip", default="")
+    recv.add_argument("--cert-pin", default="")
     recv.add_argument("--skip-install", action="store_true")
     recv.add_argument("--skip-clone", action="store_true")
     recv.add_argument("--staged-only", action="store_true")
@@ -1988,6 +1992,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"OK: {len(manifest['files'])} files, checksums verified")
         elif args.command == "create-link":
             allow = args.allow_dirty
+            # DNS order is managed here, not left to the operator:
+            # check TTL first, guide in Persian, and only then create
+            # the link (high TTL needs conscious confirmation).
+            domain = preflight(layout)["domain"]
+            if domain and not ttl_gate(
+                    domain, interactive=args.interactive,
+                    accept_high_ttl=args.accept_high_ttl):
+                print("لینک ساخته نشد. اول TTL را روی ۶۰ ثانیه بگذار، "
+                      "بعد دوباره گزینه‌ی انتقال را بزن.")
+                return 0
             if args.interactive and not allow:
                 report = preflight(layout)
                 if report["attention"]:
@@ -2017,6 +2031,22 @@ def main(argv: list[str] | None = None) -> int:
             print("\nRun this ONE command on the NEW server (link expires "
                   "in 30 minutes, works once):\n")
             print(f"  {info['command']}\n")
+            if info.get("ip_pinned"):
+                print(f"این دستور مستقیم به IP سرور فعلی ({info['source_ip']}) "
+                      "وصل می‌شود و هویتش با اثر انگشت گواهی بررسی می‌شود؛ "
+                      "حتی اگر IP دامنه را زود عوض کرده باشی، خود انتقال "
+                      "قطع نمی‌شود (فقط دسترسی MCP تا پایان انتقال قطع است).")
+            elif info.get("source_ip"):
+                print("⚠ IP سرور فعلی پیدا شد ولی اثر انگشت گواهی خوانده "
+                      "نشد؛ دستور به IP وصل می‌شود و گواهی دامنه بررسی "
+                      "می‌شود، ولی pin ندارد.")
+            else:
+                print("⚠ IP عمومی سرور فعلی پیدا نشد؛ دستور از راه دامنه "
+                      "وصل می‌شود، پس IP دامنه را تا وقتی سرور جدید نگفته "
+                      "عوض نکن. (می‌توانی MOORY_PUBLIC_IP را در install.env "
+                      "بگذاری و دوباره لینک بسازی.)")
+            print("IP دامنه را فعلاً عوض نکن؛ سرور جدید وقتی آماده شد "
+                  "خودش می‌گوید «حالا IP را عوض کن» و IP دقیق را می‌دهد.")
             print("Everything else is automatic. Only the DNS change "
                   "stays with you; the receiver will tell you when.")
         elif args.command == "serve":
@@ -2034,7 +2064,9 @@ def main(argv: list[str] | None = None) -> int:
             result = receive(layout, args.server, args.token,
                              skip_install=args.skip_install,
                              skip_clone=args.skip_clone,
-                             staged_only=args.staged_only)
+                             staged_only=args.staged_only,
+                             source_ip=args.source_ip,
+                             cert_pin=args.cert_pin)
             if args.staged_only:
                 print("Staged and verified. Old server is still primary.")
         elif args.command == "import":
