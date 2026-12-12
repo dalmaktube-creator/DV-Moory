@@ -824,7 +824,8 @@ class TransferDaemon:
         return Handler
 
     def on_ready(self, session: dict) -> bytes:
-        raise TransferError("freeze/cutover is not available in this build")
+        # New server is staged+verified: freeze/fence here, final delta.
+        return freeze_old(self.layout, session)
 
     def abort(self) -> None:
         self.layout.session_file.unlink(missing_ok=True)
@@ -952,7 +953,8 @@ def staged_install(layout: Layout, manifest: dict) -> None:
 
 
 def receive(layout: Layout, server: str, token: str, *,
-            skip_install: bool = False, skip_clone: bool = False) -> dict:
+            skip_install: bool = False, skip_clone: bool = False,
+            staged_only: bool = False, wait_dns: bool = True) -> dict:
     """New-server side, staged phase: bundle -> trial decrypt -> install
     pinned -> clones -> loopback health.  The old server is still the
     live primary throughout; nothing here is reachable from outside."""
@@ -978,8 +980,244 @@ def receive(layout: Layout, server: str, token: str, *,
     if not skip_clone:
         print("Cloning clean projects (dirty ones arrived in the bundle)...")
         clone_projects(layout, manifest)
-    return {"manifest": manifest, "recipient": recipient,
-            "identity": str(identity), "bundle": str(bundle_path)}
+    result = {"manifest": manifest, "recipient": recipient,
+              "identity": str(identity), "bundle": str(bundle_path)}
+    if staged_only:
+        return result
+    # Cutover: old server freezes/fences itself and returns the final
+    # delta; only then does this server become active.  Never two live
+    # primaries: activation happens strictly after the fence.
+    print("Staged and verified. Asking the old server to freeze...")
+    final = _post(server, "/ready", {"token": token, "recipient": recipient})
+    bundle_path.write_bytes(final)
+    manifest, payload = verify_bundle(identity, bundle_path)
+    if manifest.get("kind") != "final":
+        raise TransferError("old server did not return a final delta bundle")
+    apply_bundle(layout, manifest, payload, state="verified")
+    print("Final delta applied. Activating this server...")
+    activate_new(layout, manifest)
+    result["manifest"] = manifest
+    result["active"] = True
+    print(dns_instructions(manifest))
+    if wait_dns:
+        result["public_live"] = wait_for_public(layout, manifest)
+    return result
+
+# ------------------------------------------- freeze / fence / cutover --
+# State machine: old active -> frozen -> fenced (masked units, 503 site,
+# survives reboot, kept 7 days for rollback); new staging -> verified ->
+# active.  Epochs only move forward.  The old server freezes only after
+# the new one has trial-decrypted, installed, cloned and verified --
+# and the final delta bundle is built after the freeze so no write can
+# slip between the staged bundle and cutover.
+FENCE_UNITS = ["moory.service", "moory-fetch.timer", "moory-fetch.service",
+               "moory-lab-mcp.service", "moory-lab-gateway.service"]
+ROLLBACK_KEEP_DAYS = 7
+
+
+def _systemctl(layout: Layout, *args: str, check: bool = False) -> None:
+    if str(layout.prefix) == "/" and shutil.which("systemctl"):
+        run(["systemctl", *args], check=check, timeout=120)
+
+
+def maintenance_site(layout: Layout, domain: str, https_port: int) -> None:
+    """Replace the managed Moory site with a 503 maintenance page so DNS
+    overlap traffic never reaches stale state (even read-only is unsafe:
+    OAuth refresh, audit and git writes are writes)."""
+    site = layout.p("etc/caddy/conf.d/moory.caddy")
+    if site.is_file():
+        backup = layout.p("etc/moory/moory.caddy.pre-transfer")
+        if not backup.exists():
+            backup.write_text(site.read_text())
+            os.chmod(backup, 0o600)
+    site.parent.mkdir(parents=True, exist_ok=True)
+    site.write_text(
+        f"https://{domain}:{https_port} {{\n"
+        "    respond \"Moory has moved to a new server.\" 503\n}\n")
+    if str(layout.prefix) == "/":
+        run(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"], check=False)
+        run(["systemctl", "reload", "caddy"], check=False)
+
+
+def freeze_old(layout: Layout, session: dict) -> bytes:
+    """Freeze + fence this server, then build the final delta bundle."""
+    env = layout.install_env()
+    domain = session.get("domain") or env.get("MOORY_DOMAIN", "")
+    https_port = int(session.get("https_port") or env.get("MOORY_HTTPS_PORT") or 443)
+    # Stop writers first; only then snapshot final state.
+    for unit in FENCE_UNITS:
+        _systemctl(layout, "disable", "--now", unit)
+    for unit in FENCE_UNITS:
+        _systemctl(layout, "mask", unit)
+    layout.write_transfer_state({
+        "epoch": session["epoch"], "state": "fenced",
+        "fenced_at": int(time.time()),
+        "rollback_until": int(time.time()) + ROLLBACK_KEEP_DAYS * 86400,
+        "domain": domain, "source_commit": session.get("source_commit", ""),
+    })
+    session["state"] = "fenced"
+    save_session(layout, session)
+    plaintext = build_bundle(layout, epoch=session["epoch"],
+                             allow_dirty=session["allow_dirty"],
+                             include_lab=session["include_lab"], kind="final")
+    if session.get("new_domain"):
+        plaintext = _with_new_domain(plaintext, session["new_domain"])
+    ciphertext = age_encrypt(session["bound_recipient"], plaintext)
+    # Maintenance page last: the transfer route must stay up until the
+    # final bundle has been handed over (daemon removes it on exit).
+    maintenance_site(layout, domain, https_port)
+    return ciphertext
+
+
+def rollback_old(layout: Layout, *, force: bool = False) -> dict:
+    """Unfence this server.  Only safe before the new server took writes;
+    after that, rollback means a reverse transfer, not DNS flip-back."""
+    state = layout.transfer_state()
+    if state.get("state") != "fenced":
+        raise TransferError("this server is not fenced; nothing to roll back")
+    if not force:
+        raise TransferError(
+            "rollback is only safe if the new server has not accepted "
+            "writes yet. Re-run with --force to confirm that, otherwise "
+            "transfer back from the new server instead.")
+    for unit in FENCE_UNITS:
+        _systemctl(layout, "unmask", unit)
+    backup = layout.p("etc/moory/moory.caddy.pre-transfer")
+    site = layout.p("etc/caddy/conf.d/moory.caddy")
+    if backup.is_file():
+        site.write_text(backup.read_text())
+        if str(layout.prefix) == "/":
+            run(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"], check=False)
+            run(["systemctl", "reload", "caddy"], check=False)
+    _systemctl(layout, "enable", "--now", "moory.service")
+    if fetch_timer_enabled(layout):
+        _systemctl(layout, "enable", "--now", "moory-fetch.timer")
+    layout.write_transfer_state({
+        "epoch": int(state.get("epoch", 0)) + 1, "state": "active",
+        "rolled_back_at": int(time.time()), "domain": state.get("domain", ""),
+    })
+    layout.session_file.unlink(missing_ok=True)
+    caddy_route(layout, add=False)
+    return {"state": "active", "epoch": int(state.get("epoch", 0)) + 1}
+
+
+def activate_new(layout: Layout, manifest: dict) -> None:
+    """Cutover on the new server: service + Caddy (fresh certificate
+    after DNS) + fetch timer.  Called only after the final bundle."""
+    if str(layout.prefix) != "/":
+        layout.write_transfer_state({
+            "epoch": manifest["epoch"], "state": "active",
+            "domain": manifest.get("new_domain") or manifest.get("domain", ""),
+            "source_commit": manifest["source_commit"],
+            "activated_at": int(time.time()),
+            "fetch_timer_enabled": manifest.get("fetch_timer_enabled", False),
+            "lab": manifest.get("lab", {"enabled": False}),
+        })
+        return
+    _systemctl(layout, "unmask", "moory.service")
+    _systemctl(layout, "enable", "--now", "moory.service")
+    domain = manifest.get("new_domain") or manifest.get("domain", "")
+    if domain:
+        run(["/usr/local/bin/moory-configure-caddy", domain,
+             str(manifest.get("port", 8787)),
+             str(manifest.get("https_port", 443))], timeout=300)
+    if manifest.get("fetch_timer_enabled"):
+        _systemctl(layout, "enable", "--now", "moory-fetch.timer")
+    layout.write_transfer_state({
+        "epoch": manifest["epoch"], "state": "active", "domain": domain,
+        "source_commit": manifest["source_commit"],
+        "activated_at": int(time.time()),
+        "fetch_timer_enabled": manifest.get("fetch_timer_enabled", False),
+        "lab": manifest.get("lab", {"enabled": False}),
+    })
+
+
+def dns_instructions(manifest: dict) -> str:
+    domain = manifest.get("new_domain") or manifest.get("domain", "")
+    lab = manifest.get("lab") or {}
+    lines = [
+        "",
+        "============================================================",
+        "  ONE MANUAL STEP LEFT: change DNS",
+        f"  Point A (and AAAA, if present) for {domain}",
+        "  to THIS new server's IP address.",
+    ]
+    if lab.get("enabled") and lab.get("domain"):
+        lines.append(f"  Also point {lab['domain']} to this server (lab).")
+    lines += [
+        "  Caddy will obtain a fresh certificate automatically.",
+        "  The old server is frozen/fenced and answers 503, so no",
+        "  traffic can reach stale state while DNS propagates.",
+        "  Keep the old server untouched for 7 days (rollback window).",
+        "============================================================",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def wait_for_public(layout: Layout, manifest: dict, *,
+                    timeout: int = 1800, interval: int = 20) -> bool:
+    """Poll the public OAuth metadata endpoint; success means DNS now
+    reaches this server (the old one only answers 503)."""
+    domain = manifest.get("new_domain") or manifest.get("domain", "")
+    if not domain or str(layout.prefix) != "/":
+        return False
+    port = manifest.get("https_port", 443)
+    authority = domain if port == 443 else f"{domain}:{port}"
+    url = f"https://{authority}/.well-known/oauth-protected-resource"
+    deadline = time.time() + timeout
+    print(f"Waiting for DNS + certificate ({url}) ...")
+    print("Change the DNS record now if you have not yet; Ctrl-C is safe, "
+          "then run: sudo moory transfer finish")
+    while time.time() < deadline:
+        try:
+            with _urlreq.urlopen(url, timeout=10) as resp:
+                if resp.status == 200:
+                    print("Public endpoint is live on the new server.")
+                    return True
+        except Exception:
+            pass
+        time.sleep(interval)
+    print("DNS has not landed yet. After it does, run: sudo moory transfer finish")
+    return False
+
+
+def finish_new(layout: Layout) -> dict:
+    """Proof checklist on the new server before deleting the old one."""
+    state = layout.transfer_state()
+    checks: dict[str, bool] = {}
+    checks["state_active"] = state.get("state") in ("active", "finished")
+    checks["registry"] = bool(layout.projects())
+    audit = layout.p("srv/moory/logs/audit.jsonl")
+    checks["audit_present"] = audit.is_file()
+    checks["identities"] = layout.p("srv/moory/state/identities.json").is_file()
+    checks["oauth_state"] = layout.p("srv/moory/state/oauth.json").is_file()
+    domain = state.get("domain", "")
+    checks["domain"] = bool(domain)
+    if str(layout.prefix) == "/" and domain:
+        try:
+            with _urlreq.urlopen(
+                    f"https://{domain}/.well-known/oauth-protected-resource",
+                    timeout=15) as resp:
+                checks["public_metadata"] = resp.status == 200
+        except Exception:
+            checks["public_metadata"] = False
+        health = run(["/usr/local/lib/moory/healthcheck.sh"], check=False,
+                     timeout=120)
+        checks["local_healthcheck"] = health.returncode == 0
+    ok = all(checks.values())
+    if ok:
+        state["state"] = "finished"
+        state["finished_at"] = int(time.time())
+        layout.write_transfer_state(state)
+        # One-time key and bundle have done their job.
+        layout.p("etc/moory/transfer-age.key").unlink(missing_ok=True)
+        layout.p("run/moory-transfer/bundle.age").unlink(missing_ok=True)
+    return {"ok": ok, "checks": checks,
+            "next": ("Verify Muse connects with the same token and passkey "
+                     "login works, then delete the old server and rotate "
+                     "the GitHub credential." if ok else
+                     "Fix the failing checks; keep the old server fenced.")}
 
 # ----------------------------------------------------------------- CLI --
 def main(argv: list[str] | None = None) -> int:
@@ -1001,13 +1239,16 @@ def main(argv: list[str] | None = None) -> int:
                       help="ask about dirty projects instead of stopping")
     sub.add_parser("serve", help="run the loopback transfer daemon (session)")
     sub.add_parser("status", help="show transfer session/state")
-    sub.add_parser("finish", help="verify the new server and finish (PR4)")
-    sub.add_parser("rollback", help="unfreeze the old server (PR4)")
+    sub.add_parser("finish", help="proof checklist on the new server")
+    rb = sub.add_parser("rollback", help="unfence the old server")
+    rb.add_argument("--force", action="store_true",
+                    help="confirm the new server took no writes")
     recv = sub.add_parser("receive", help="new-server staged receive")
     recv.add_argument("--server", required=True)
     recv.add_argument("--token", required=True)
     recv.add_argument("--skip-install", action="store_true")
     recv.add_argument("--skip-clone", action="store_true")
+    recv.add_argument("--staged-only", action="store_true")
     for name in ("verify", "import"):
         cmd = sub.add_parser(name, help=f"{name} an age-encrypted bundle")
         cmd.add_argument("--identity", required=True, type=Path)
@@ -1066,15 +1307,17 @@ def main(argv: list[str] | None = None) -> int:
                               "session": (load_session(layout)
                                           if layout.session_file.is_file()
                                           else None)}, indent=2, default=str))
-        elif args.command in ("finish", "rollback"):
-            print(f"transfer {args.command}: not available until the "
-                  "freeze/cutover step is installed; nothing changed.")
-            return 1
+        elif args.command == "finish":
+            print(json.dumps(finish_new(layout), indent=2))
+        elif args.command == "rollback":
+            print(json.dumps(rollback_old(layout, force=args.force), indent=2))
         elif args.command == "receive":
             result = receive(layout, args.server, args.token,
                              skip_install=args.skip_install,
-                             skip_clone=args.skip_clone)
-            print("Staged and verified. Old server is still primary.")
+                             skip_clone=args.skip_clone,
+                             staged_only=args.staged_only)
+            if args.staged_only:
+                print("Staged and verified. Old server is still primary.")
         elif args.command == "import":
             manifest, payload = verify_bundle(args.identity, args.bundle)
             apply_bundle(layout, manifest, payload)
