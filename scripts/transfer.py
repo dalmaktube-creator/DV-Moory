@@ -795,26 +795,26 @@ def ttl_gate(domain: str, *, interactive: bool = False,
     """
     ttl = dns_ttl(domain) if ttl_value is None else ttl_value
     if ttl is None:
-        print_fn("• TTL دامنه بررسی نشد (پاسخی از DNS نیامد)؛ ادامه می‌دهیم. "
-                 "اگر می‌توانی، TTL رکورد دامنه را روی ۶۰ ثانیه بگذار و "
-                 "IP را فعلاً عوض نکن؛ سرور جدید خودش می‌گوید کی عوضش کنی.")
+        print_fn("TTL check failed (no DNS answer); continuing.")
+        print_fn("If you can, set the domain TTL to 60s.")
+        print_fn("Do not change the IP yet; the new server will say when.")
         return True
     if ttl <= TTL_MAX_OK:
-        print_fn(f"✓ TTL دامنه {ttl} ثانیه است؛ برای انتقال مناسب است. "
-                 "IP دامنه را فعلاً عوض نکن؛ سرور جدید خودش می‌گوید کی.")
+        print_fn(f"OK: domain TTL is {ttl}s; good for transfer.")
+        print_fn("Do not change the IP yet; the new server will say when.")
         return True
-    print_fn(f"⚠ TTL دامنه الان {ttl} ثانیه است و تغییر نهایی DNS ممکن است "
-             "تا همین اندازه طول بکشد.\n"
-             "  در پنل DNS (مثلاً Cloudflare) فقط TTL رکورد دامنه‌ی موری را "
-             "روی ۶۰ ثانیه بگذار.\n"
-             "  IP دامنه را فعلاً عوض نکن؛ سرور جدید وقتی آماده شد خودش "
-             "می‌گوید «حالا IP را عوض کن» و IP دقیق را می‌دهد.\n"
-             "  بعد از کم‌کردن TTL، دوباره گزینه‌ی انتقال را بزن.")
+    print_fn(f"WARNING: domain TTL is {ttl}s; the final DNS change "
+             "may take that long.\n"
+             "  In your DNS panel (e.g. Cloudflare), set only the TTL"
+             " of the Moory domain record to 60s.\n"
+             "  Do not change the IP yet; the new server will say"
+             " exactly when, and give the exact IP.\n"
+             "  Then choose the transfer option again.")
     if accept_high_ttl:
-        print_fn("• با تأیید آگاهانه (--accept-high-ttl) ادامه می‌دهیم.")
+        print_fn("Continuing with --accept-high-ttl.")
         return True
     if interactive:
-        choice = input_fn("با همین TTL بالا ادامه می‌دهی؟ [y/N]: ").strip().lower()
+        choice = input_fn("Continue with this high TTL? [y/N]: ").strip().lower()
         return choice in ("y", "yes")
     return False
 
@@ -930,7 +930,7 @@ def check_session(layout: Layout, token: str, recipient: str | None = None) -> d
 # runs on the new server BEFORE apt installs prerequisites, before the
 # pinned checkout and before any bundle is requested (the one-time link
 # is not consumed by a failed preflight; fix the problem and rerun the
-# same command).  Messages are simple Persian for the operator.  External
+# same command).  Messages are simple English for the operator.  External
 # port reachability is proven for real: the destination briefly listens
 # on the port and the source server connects back to the destination's
 # public IP and verifies a one-time nonce, so a closed provider
@@ -1077,7 +1077,7 @@ def external_port_probe(server, token, port, timeout=25):
             if listener: listener.close()
             listener = None
     if listener is None:
-        return False, "پورت برای تست باز نشد"
+        return False, "could not open port for test"
     listener.settimeout(timeout)
     def serve():
         try:
@@ -1119,108 +1119,108 @@ def main(argv):
     server, https_port = argv[1], int(argv[2])
     token = os.environ.get("MOORY_TRANSFER_TOKEN", "")
     ports = sorted({80, 443, https_port})
-    print("بررسی خودکار سرور جدید (قبل از نصب و انتقال):", flush=True)
+    print("Checking the new server (before install/transfer):", flush=True)
     if os.geteuid() == 0:
-        ok("دسترسی root داری")
+        ok("running as root")
     else:
-        bad("با sudo اجرا نشده؛ دستور را با sudo بزن")
+        bad("not run with sudo; run the command with sudo")
     try:
         osr = parse_os_release(open("/etc/os-release").read())
     except OSError:
         osr = {}
     if osr.get("ID") == "ubuntu" and osr.get("VERSION_ID") == "24.04":
-        ok("سیستم‌عامل Ubuntu 24.04 است")
+        ok("Ubuntu 24.04")
     else:
-        bad("فقط Ubuntu 24.04 پشتیبانی می‌شود؛ این سرور "
-            f"{osr.get('PRETTY_NAME', 'نامشخص')} است")
+        bad("only Ubuntu 24.04 is supported; this server is "
+            f"{osr.get('PRETTY_NAME', 'unknown')}")
     if platform.machine() in ("x86_64", "aarch64"):
-        ok(f"معماری پردازنده پشتیبانی می‌شود ({platform.machine()})")
+        ok(f"CPU architecture supported ({platform.machine()})")
     else:
-        bad(f"معماری پردازنده پشتیبانی نمی‌شود ({platform.machine()})")
+        bad(f"CPU architecture not supported ({platform.machine()})")
     if os.path.isdir("/run/systemd/system"):
-        ok("systemd فعال است")
+        ok("systemd is active")
     else:
-        bad("systemd فعال نیست؛ سرور باید با systemd بوت شده باشد")
+        bad("systemd is not active; boot with systemd")
     free = shutil.disk_usage("/").free
     if free >= 5 * 1024 ** 3:
-        ok(f"فضای دیسک آزاد کافی است ({free // 1024 ** 3} گیگابایت)")
+        ok(f"free disk OK ({free // 1024 ** 3} GB)")
     else:
-        bad(f"فضای دیسک آزاد کم است ({free // 1024 ** 2} مگابایت)؛ "
-            "دست‌کم ۵ گیگابایت آزاد لازم است")
+        bad(f"free disk low ({free // 1024 ** 2} MB); "
+            "at least 5 GB free is required")
     try:
         mem = parse_meminfo(open("/proc/meminfo").read())
     except OSError:
         mem = {}
     total, avail = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
     if total >= 800 * 1024 ** 2 and avail >= 256 * 1024 ** 2:
-        ok(f"رم کافی است (کل {total // 1024 ** 2} مگابایت، "
-           f"آزاد {avail // 1024 ** 2} مگابایت)")
+        ok(f"RAM OK (total {total // 1024 ** 2} MB, "
+           f"available {avail // 1024 ** 2} MB)")
     else:
-        bad(f"رم کم است (کل {total // 1024 ** 2} مگابایت، "
-            f"آزاد {avail // 1024 ** 2} مگابایت)؛ دست‌کم ۱ گیگابایت رم لازم است")
+        bad(f"RAM low (total {total // 1024 ** 2} MB, "
+            f"available {avail // 1024 ** 2} MB); at least 1 GB required")
     if os.path.isfile("/etc/moory/install.env"):
-        note("روی این سرور قبلاً موری نصب شده؛ اگر ادامه‌ی تلاش قبلی نیست، "
-             "سرور تازه انتخاب کن")
+        note("Moory was already installed here; if this is not a retry, "
+             "use a fresh server")
     for port in ports:
         if port_free(port):
-            ok(f"پورت {port} روی خود سرور آزاد است")
+            ok(f"port {port} is free on this server")
         else:
-            bad(f"پورت {port} روی این سرور اشغال است؛ برنامه‌ای که گرفته‌اش "
-                "را متوقف کن یا سرور تازه انتخاب کن")
+            bad(f"port {port} is in use; stop that program "
+                "or use a fresh server")
     if shutil.which("ufw"):
         _, out = run_cmd(["ufw", "status"])
         for port in ports:
             allowed = ufw_allows(out, port)
             if allowed is False:
-                bad(f"فایروال ufw فعال است و پورت {port} را باز نکرده؛ "
-                    f"با «ufw allow {port}/tcp» بازش کن")
+                bad(f"ufw is active and port {port} is closed; "
+                    f"open it with: ufw allow {port}/tcp")
             elif allowed:
-                ok(f"فایروال ufw پورت {port} را اجازه می‌دهد")
+                ok(f"ufw allows port {port}")
     if shutil.which("iptables"):
         _, out = run_cmd(["iptables", "-S", "INPUT"])
         for port in ports:
             allowed = iptables_allows(out, port)
             if allowed is False:
-                bad(f"فایروال iptables ورودی را بسته و برای پورت {port} "
-                    "اجازه ندارد؛ آن را باز کن")
+                bad(f"iptables blocks input and port {port} "
+                    "is not allowed; open it")
     reachable, date_header, err = https_reachable(server + "/", pinned=True)
     if reachable:
-        ok("به سرور فعلی موری دسترسی اینترنتی هست")
+        ok("current Moory server is reachable")
     else:
-        bad(f"به سرور فعلی موری نمی‌رسد ({err})؛ اینترنت/DNS این سرور را درست کن")
-    for label, url in (("گیت‌هاب", "https://github.com/"),
-                       ("مخزن اوبونتو", "https://archive.ubuntu.com/")):
+        bad(f"cannot reach current Moory server ({err}); fix internet/DNS")
+    for label, url in (("GitHub", "https://github.com/"),
+                       ("Ubuntu archive", "https://archive.ubuntu.com/")):
         good, dh, err = https_reachable(url)
         date_header = date_header or dh
         if good:
-            ok(f"به {label} دسترسی هست")
+            ok(f"{label} is reachable")
         else:
-            bad(f"به {label} نمی‌رسد ({err})؛ اینترنت این سرور را درست کن")
+            bad(f"cannot reach {label} ({err}); fix internet on this server")
     if date_header:
         skew = clock_skew_seconds(date_header, time.time())
         if skew is not None and skew > 300:
-            bad(f"ساعت سرور حدود {int(skew)} ثانیه اختلاف دارد؛ "
-                "اول ساعتش را درست کن (NTP)، وگرنه گواهی و ورود خراب می‌شود")
+            bad(f"server clock is off by about {int(skew)}s; "
+                "fix NTP first, or certificates/login will fail")
         elif skew is not None:
-            ok("ساعت سرور درست است")
+            ok("server clock is OK")
     if reachable and token and not FAILURES:
         for port in ports:
             good, err = external_port_probe(server, token, port)
             if good:
-                ok(f"پورت {port} از بیرون (از سرور فعلی) واقعاً قابل رسیدن است")
+                ok(f"port {port} is reachable from outside")
             else:
-                bad(f"پورت {port} از بیرون قابل رسیدن نیست؛ فایروال پنل "
-                    "ارائه‌دهنده/سکیوریتی‌گروپ و فایروال خود سرور را برای "
-                    f"پورت {port} باز کن. جزئیات: {err or 'پاسخی نیامد'}")
+                bad(f"port {port} is not reachable from outside; open it "
+                    "in the provider firewall/security group and on "
+                    f"this server. Details: {err or 'no answer'}")
     elif reachable and token:
-        note("تست رسیدن پورت از بیرون انجام نشد، چون بررسی‌های قبلی خطا داشت")
+        note("external port test skipped: earlier checks failed")
     if FAILURES:
-        print("\nانتقال شروع نشد و هیچ چیزی نصب یا منتقل نشد. "
-              "مشکل‌های بالا را درست کن و همان دستور را دوباره بزن؛ "
-              "لینک با این بررسی مصرف نشده (اگر ۳۰ دقیقه گذشت، از منو "
-              "لینک تازه بساز).", flush=True)
+        print("\nTransfer did not start; nothing was installed. "
+              "Fix the problems above and run the same command again; "
+              "the link was not used (after 30 minutes, create "
+              "a new link from the menu).", flush=True)
         return 1
-    print("همه‌ی بررسی‌ها موفق بود؛ نصب و انتقال شروع می‌شود.\n", flush=True)
+    print("All checks passed; install and transfer will start.\n", flush=True)
     return 0
 
 if __name__ == "__main__":
@@ -1246,10 +1246,10 @@ def bootstrap_script(session: dict, token: str) -> str:
 # transferring anything if a check fails; the link is not consumed.
 # Then installs the pinned version and hands over to the receiver.
 set -Eeuo pipefail
-[[ ${{EUID}} -eq 0 ]] || {{ echo "با sudo اجرا کن." >&2; exit 1; }}
+[[ ${{EUID}} -eq 0 ]] || {{ echo "Run with sudo." >&2; exit 1; }}
 export DEBIAN_FRONTEND=noninteractive
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "python3 برای بررسی خودکار لازم است؛ فقط همان نصب می‌شود..."
+  echo "python3 is needed for the checks; installing only that..."
   apt-get update
   apt-get install -y python3
 fi
@@ -1855,11 +1855,6 @@ def dns_instructions(manifest: dict, new_ip: str = "") -> str:
         "",
         "============================================================",
         "  ONE MANUAL STEP LEFT: change DNS",
-        f"  حالا IP دامنه را عوض کن: رکورد A دامنه‌ی {domain}",
-        (f"  را به این IP تغییر بده: {new_ip}" if new_ip else
-         "  را به IP همین سرور جدید تغییر بده."),
-        "  (اگر رکورد AAAA هم هست، آن را هم به همین سرور اشاره بده",
-        "  یا حذفش کن.)",
         f"  Point A (and AAAA, if present) for {domain}",
         (f"  to this new server's IP: {new_ip}" if new_ip else
          "  to THIS new server's IP address."),
@@ -1894,21 +1889,17 @@ def wait_for_public(layout: Layout, manifest: dict, *,
     authority = domain if port == 443 else f"{domain}:{port}"
     url = f"https://{authority}/.well-known/oauth-protected-resource"
     deadline = time.time() + timeout
-    print(f"منتظر اعمال DNS و صدور گواهی هستیم ({url}) ...")
-    print("اگر هنوز IP دامنه را عوض نکرده‌ای، همین حالا عوضش کن. "
-          "Ctrl-C امن است؛ بعدش بزن: sudo moory transfer finish")
     print(f"Waiting for DNS + certificate ({url}) ...")
     while time.time() < deadline:
         try:
             with _urlreq.urlopen(url, timeout=10) as resp:
                 if resp.status == 200:
-                    print("✓ DNS اعمال شد و موری روی سرور جدید زنده است.")
                     print("Public endpoint is live on the new server.")
                     return True
         except Exception:
             pass
         time.sleep(interval)
-    print("DNS هنوز اعمال نشده. وقتی اعمال شد بزن: sudo moory transfer finish")
+    print("DNS not live yet. Later run: sudo moory transfer finish")
     return False
 
 
@@ -2011,14 +2002,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "create-link":
             allow = args.allow_dirty
             # DNS order is managed here, not left to the operator:
-            # check TTL first, guide in Persian, and only then create
+            # check TTL first, guide in English, and only then create
             # the link (high TTL needs conscious confirmation).
             domain = preflight(layout)["domain"]
             if domain and not ttl_gate(
                     domain, interactive=args.interactive,
                     accept_high_ttl=args.accept_high_ttl):
-                print("لینک ساخته نشد. اول TTL را روی ۶۰ ثانیه بگذار، "
-                      "بعد دوباره گزینه‌ی انتقال را بزن.")
+                print("No link created. Set TTL to 60s first, "
+                      "then choose the transfer option again.")
                 return 0
             if args.interactive and not allow:
                 report = preflight(layout)
@@ -2050,21 +2041,21 @@ def main(argv: list[str] | None = None) -> int:
                   "in 30 minutes, works once):\n")
             print(f"  {info['command']}\n")
             if info.get("ip_pinned"):
-                print(f"این دستور مستقیم به IP سرور فعلی ({info['source_ip']}) "
-                      "وصل می‌شود و هویتش با اثر انگشت گواهی بررسی می‌شود؛ "
-                      "حتی اگر IP دامنه را زود عوض کرده باشی، خود انتقال "
-                      "قطع نمی‌شود (فقط دسترسی MCP تا پایان انتقال قطع است).")
+                print(f"This command connects directly to the current "
+                      f"server IP ({info['source_ip']}) and verifies the "
+                      "certificate fingerprint. Changing DNS early "
+                      "cannot break the transfer (only MCP access drops).")
             elif info.get("source_ip"):
-                print("⚠ IP سرور فعلی پیدا شد ولی اثر انگشت گواهی خوانده "
-                      "نشد؛ دستور به IP وصل می‌شود و گواهی دامنه بررسی "
-                      "می‌شود، ولی pin ندارد.")
+                print("WARNING: source IP found, but certificate pin "
+                      "could not be read; the command uses the IP and "
+                      "normal domain certificate checks, with no pin.")
             else:
-                print("⚠ IP عمومی سرور فعلی پیدا نشد؛ دستور از راه دامنه "
-                      "وصل می‌شود، پس IP دامنه را تا وقتی سرور جدید نگفته "
-                      "عوض نکن. (می‌توانی MOORY_PUBLIC_IP را در install.env "
-                      "بگذاری و دوباره لینک بسازی.)")
-            print("IP دامنه را فعلاً عوض نکن؛ سرور جدید وقتی آماده شد "
-                  "خودش می‌گوید «حالا IP را عوض کن» و IP دقیق را می‌دهد.")
+                print("WARNING: public IP of this server not found; "
+                      "the command uses the domain, so do not change "
+                      "the domain IP until the new server says so. "
+                      "(Or set MOORY_PUBLIC_IP in install.env and retry.)")
+            print("Do not change the domain IP yet; the new server "
+                  "will say when, and give the exact IP.")
             print("Everything else is automatic. Only the DNS change "
                   "stays with you; the receiver will tell you when.")
         elif args.command == "serve":

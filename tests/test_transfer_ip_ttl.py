@@ -84,12 +84,12 @@ class IpTtlTests(unittest.TestCase):
         out = []
         self.assertTrue(transfer.ttl_gate(
             "moory.example.org", ttl_value=60, print_fn=out.append))
-        self.assertIn("عوض نکن", out[-1])
+        self.assertIn("Do not change the IP yet", out[-1])
         out.clear()
         self.assertFalse(transfer.ttl_gate(
             "moory.example.org", ttl_value=3600, print_fn=out.append))
-        self.assertIn("۶۰ ثانیه", out[-1])
-        self.assertIn("IP دامنه را فعلاً عوض نکن", out[-1])
+        self.assertIn("60s", out[-1])
+        self.assertIn("Do not change the IP yet", out[-1])
         self.assertTrue(transfer.ttl_gate(
             "moory.example.org", ttl_value=3600, accept_high_ttl=True,
             print_fn=out.append))
@@ -102,13 +102,13 @@ class IpTtlTests(unittest.TestCase):
         with mock.patch.object(transfer, "dns_ttl", return_value=None):
             self.assertTrue(transfer.ttl_gate(
                 "moory.example.org", print_fn=out.append))
-            self.assertIn("بررسی نشد", out[-1])
+            self.assertIn("TTL check failed", " ".join(out))
 
     def test_dns_instructions_give_exact_ip(self):
         text = transfer.dns_instructions(
             {"domain": "moory.example.org", "lab": {"enabled": False}},
             new_ip="198.51.100.23")
-        self.assertIn("حالا IP دامنه را عوض کن", text)
+        self.assertIn("ONE MANUAL STEP LEFT: change DNS", text)
         self.assertIn("198.51.100.23", text)
         self.assertIn("moory.example.org", text)
 
