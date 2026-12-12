@@ -613,6 +613,210 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TRANSFER_PORT = 8799
 SESSION_TTL = 1800
 MAX_FAILED_ATTEMPTS = 20
+TTL_RECOMMENDED = 60
+TTL_MAX_OK = 300
+
+
+def _global_ip(value: str) -> str:
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return ""
+    return str(ip) if ip.is_global else ""
+
+
+def detect_public_ip(layout: Layout | None = None) -> str:
+    """This server's public IP, independent of the domain's DNS record.
+
+    The bootstrap must reach the source even if the owner already moved
+    DNS to the new server, so the domain record is never consulted here.
+    An explicit MOORY_PUBLIC_IP wins; otherwise an external echo service
+    (correct behind NAT) and then local global interface addresses.
+    A wrong answer cannot leak the token: TLS hostname + certificate
+    pinning below fail before anything secret is sent.
+    """
+    explicit = os.environ.get("MOORY_PUBLIC_IP", "")
+    if layout is not None:
+        explicit = explicit or layout.install_env().get("MOORY_PUBLIC_IP", "")
+    if _global_ip(explicit):
+        return _global_ip(explicit)
+    if layout is not None and str(layout.prefix) != "/":
+        return ""
+    for url in ("https://api4.ipify.org", "https://api.ipify.org",
+                "https://icanhazip.com"):
+        try:
+            req = _urlreq.Request(url, headers={"User-Agent": "moory-transfer"})
+            with _urlreq.urlopen(req, timeout=8) as resp:
+                found = _global_ip(resp.read(128).decode(errors="replace"))
+            if found:
+                return found
+        except Exception:
+            continue
+    if shutil.which("ip"):
+        proc = run(["ip", "-j", "addr"], check=False, timeout=15)
+        try:
+            for iface in json.loads(proc.stdout.decode(errors="replace")):
+                for addr in iface.get("addr_info", []):
+                    found = _global_ip(addr.get("local", ""))
+                    if found:
+                        return found
+        except ValueError:
+            pass
+    return ""
+
+
+def cert_pins(domain: str, https_port: int) -> dict:
+    """Fingerprint + SPKI pin of the certificate Caddy serves locally.
+
+    Connecting to the source IP with SNI/verification for the domain
+    already proves the peer holds the domain certificate; the pin in
+    the bootstrap command additionally proves it is this server's
+    current key, not a freshly issued one elsewhere.
+    """
+    import base64
+    import socket
+    import ssl
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection(("127.0.0.1", https_port), timeout=10) as raw:
+            with ctx.wrap_socket(raw, server_hostname=domain) as tls:
+                der = tls.getpeercert(binary_form=True)
+    except Exception:
+        return {}
+    if not der:
+        return {}
+    pins = {"cert_pin": _hashlib.sha256(der).hexdigest(), "spki_pin": ""}
+    if shutil.which("openssl"):
+        try:
+            pem = ssl.DER_cert_to_PEM_cert(der).encode()
+            pub = run(["openssl", "x509", "-pubkey", "-noout"],
+                      input_bytes=pem, timeout=15).stdout
+            spki = run(["openssl", "pkey", "-pubin", "-outform", "der"],
+                       input_bytes=pub, timeout=15).stdout
+            if spki:
+                pins["spki_pin"] = base64.b64encode(
+                    _hashlib.sha256(spki).digest()).decode()
+        except Exception:
+            pass
+    return pins
+
+
+def bootstrap_command(domain: str, https_port: int, token: str,
+                      source_ip: str = "", spki_pin: str = "") -> str:
+    authority = domain if https_port == 443 else f"{domain}:{https_port}"
+    link = f"https://{authority}/moory-transfer/bootstrap/{token}"
+    if not source_ip:
+        return f"curl -fsSL {link} | sudo bash"
+    addr = f"[{source_ip}]" if ":" in source_ip else source_ip
+    parts = ["curl", "-fsSL", "--resolve",
+             f"'{domain}:{https_port}:{addr}'"]
+    if spki_pin:
+        parts += ["--pinnedpubkey", f"'sha256//{spki_pin}'"]
+    parts += [link, "|", "sudo", "bash"]
+    return " ".join(parts)
+
+
+def parse_dns_ttls(data: bytes) -> list[int]:
+    """TTLs of answer records in a DNS response (compression-safe)."""
+    if len(data) < 12:
+        return []
+    qd = int.from_bytes(data[4:6], "big")
+    an = int.from_bytes(data[6:8], "big")
+    pos = 12
+
+    def skip_name(p: int) -> int:
+        while p < len(data):
+            size = data[p]
+            if size == 0:
+                return p + 1
+            if size & 0xC0 == 0xC0:
+                return p + 2
+            p += size + 1
+        return p
+
+    for _ in range(qd):
+        pos = skip_name(pos) + 4
+    ttls = []
+    for _ in range(an):
+        pos = skip_name(pos)
+        if pos + 10 > len(data):
+            break
+        ttls.append(int.from_bytes(data[pos + 4:pos + 8], "big"))
+        pos += 10 + int.from_bytes(data[pos + 8:pos + 10], "big")
+    return ttls
+
+
+def dns_ttl(domain: str) -> int | None:
+    """Remaining TTL of the domain's A/AAAA records, or None if unknown.
+
+    A plain DNS query (no dig dependency) to the system resolver, then
+    1.1.1.1.  Remaining TTL is what matters: it bounds how long the
+    final DNS change can take to be seen everywhere.
+    """
+    import socket
+    resolvers = []
+    try:
+        for line in Path("/etc/resolv.conf").read_text().splitlines():
+            if line.startswith("nameserver") and len(line.split()) > 1:
+                resolvers.append(line.split()[1])
+    except OSError:
+        pass
+    resolvers.append("1.1.1.1")
+    ttls: list[int] = []
+    for qtype in (1, 28):  # A, AAAA
+        query = _secrets.token_bytes(2) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+        for label in domain.rstrip(".").split("."):
+            query += bytes([len(label)]) + label.encode()
+        query += b"\x00" + qtype.to_bytes(2, "big") + b"\x00\x01"
+        for resolver in resolvers:
+            try:
+                family = socket.AF_INET6 if ":" in resolver else socket.AF_INET
+                with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(4)
+                    sock.sendto(query, (resolver, 53))
+                    data, _ = sock.recvfrom(4096)
+                ttls += parse_dns_ttls(data)
+                break
+            except OSError:
+                continue
+    return min(ttls) if ttls else None
+
+
+def ttl_gate(domain: str, *, interactive: bool = False,
+             accept_high_ttl: bool = False, ttl_value: int | None = None,
+             input_fn=input, print_fn=print) -> bool:
+    """Guide the owner through DNS order before a link is created.
+
+    Returns True when link creation may proceed.  A high TTL needs a
+    conscious confirmation (interactive) or --accept-high-ttl; an
+    unknown TTL only warns, because the IP-pinned bootstrap no longer
+    depends on DNS at all -- TTL now only bounds final cutover time.
+    """
+    ttl = dns_ttl(domain) if ttl_value is None else ttl_value
+    if ttl is None:
+        print_fn("• TTL دامنه بررسی نشد (پاسخی از DNS نیامد)؛ ادامه می‌دهیم. "
+                 "اگر می‌توانی، TTL رکورد دامنه را روی ۶۰ ثانیه بگذار و "
+                 "IP را فعلاً عوض نکن؛ سرور جدید خودش می‌گوید کی عوضش کنی.")
+        return True
+    if ttl <= TTL_MAX_OK:
+        print_fn(f"✓ TTL دامنه {ttl} ثانیه است؛ برای انتقال مناسب است. "
+                 "IP دامنه را فعلاً عوض نکن؛ سرور جدید خودش می‌گوید کی.")
+        return True
+    print_fn(f"⚠ TTL دامنه الان {ttl} ثانیه است و تغییر نهایی DNS ممکن است "
+             "تا همین اندازه طول بکشد.\n"
+             "  در پنل DNS (مثلاً Cloudflare) فقط TTL رکورد دامنه‌ی موری را "
+             "روی ۶۰ ثانیه بگذار.\n"
+             "  IP دامنه را فعلاً عوض نکن؛ سرور جدید وقتی آماده شد خودش "
+             "می‌گوید «حالا IP را عوض کن» و IP دقیق را می‌دهد.\n"
+             "  بعد از کم‌کردن TTL، دوباره گزینه‌ی انتقال را بزن.")
+    if accept_high_ttl:
+        print_fn("• با تأیید آگاهانه (--accept-high-ttl) ادامه می‌دهیم.")
+        return True
+    if interactive:
+        choice = input_fn("با همین TTL بالا ادامه می‌دهی؟ [y/N]: ").strip().lower()
+        return choice in ("y", "yes")
+    return False
 
 
 def _token_hash(token: str) -> str:
@@ -621,7 +825,9 @@ def _token_hash(token: str) -> str:
 
 def create_session(layout: Layout, *, allow_dirty: bool = False,
                    include_lab: bool = True, new_domain: str = "",
-                   ttl: int = SESSION_TTL) -> dict:
+                   ttl: int = SESSION_TTL, source_ip: str | None = None,
+                   spki_pin: str | None = None,
+                   cert_pin: str | None = None) -> dict:
     report = preflight(layout)
     if not report["domain"]:
         raise TransferError("no public domain is configured; configure the "
@@ -638,6 +844,19 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
     if state.get("state") == "fenced":
         raise TransferError("this server is fenced (already transferred away); "
                             "roll back first if that was a mistake")
+    # IP-pinned endpoint: the bootstrap connects to this server's IP
+    # (SNI + hostname verification for the domain, certificate pinned
+    # in the command), so moving DNS early cannot break the transfer;
+    # only MCP/AI access drops until cutover.  Detection is skipped
+    # under a test prefix unless values are injected.
+    if source_ip is None:
+        source_ip = detect_public_ip(layout)
+    if source_ip and (spki_pin is None or cert_pin is None):
+        pins = cert_pins(report["domain"], report["https_port"])
+        spki_pin = pins.get("spki_pin", "") if spki_pin is None else spki_pin
+        cert_pin = pins.get("cert_pin", "") if cert_pin is None else cert_pin
+    spki_pin = spki_pin or ""
+    cert_pin = cert_pin or ""
     token = _secrets.token_urlsafe(32)
     session = {
         "token_hash": _token_hash(token),
@@ -648,6 +867,8 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
         "state": "awaiting", "failed_attempts": 0,
         "source_commit": report["source_commit"], "domain": report["domain"],
         "https_port": report["https_port"],
+        "source_ip": source_ip, "spki_pin": spki_pin,
+        "cert_pin": cert_pin,
     }
     layout.session_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = layout.session_file.with_suffix(".tmp")
@@ -658,7 +879,10 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
     if report["https_port"] != 443:
         authority += f":{report['https_port']}"
     link = f"https://{authority}/moory-transfer/bootstrap/{token}"
-    return {"link": link, "command": f"curl -fsSL {link} | sudo bash",
+    command = bootstrap_command(report["domain"], report["https_port"],
+                                token, source_ip, spki_pin)
+    return {"link": link, "command": command,
+            "source_ip": source_ip, "ip_pinned": bool(source_ip and spki_pin),
             "epoch": session["epoch"], "expires_at": session["expires_at"],
             "attention": report["attention"], "lab": report["lab"],
             "projects": [p["name"] for p in report["projects"]]}
@@ -712,8 +936,9 @@ def check_session(layout: Layout, token: str, recipient: str | None = None) -> d
 # public IP and verifies a one-time nonce, so a closed provider
 # firewall/security group is caught here, not after the DNS change.
 DEST_PREFLIGHT_PY = r'''
-import email.utils, json, os, platform, secrets, shutil, socket, subprocess
-import sys, threading, time, urllib.error, urllib.request
+import email.utils, hashlib, http.client, json, os, platform, secrets
+import shutil, socket, ssl, subprocess, sys, threading, time
+import urllib.error, urllib.parse, urllib.request
 
 FAILURES = []
 def ok(msg): print("  ✓ " + msg, flush=True)
@@ -782,8 +1007,51 @@ def clock_skew_seconds(date_header, now):
         return None
     return abs(dt.timestamp() - now)
 
-def https_reachable(url, timeout=10):
+def pinned_request(server, path, method="GET", body=None, timeout=25):
+    """HTTPS to the source IP with SNI/hostname check for the domain
+    and the certificate fingerprint pinned in the bootstrap command.
+    DNS is never consulted, so an early DNS move cannot break this;
+    the token is only sent after the pin matches.  Returns
+    (status, headers, body_bytes)."""
+    source_ip = os.environ.get("MOORY_SOURCE_IP", "")
+    cert_pin = os.environ.get("MOORY_CERT_PIN", "")
+    parsed = urllib.parse.urlsplit(server)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    ctx = ssl.create_default_context()
+    raw = socket.create_connection((source_ip, port), timeout=timeout)
+    try:
+        tls = ctx.wrap_socket(raw, server_hostname=host)
+    except Exception:
+        raw.close(); raise
+    der = tls.getpeercert(binary_form=True) or b""
+    if cert_pin and hashlib.sha256(der).hexdigest() != cert_pin:
+        tls.close()
+        raise ssl.SSLError("source certificate pin mismatch; "
+                           "create a fresh transfer link")
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                       context=ctx)
+    conn.sock = tls
+    try:
+        headers = {"User-Agent": "moory-transfer-preflight",
+                   "Host": host if port == 443 else f"{host}:{port}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.headers, resp.read()
+    finally:
+        conn.close()
+
+def https_reachable(url, timeout=10, pinned=False):
     """(reachable, date_header, error). Any HTTP status proves reachability."""
+    if pinned and os.environ.get("MOORY_SOURCE_IP"):
+        try:
+            status, headers, _ = pinned_request(url, "/", method="HEAD",
+                                                timeout=timeout)
+            return True, headers.get("Date"), ""
+        except Exception as exc:
+            return False, None, f"{type(exc).__name__}: {exc}"
     req = urllib.request.Request(url, method="HEAD",
                                  headers={"User-Agent": "moory-transfer-preflight"})
     try:
@@ -822,11 +1090,17 @@ def external_port_probe(server, token, port, timeout=25):
     try:
         body = json.dumps({"token": token, "port": port,
                            "nonce": nonce}).encode()
-        req = urllib.request.Request(
-            server.rstrip("/") + "/moory-transfer/port-check", data=body,
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            result = json.loads(resp.read() or b"{}")
+        if os.environ.get("MOORY_SOURCE_IP"):
+            _, _, data = pinned_request(server, "/moory-transfer/port-check",
+                                        method="POST", body=body,
+                                        timeout=timeout)
+            result = json.loads(data or b"{}")
+        else:
+            req = urllib.request.Request(
+                server.rstrip("/") + "/moory-transfer/port-check", data=body,
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                result = json.loads(resp.read() or b"{}")
         return bool(result.get("ok")), ""
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
@@ -909,7 +1183,7 @@ def main(argv):
             if allowed is False:
                 bad(f"فایروال iptables ورودی را بسته و برای پورت {port} "
                     "اجازه ندارد؛ آن را باز کن")
-    reachable, date_header, err = https_reachable(server + "/")
+    reachable, date_header, err = https_reachable(server + "/", pinned=True)
     if reachable:
         ok("به سرور فعلی موری دسترسی اینترنتی هست")
     else:
@@ -958,7 +1232,14 @@ def bootstrap_script(session: dict, token: str) -> str:
     authority = session["domain"]
     if session["https_port"] != 443:
         authority += f":{session['https_port']}"
-    return f"""#!/usr/bin/env bash
+    source_ip = session.get("source_ip", "")
+    cert_pin = session.get("cert_pin", "")
+    receive_extra = ""
+    if source_ip:
+        receive_extra = f" --source-ip {source_ip}"
+        if cert_pin:
+            receive_extra += f" --cert-pin {cert_pin}"
+    script = f"""#!/usr/bin/env bash
 # Moory transfer bootstrap (one-time link). First runs the automatic
 # destination preflight (ports free + reachable from outside, OS, disk,
 # RAM, firewall, internet, clock) and stops before installing or
@@ -989,8 +1270,17 @@ else
 fi
 [[ $(git -C /opt/moory rev-parse HEAD) == {commit} ]] || {{ echo "Pinned commit checkout failed" >&2; exit 1; }}
 exec python3 /opt/moory/scripts/transfer.py receive \\
-  --server https://{authority} --token {token}
+  --server https://{authority} --token {token}{receive_extra}
 """
+    if source_ip:
+        # Hand the pinned endpoint to the embedded preflight too, so
+        # its reachability + port-check calls also bypass DNS and
+        # verify this server's certificate before sending the token.
+        script = script.replace(
+            "MOORY_TRANSFER_TOKEN=",
+            f"MOORY_SOURCE_IP={source_ip} MOORY_CERT_PIN={cert_pin} "
+            "MOORY_TRANSFER_TOKEN=", 1)
+    return script
 
 
 CADDY_ROUTE = """    handle_path /moory-transfer/* {
@@ -1196,7 +1486,61 @@ def _with_new_domain(plaintext: bytes, new_domain: str) -> bytes:
     return buf.getvalue()
 
 
-def _post(server: str, path: str, obj: dict, timeout: int = 900) -> bytes:
+def _post(server: str, path: str, obj: dict, timeout: int = 900,
+          source_ip: str = "", cert_pin: str = "") -> bytes:
+    if source_ip:
+        # Pinned-IP transport: connect to the source IP, verify TLS
+        # for the domain (SNI + hostname) and the certificate
+        # fingerprint from the bootstrap command before sending the
+        # token.  DNS is never consulted, so an early DNS move only
+        # drops MCP/AI access, never the transfer itself.
+        import http.client
+        import socket
+        import ssl
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(server)
+        host = parsed.hostname or ""
+        port = parsed.port or 443
+        ctx = ssl.create_default_context()
+        try:
+            raw = socket.create_connection((source_ip, port),
+                                           timeout=timeout)
+            try:
+                tls = ctx.wrap_socket(raw, server_hostname=host)
+            except Exception:
+                raw.close(); raise
+            der = tls.getpeercert(binary_form=True) or b""
+            if cert_pin and _hashlib.sha256(der).hexdigest() != cert_pin:
+                tls.close()
+                raise TransferError(
+                    "source certificate pin mismatch; the server at "
+                    f"{source_ip} is not the one that created the link. "
+                    "Create a fresh transfer link from the menu.")
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                               context=ctx)
+            conn.sock = tls
+            try:
+                conn.request(
+                    "POST", "/moory-transfer" + path,
+                    body=json.dumps(obj).encode(),
+                    headers={"Content-Type": "application/json",
+                             "Host": host if port == 443
+                             else f"{host}:{port}"})
+                resp = conn.getresponse()
+                data = resp.read()
+            finally:
+                conn.close()
+        except TransferError:
+            raise
+        except Exception as exc:
+            raise TransferError(
+                f"could not reach the old server at its IP {source_ip}: "
+                f"{type(exc).__name__}: {exc}") from exc
+        if resp.status != 200:
+            raise TransferError(
+                f"old server refused {path}: "
+                f"{data.decode(errors='replace')[:400]}")
+        return data
     req = _urlreq.Request(server.rstrip("/") + "/moory-transfer" + path,
                           data=json.dumps(obj).encode(),
                           headers={"Content-Type": "application/json"},
@@ -1287,14 +1631,17 @@ def staged_install(layout: Layout, manifest: dict) -> None:
 
 def receive(layout: Layout, server: str, token: str, *,
             skip_install: bool = False, skip_clone: bool = False,
-            staged_only: bool = False, wait_dns: bool = True) -> dict:
+            staged_only: bool = False, wait_dns: bool = True,
+            source_ip: str = "", cert_pin: str = "") -> dict:
     """New-server side, staged phase: bundle -> trial decrypt -> install
     pinned -> clones -> loopback health.  The old server is still the
     live primary throughout; nothing here is reachable from outside."""
     identity = layout.p("etc/moory/transfer-age.key")
     recipient = age_keygen(identity)
     print("Contacting the old server and downloading the encrypted bundle...")
-    ciphertext = _post(server, "/hello", {"token": token, "recipient": recipient})
+    ciphertext = _post(server, "/hello",
+                       {"token": token, "recipient": recipient},
+                       source_ip=source_ip, cert_pin=cert_pin)
     bundle_path = layout.p("run/moory-transfer/bundle.age")
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
     bundle_path.write_bytes(ciphertext)
@@ -1321,7 +1668,9 @@ def receive(layout: Layout, server: str, token: str, *,
     # delta; only then does this server become active.  Never two live
     # primaries: activation happens strictly after the fence.
     print("Staged and verified. Asking the old server to freeze...")
-    final = _post(server, "/ready", {"token": token, "recipient": recipient})
+    final = _post(server, "/ready",
+                  {"token": token, "recipient": recipient},
+                  source_ip=source_ip, cert_pin=cert_pin)
     bundle_path.write_bytes(final)
     manifest, payload = verify_bundle(identity, bundle_path)
     if manifest.get("kind") != "final":
@@ -1331,7 +1680,9 @@ def receive(layout: Layout, server: str, token: str, *,
     activate_new(layout, manifest)
     result["manifest"] = manifest
     result["active"] = True
-    print(dns_instructions(manifest))
+    new_ip = detect_public_ip(layout)
+    result["new_ip"] = new_ip
+    print(dns_instructions(manifest, new_ip=new_ip))
     if wait_dns:
         result["public_live"] = wait_for_public(layout, manifest)
     return result
@@ -1479,15 +1830,21 @@ def activate_new(layout: Layout, manifest: dict) -> None:
     })
 
 
-def dns_instructions(manifest: dict) -> str:
+def dns_instructions(manifest: dict, new_ip: str = "") -> str:
     domain = manifest.get("new_domain") or manifest.get("domain", "")
     lab = manifest.get("lab") or {}
     lines = [
         "",
         "============================================================",
         "  ONE MANUAL STEP LEFT: change DNS",
+        f"  حالا IP دامنه را عوض کن: رکورد A دامنه‌ی {domain}",
+        (f"  را به این IP تغییر بده: {new_ip}" if new_ip else
+         "  را به IP همین سرور جدید تغییر بده."),
+        "  (اگر رکورد AAAA هم هست، آن را هم به همین سرور اشاره بده",
+        "  یا حذفش کن.)",
         f"  Point A (and AAAA, if present) for {domain}",
-        "  to THIS new server's IP address.",
+        (f"  to this new server's IP: {new_ip}" if new_ip else
+         "  to THIS new server's IP address."),
     ]
     if manifest.get("new_domain"):
         lines += [
@@ -1519,19 +1876,21 @@ def wait_for_public(layout: Layout, manifest: dict, *,
     authority = domain if port == 443 else f"{domain}:{port}"
     url = f"https://{authority}/.well-known/oauth-protected-resource"
     deadline = time.time() + timeout
+    print(f"منتظر اعمال DNS و صدور گواهی هستیم ({url}) ...")
+    print("اگر هنوز IP دامنه را عوض نکرده‌ای، همین حالا عوضش کن. "
+          "Ctrl-C امن است؛ بعدش بزن: sudo moory transfer finish")
     print(f"Waiting for DNS + certificate ({url}) ...")
-    print("Change the DNS record now if you have not yet; Ctrl-C is safe, "
-          "then run: sudo moory transfer finish")
     while time.time() < deadline:
         try:
             with _urlreq.urlopen(url, timeout=10) as resp:
                 if resp.status == 200:
+                    print("✓ DNS اعمال شد و موری روی سرور جدید زنده است.")
                     print("Public endpoint is live on the new server.")
                     return True
         except Exception:
             pass
         time.sleep(interval)
-    print("DNS has not landed yet. After it does, run: sudo moory transfer finish")
+    print("DNS هنوز اعمال نشده. وقتی اعمال شد بزن: sudo moory transfer finish")
     return False
 
 
@@ -1597,6 +1956,8 @@ def main(argv: list[str] | None = None) -> int:
     link.add_argument("--new-domain", default="")
     link.add_argument("--interactive", action="store_true",
                       help="ask about dirty projects instead of stopping")
+    link.add_argument("--accept-high-ttl", action="store_true",
+                      help="consciously proceed despite a high DNS TTL")
     sub.add_parser("serve", help="run the loopback transfer daemon (session)")
     sub.add_parser("status", help="show transfer session/state")
     sub.add_parser("finish", help="proof checklist on the new server")
@@ -1606,6 +1967,8 @@ def main(argv: list[str] | None = None) -> int:
     recv = sub.add_parser("receive", help="new-server staged receive")
     recv.add_argument("--server", required=True)
     recv.add_argument("--token", required=True)
+    recv.add_argument("--source-ip", default="")
+    recv.add_argument("--cert-pin", default="")
     recv.add_argument("--skip-install", action="store_true")
     recv.add_argument("--skip-clone", action="store_true")
     recv.add_argument("--staged-only", action="store_true")
@@ -1629,6 +1992,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"OK: {len(manifest['files'])} files, checksums verified")
         elif args.command == "create-link":
             allow = args.allow_dirty
+            # DNS order is managed here, not left to the operator:
+            # check TTL first, guide in Persian, and only then create
+            # the link (high TTL needs conscious confirmation).
+            domain = preflight(layout)["domain"]
+            if domain and not ttl_gate(
+                    domain, interactive=args.interactive,
+                    accept_high_ttl=args.accept_high_ttl):
+                print("لینک ساخته نشد. اول TTL را روی ۶۰ ثانیه بگذار، "
+                      "بعد دوباره گزینه‌ی انتقال را بزن.")
+                return 0
             if args.interactive and not allow:
                 report = preflight(layout)
                 if report["attention"]:
@@ -1658,6 +2031,22 @@ def main(argv: list[str] | None = None) -> int:
             print("\nRun this ONE command on the NEW server (link expires "
                   "in 30 minutes, works once):\n")
             print(f"  {info['command']}\n")
+            if info.get("ip_pinned"):
+                print(f"این دستور مستقیم به IP سرور فعلی ({info['source_ip']}) "
+                      "وصل می‌شود و هویتش با اثر انگشت گواهی بررسی می‌شود؛ "
+                      "حتی اگر IP دامنه را زود عوض کرده باشی، خود انتقال "
+                      "قطع نمی‌شود (فقط دسترسی MCP تا پایان انتقال قطع است).")
+            elif info.get("source_ip"):
+                print("⚠ IP سرور فعلی پیدا شد ولی اثر انگشت گواهی خوانده "
+                      "نشد؛ دستور به IP وصل می‌شود و گواهی دامنه بررسی "
+                      "می‌شود، ولی pin ندارد.")
+            else:
+                print("⚠ IP عمومی سرور فعلی پیدا نشد؛ دستور از راه دامنه "
+                      "وصل می‌شود، پس IP دامنه را تا وقتی سرور جدید نگفته "
+                      "عوض نکن. (می‌توانی MOORY_PUBLIC_IP را در install.env "
+                      "بگذاری و دوباره لینک بسازی.)")
+            print("IP دامنه را فعلاً عوض نکن؛ سرور جدید وقتی آماده شد "
+                  "خودش می‌گوید «حالا IP را عوض کن» و IP دقیق را می‌دهد.")
             print("Everything else is automatic. Only the DNS change "
                   "stays with you; the receiver will tell you when.")
         elif args.command == "serve":
@@ -1675,7 +2064,9 @@ def main(argv: list[str] | None = None) -> int:
             result = receive(layout, args.server, args.token,
                              skip_install=args.skip_install,
                              skip_clone=args.skip_clone,
-                             staged_only=args.staged_only)
+                             staged_only=args.staged_only,
+                             source_ip=args.source_ip,
+                             cert_pin=args.cert_pin)
             if args.staged_only:
                 print("Staged and verified. Old server is still primary.")
         elif args.command == "import":
