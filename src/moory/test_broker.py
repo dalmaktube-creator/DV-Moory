@@ -356,6 +356,7 @@ def copy_snapshot(source: Path, dest: Path) -> dict[str, int]:
     if source.is_symlink() or not source.is_dir():
         raise BrokerError("invalid_snapshot", "staged snapshot is missing")
     dest.mkdir(parents=True, mode=0o711)
+    copied_dirs: list[Path] = []
     files = 0
     total = 0
     skipped = 0
@@ -375,7 +376,10 @@ def copy_snapshot(source: Path, dest: Path) -> dict[str, int]:
                     skipped += 1
                     continue
                 target = dst_dir / entry.name
-                target.mkdir(mode=0o555)
+                # Writable while copying; sealed read-only below, once
+                # every file is in place (root or not, order matters).
+                target.mkdir(mode=0o755)
+                copied_dirs.append(target)
                 stack.append((Path(entry.path), target, relative))
                 continue
             if not entry.is_file(follow_symlinks=False):
@@ -402,7 +406,25 @@ def copy_snapshot(source: Path, dest: Path) -> dict[str, int]:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
             if info.st_mode & 0o111:
                 target.chmod(0o555)
+    for directory in sorted(copied_dirs, key=lambda p: len(p.parts),
+                            reverse=True):
+        directory.chmod(0o555)
+    dest.chmod(0o555)
     return {"files": files, "bytes": total, "skipped_sensitive": skipped}
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a read-only snapshot tree (chmod back on the way down)."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or not path.is_dir():
+        path.parent.chmod(0o755)
+        path.unlink(missing_ok=True)
+        return
+    path.chmod(0o755)
+    for entry in os.scandir(path):
+        _rmtree_force(Path(entry.path))
+    path.rmdir()
 
 
 # --- broker core --------------------------------------------------------------
@@ -565,7 +587,7 @@ class Broker:
                             "invalid_selector",
                             f"selector not in snapshot: {selector}")
             except BrokerError:
-                shutil.rmtree(job_dir, ignore_errors=True)
+                _rmtree_force(job_dir)
                 raise
             job = Job(job_id=job_id, project=project, profile_id=profile_id,
                       selectors=selectors, identity=identity,
@@ -621,7 +643,7 @@ class Broker:
         return self.status(job_id)
 
     def _cleanup_snapshot(self, job: Job) -> None:
-        shutil.rmtree(self.policy.jobs_dir / job.job_id, ignore_errors=True)
+        _rmtree_force(self.policy.jobs_dir / job.job_id)
 
     def _ensure_worker(self) -> None:
         if self._worker is None or not self._worker.is_alive():
@@ -820,7 +842,7 @@ def escape_self_test(policy: Policy, runner: Runner = systemd_runner) -> dict:
             os.chmod(marker, 0o600)
         return report
     finally:
-        shutil.rmtree(probe_dir, ignore_errors=True)
+        _rmtree_force(probe_dir)
 
 
 # --- socket server --------------------------------------------------------------
