@@ -10,6 +10,117 @@ set +a
 ROOT=${MOORY_ROOT:-/srv/moory}
 [[ $ROOT =~ ^/srv/[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ && ! -L $ROOT ]] || { echo "Unsafe Moory root" >&2; exit 1; }
 [[ -d $SOURCE/.git ]] || { echo "Moory source checkout was not found at /opt/moory" >&2; exit 1; }
+
+# Quiet update output: the full log goes to a size-capped file under
+# $ROOT/logs/update (newest 5 files, 5 MiB total, 1 MiB each; older
+# logs are deleted automatically), while the terminal shows only two
+# honest step bars -- Download and Install. Percentages count real,
+# named steps that have finished; they are never estimated from time.
+# Where a step has no measurable progress, a gentle spinner shows it
+# is still running. Non-terminal output gets plain lines, no colour
+# and no animation. If the log helper is missing (partial manual
+# install), fall back to the old verbose output rather than block.
+UPDATE_LOG_HELPER=/usr/local/lib/moory/update-log.py
+[[ -r $UPDATE_LOG_HELPER ]] || UPDATE_LOG_HELPER="$SOURCE/scripts/update-log.py"
+UPDATE_LOG=""
+UPDATE_LOG_PID=""
+UPDATE_CHILD_PID=""
+UPDATE_TTY=0
+[[ -t 1 ]] && UPDATE_TTY=1
+DOWNLOAD_TOTAL=2
+INSTALL_TOTAL=8
+SPINNER_FRAMES='|/-\'
+SPINNER_INDEX=0
+
+if [[ -r $UPDATE_LOG_HELPER ]]; then
+  UPDATE_LOG_DIR="$ROOT/logs/update"
+  install -d -o root -g root -m 700 "$ROOT/logs" "$UPDATE_LOG_DIR"
+  python3 "$UPDATE_LOG_HELPER" prune "$UPDATE_LOG_DIR" || true
+  UPDATE_LOG="$UPDATE_LOG_DIR/update-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+  exec 3>&1 4>&2
+  exec > >(python3 "$UPDATE_LOG_HELPER" cap-write "$UPDATE_LOG") 2>&1
+  UPDATE_LOG_PID=$!
+else
+  exec 3>&1 4>&2
+fi
+early_update_error() {
+  local status=$?
+  trap - ERR INT TERM
+  printf '✘ Update failed before it started (exit %s).\n' "$status" >&4
+  if [[ -n $UPDATE_LOG ]]; then
+    printf 'Full update log: %s\n' "$UPDATE_LOG" >&4
+  fi
+  exit "$status"
+}
+trap early_update_error ERR INT TERM
+
+# Status goes to the real terminal (fd 3) and into the log.
+say() { printf '%s\n' "$*" >&3; printf '%s\n' "$*"; }
+warn_terminal() { printf '%s\n' "$*" >&3; printf '%s\n' "$*"; }
+
+render_bar() {
+  # $1 label, $2 finished steps, $3 total steps, $4 current step name
+  local label=$1 done_steps=$2 total_steps=$3 current=$4
+  local pct=$(( done_steps * 100 / total_steps ))
+  local filled=$(( done_steps * 20 / total_steps )) bar="" i
+  for ((i = 0; i < 20; i++)); do
+    if (( i < filled )); then bar+='█'; else bar+='░'; fi
+  done
+  if (( UPDATE_TTY )); then
+    local frame=${SPINNER_FRAMES:SPINNER_INDEX%4:1}
+    if (( done_steps >= total_steps )); then frame='✔'; fi
+    printf '\r\033[K\033[36m%s\033[0m [%s] %3d%% (%d/%d) %s %s' \
+      "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$frame" "$current" >&3
+  else
+    printf '%s [%s] %d%% (%d/%d) %s\n' \
+      "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$current" >&3
+  fi
+  printf '%s %d%% (%d/%d) %s\n' "$label" "$pct" "$done_steps" "$total_steps" "$current"
+}
+
+finish_bar_line() { (( UPDATE_TTY )) && printf '\n' >&3; return 0; }
+
+# Run one named step quietly: output lands in the capped log, the
+# terminal bar animates gently while it runs (terminal only).
+# Returns the command's exit status; callers fail via fail_update.
+run_step() {
+  local label=$1 done_steps=$2 total_steps=$3 current=$4
+  shift 4
+  render_bar "$label" "$done_steps" "$total_steps" "$current"
+  if (( ! UPDATE_TTY )); then
+    "$@"
+    return $?
+  fi
+  "$@" &
+  UPDATE_CHILD_PID=$!
+  while kill -0 "$UPDATE_CHILD_PID" 2>/dev/null; do
+    SPINNER_INDEX=$((SPINNER_INDEX + 1))
+    render_bar "$label" "$done_steps" "$total_steps" "$current" >/dev/null
+    sleep 0.2
+  done
+  local status=0
+  wait "$UPDATE_CHILD_PID" || status=$?
+  UPDATE_CHILD_PID=""
+  return "$status"
+}
+
+close_update_log() {
+  if [[ -n $UPDATE_LOG_PID ]]; then
+    exec 1>&3 2>&4
+    wait "$UPDATE_LOG_PID" 2>/dev/null || true
+    UPDATE_LOG_PID=""
+    python3 "$UPDATE_LOG_HELPER" prune "$UPDATE_LOG_DIR" || true
+  fi
+}
+
+# Last meaningful log line, shown as the main error on failure.
+last_log_error() {
+  [[ -n $UPDATE_LOG && -r $UPDATE_LOG ]] || return 0
+  grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
+    "$UPDATE_LOG" | grep -Ev '^Update failed:|^Restoring ' \
+    | tail -n 1 | cut -c1-300 || true
+}
+
 # The auth identity/OAuth stores live in state/ and the unit grants it
 # writable; create it before anything can restart the service, so an
 # upgrade from a pre-auth install cannot die on a missing directory.
@@ -49,20 +160,65 @@ rollback() {
   fi
   systemctl restart moory 2>/dev/null || true
 }
-trap rollback ERR
-git -C "$SOURCE" fetch --prune origin
-git -C "$SOURCE" pull --ff-only origin main
-python3 -m venv "$NEXT_VENV"
+fail_update() {
+  local message=$1 status=${2:-1}
+  trap - ERR INT TERM
+  finish_bar_line
+  printf '✘ %s\n' "$message" >&3
+  printf 'Update failed: %s\n' "$message"
+  say "Restoring the previous version..."
+  rollback
+  close_update_log
+  local detail=""
+  detail=$(last_log_error)
+  if [[ -n $detail && $detail != *"$message"* ]]; then
+    printf 'Main error: %s\n' "$detail" >&4
+  fi
+  if [[ -n $UPDATE_LOG ]]; then
+    printf 'Full update log: %s\n' "$UPDATE_LOG" >&4
+  fi
+  exit "$status"
+}
+on_update_error() {
+  local status=$?
+  fail_update "Update step failed (exit $status); previous version restored." "$status"
+}
+on_update_interrupt() {
+  if [[ -n $UPDATE_CHILD_PID ]]; then
+    kill "$UPDATE_CHILD_PID" 2>/dev/null || true
+  fi
+  fail_update "Update interrupted; previous version restored." 130
+}
+trap on_update_error ERR
+trap on_update_interrupt INT TERM
+run_step Download 0 "$DOWNLOAD_TOTAL" "fetching latest Moory" \
+  git -C "$SOURCE" fetch --prune origin \
+  || fail_update "Download failed while fetching the latest Moory." $?
+run_step Download 1 "$DOWNLOAD_TOTAL" "applying download" \
+  git -C "$SOURCE" pull --ff-only origin main \
+  || fail_update "Download failed while applying the latest Moory." $?
+render_bar Download "$DOWNLOAD_TOTAL" "$DOWNLOAD_TOTAL" "download complete"
+finish_bar_line
+run_step Install 0 "$INSTALL_TOTAL" "preparing environment" \
+  python3 -m venv "$NEXT_VENV" \
+  || fail_update "Install failed while preparing the environment." $?
 chmod 755 "$NEXT_VENV"
-"$NEXT_VENV/bin/pip" install -r "$SOURCE/requirements.lock"
-"$NEXT_VENV/bin/python" -m py_compile "$SOURCE"/src/moory/*.py
+run_step Install 1 "$INSTALL_TOTAL" "installing dependencies" \
+  "$NEXT_VENV/bin/pip" install -r "$SOURCE/requirements.lock" \
+  || fail_update "Install failed while installing dependencies." $?
+run_step Install 2 "$INSTALL_TOTAL" "checking new code" \
+  "$NEXT_VENV/bin/python" -m py_compile "$SOURCE"/src/moory/*.py \
+  || fail_update "Install failed: the new code does not compile." $?
 mv "$ROOT/venv" "$PREVIOUS_VENV"
 mv "$NEXT_VENV" "$ROOT/venv"
 VENV_SWAPPED=1
 # Virtualenv console scripts retain the absolute path used when they were
 # created. Invoke pip through the relocated interpreter and force-reinstall
 # packages so generated entry-point shebangs are rewritten for the final path.
-"$ROOT/venv/bin/python" -m pip install --force-reinstall -r "$SOURCE/requirements.lock"
+run_step Install 3 "$INSTALL_TOTAL" "finalising environment" \
+  "$ROOT/venv/bin/python" -m pip install --force-reinstall -r "$SOURCE/requirements.lock" \
+  || fail_update "Install failed while finalising the environment." $?
+render_bar Install 4 "$INSTALL_TOTAL" "installing Moory files"
 # Generic app-module copy (phase 2b): ship every src/moory/*.py and
 # drop stale modules, so the updater can never leave a module behind.
 for stale in "$ROOT"/app/*.py; do
@@ -79,6 +235,7 @@ install -o root -g root -m 755 "$SOURCE/scripts/moory" /usr/local/bin/moory
 install -o root -g root -m 755 "$SOURCE/scripts/moory-setup" /usr/local/bin/moory-setup
 install -o root -g root -m 755 "$SOURCE/scripts/configure-caddy.sh" /usr/local/bin/moory-configure-caddy
 install -o root -g root -m 755 "$SOURCE/scripts/update.sh" /usr/local/lib/moory/update.sh
+install -o root -g root -m 755 "$SOURCE/scripts/update-log.py" /usr/local/lib/moory/update-log.py
 install -o root -g root -m 755 "$SOURCE/scripts/import-quick-repos.py" /usr/local/lib/moory/import-quick-repos.py
 install -o root -g root -m 755 "$SOURCE/scripts/uninstall.sh" /usr/local/lib/moory/uninstall.sh
 install -o root -g root -m 755 "$SOURCE/scripts/healthcheck.sh" /usr/local/lib/moory/healthcheck.sh
@@ -103,7 +260,7 @@ install -o root -g root -m 644 "$SOURCE/systemd/moory-tests.slice" /etc/systemd/
 # (the allocation file itself is never overwritten here).
 if [[ -f /etc/moory/test-resources.json ]]; then
   python3 /usr/local/lib/moory/test_activation.py apply-resources >/dev/null \
-    || echo "Warning: stored test-resource allocation could not be applied to the slice" >&2
+    || warn_terminal "Warning: stored test-resource allocation could not be applied to the slice"
 fi
 "$ROOT/venv/bin/python" -m py_compile "$ROOT"/app/*.py
 # The broker unit is installed but never enabled by an update; if the
@@ -111,6 +268,7 @@ fi
 if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
   systemctl restart moory-test-broker
 fi
+render_bar Install 5 "$INSTALL_TOTAL" "restarting Moory"
 systemctl daemon-reload
 systemctl restart moory
 # Local health always gates the update. Public health additionally gates
@@ -129,6 +287,10 @@ case "${MOORY_HEALTHCHECK_PUBLIC:-}" in
 esac
 HEALTHY=0
 for attempt in {1..10}; do
+  SPINNER_INDEX=$((SPINNER_INDEX + 1))
+  if (( UPDATE_TTY || attempt == 1 )); then
+    render_bar Install 6 "$INSTALL_TOTAL" "health check (attempt $attempt/10)"
+  fi
   if /usr/local/lib/moory/healthcheck.sh && { [[ $PUBLIC_HEALTH -eq 0 ]] || /usr/local/lib/moory/healthcheck.sh --public; }; then
     HEALTHY=1
     break
@@ -136,14 +298,12 @@ for attempt in {1..10}; do
   sleep 3
 done
 if (( HEALTHY != 1 )); then
-  echo "Updated runtime failed end-to-end health checks; restoring the previous runtime" >&2
-  trap - ERR
-  rollback
-  exit 1
+  fail_update "Updated runtime failed end-to-end health checks; restoring the previous runtime" 1
 fi
+render_bar Install 7 "$INSTALL_TOTAL" "finishing up"
 rm -rf "$PREVIOUS_VENV"
 VENV_SWAPPED=0
-rm -rf "$BACKUP"; trap - ERR
+rm -rf "$BACKUP"; trap - ERR INT TERM
 # Record the exact source now running (update tracks main) in install.env
 # and the install manifest, preserving every other install.env key, so a
 # later transfer pins to this commit. Best-effort: the update is already
@@ -182,10 +342,21 @@ record_source_version() {
   chown root:moory "$tmp_manifest"; chmod 640 "$tmp_manifest"
   mv "$tmp_manifest" /etc/moory/install-manifest.json
 }
-record_source_version || echo "WARNING: Moory updated, but recording the source version in the install manifest failed." >&2
+record_source_version || warn_terminal "WARNING: Moory updated, but recording the source version in the install manifest failed."
 if [[ -f /etc/systemd/system/moory-lab-mcp.service ]]; then
   if ! "$SOURCE/scripts/update-lab.sh"; then
-    echo "WARNING: Moory updated, but the lab sidecar update failed. Check its logs and service status; rollback may have been attempted." >&2
+    warn_terminal "WARNING: Moory updated, but the lab sidecar update failed. Check its logs and service status; rollback may have been attempted."
   fi
 fi
-printf '\033[38;5;82m✔ Moory updated successfully.\033[0m\n'
+render_bar Install "$INSTALL_TOTAL" "$INSTALL_TOTAL" "install complete"
+finish_bar_line
+trap - ERR INT TERM
+close_update_log
+if (( UPDATE_TTY )); then
+  printf '\033[38;5;82m✔ Moory updated successfully.\033[0m\n'
+else
+  printf '✔ Moory updated successfully.\n'
+fi
+if [[ -n $UPDATE_LOG ]]; then
+  printf 'Full update log: %s\n' "$UPDATE_LOG"
+fi
