@@ -238,6 +238,7 @@ LOCAL_READ_TOOLS = frozenset({
     "worker_benchmark", "validate_changes", "validate_project", "release_readiness",
     "inspect_ci_failure", "code_outline", "server_diagnostics", "find_symbol",
     "find_references", "repo_map", "review_diff", "affected_tests",
+    "affected_tests_shadow",
 })
 CORE_TOOLS = LOCAL_READ_TOOLS | frozenset({
     "sync_project", "checkout_branch", "create_branch", "discard_local_changes",
@@ -493,7 +494,8 @@ mcp = CompactMCPServer(
         "verify state before retrying. Use review_diff and apply_change_set check_only (syntax) before applying, "
         "and inspect_ci_failure detail=summary for parsed root causes. Use affected_tests to "
         "select Python tests for a diff (reason and confidence per test; uncertainty expands, "
-        "full CI stays the final gate). A dirty tree that must be "
+        "full CI stays the final gate); affected_tests_shadow compares it with full-CI failures "
+        "(escapes) without affecting behavior. A dirty tree that must be "
         "abandoned is recovered with discard_local_changes: preview first (check_only), then execute "
         "with its required_confirmation; untracked files need include_untracked=true. "
         + OPERATION_AUTHORIZATION_GUIDANCE
@@ -1890,7 +1892,7 @@ def moory_capabilities() -> dict:
             "code_outline": "one file structure; Python exact, Kotlin/Java approximate regex",
         },
         "review": "review_diff gives deterministic block/warn findings; apply_change_set check_only also syntax-checks patched .py/.json/.toml without applying. Warnings never block; block findings and syntax errors do.",
-        "affected_tests": "read-only Python test selection for base..head, explicit changed_paths, or working tree vs HEAD; AST import graph union of base/head plus name mapping, string/path references and conftest subtrees; conftest/config/lockfile/workflow/unknown data/dynamic loaders expand, over 70% becomes all; every test has a reason path and confidence, maximum_chars budgets output; full CI remains the final gate",
+        "affected_tests": "read-only Python test selection for base..head, explicit changed_paths, or working tree vs HEAD; AST import graph union of base/head plus name mapping, string/path references and conftest subtrees; conftest/config/lockfile/workflow/unknown data/dynamic loaders expand, over 70% becomes all; every test has a reason path and confidence, maximum_chars budgets output; full CI remains the final gate; affected_tests_shadow records escapes vs full CI without affecting behavior",
         "pagination": "search_tracked_code, worker_context search and list_tracked_files return exact totals plus next_cursor; pass cursor back unchanged. cursor_stale means the tree changed: restart from page one. maximum_chars caps response size; budget_truncated discloses cuts.",
         "errors": "Failures carry error_code, retryable and stage beside the legacy error text. outcome_unknown=true (e.g. git_timeout on a mutation) means verify current state before retrying.",
         "ci": "inspect_ci_failure detail=summary returns up to 3 parsed root causes (pytest/Gradle/Kotlin) with evidence_request offsets; detail=evidence/full keep grouped logs and the full-log cursor.",
@@ -1998,6 +2000,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
              "read_tracked_files", "search_tracked_code", "worker_context",
              "prepare_change_context", "repo_map", "find_symbol",
              "find_references", "code_outline", "review_diff", "affected_tests",
+             "affected_tests_shadow",
              "validate_changes", "validate_project", "worker_benchmark",
              "release_readiness", "inspect_ci_failure", "sync_project",
              "checkout_branch", "create_branch", "discard_local_changes",
@@ -4232,6 +4235,140 @@ def affected_tests(project: ProjectName, base_ref: str = "", head_ref: str = "",
     return _affected_tests_impl(project, base_ref, head_ref,
                                 changed_paths or [], maximum_chars)
 
+def _affected_shadow_report(selection: dict[str, Any],
+                            ci_failed_tests: list[str],
+                            ci_outcome: str = "unknown") -> dict[str, Any]:
+    """Compare a selection with full-CI failures. Pure; no behavior effect.
+
+    An escape is a test full CI failed that the selector did not pick: the
+    one outcome shadow mode exists to catch. Anything that makes the
+    comparison unreliable (unknown CI outcome, a failure with no named
+    tests, a budget-truncated selection) is inconclusive, never a pass.
+    """
+    selected = {item["path"] for item in selection.get("selected_tests", [])}
+    failed = sorted({p for p in ci_failed_tests if _affected_is_test_path(p)})
+    invalid_failed = sorted({p for p in ci_failed_tests
+                             if not _affected_is_test_path(p)})
+    escapes = [p for p in failed if p not in selected]
+    caught = [p for p in failed if p in selected]
+    truncated = bool(selection.get("truncated") or selection.get("omitted_selected"))
+    if ci_outcome not in {"success", "failure"}:
+        verdict = "inconclusive_ci_outcome_unknown"
+    elif escapes:
+        verdict = "escape_detected"
+    elif ci_outcome == "failure" and not failed:
+        verdict = "inconclusive_no_failed_tests_reported"
+    elif truncated:
+        verdict = "inconclusive_selection_truncated"
+    else:
+        verdict = "no_escape"
+    changed = selection.get("changed_paths", [])
+    return {
+        "ok": True, "shadow": True, "affects_behavior": False,
+        "ci_outcome": ci_outcome, "verdict": verdict,
+        "total_tests": selection.get("total_tests", 0),
+        "selected_count": selection.get("selected_count", len(selected)),
+        "all_tests_selected": bool(selection.get("all_tests_selected")),
+        "selection_ratio": selection.get("selection_ratio", 0.0),
+        "selection_truncated": truncated,
+        "ci_failed_tests": failed, "invalid_failed_entries": invalid_failed,
+        "caught_failures": caught, "escapes": escapes,
+        "escape_count": len(escapes),
+        "escape_rate": round(len(escapes) / len(failed), 4) if failed else 0.0,
+        "selected_not_failed_count": len(selected - set(failed)),
+        "suggested_rules": [{
+            "test": escape, "changed_paths": changed,
+            "suggestion": "Treat as a selector bug until explained: find the "
+                          "missing dependency (dynamic load, fixture, data "
+                          "file, plugin) and add a conservative rule or "
+                          "explicit mapping, then re-run shadow.",
+        } for escape in escapes],
+        "criterion": "Trust requires zero unexplained escapes over the "
+                     "shadow period; one report cannot prove it. Full CI "
+                     "remains the final gate throughout.",
+    }
+
+
+def _affected_shadow_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate shadow reports over a period (escape measurement)."""
+    reports = [r for r in records if isinstance(r, dict)]
+    failed = sum(len(r.get("ci_failed_tests", [])) if isinstance(
+        r.get("ci_failed_tests"), list) else int(r.get("failed_count", 0) or 0)
+        for r in reports)
+    escapes = sum(int(r.get("escape_count", 0) or 0) for r in reports)
+    inconclusive = sum(1 for r in reports
+                       if str(r.get("verdict", "")).startswith("inconclusive"))
+    ratios = [float(r["selection_ratio"]) for r in reports
+              if isinstance(r.get("selection_ratio"), (int, float))]
+    return {
+        "reports": len(reports), "ci_failed_tests": failed,
+        "escape_count": escapes,
+        "escape_rate": round(escapes / failed, 4) if failed else 0.0,
+        "inconclusive_reports": inconclusive,
+        "mean_selection_ratio": round(sum(ratios) / len(ratios), 4) if ratios else 0.0,
+        "zero_unexplained_escapes": escapes == 0 and inconclusive == 0
+        and len(reports) > 0,
+    }
+
+
+@mcp.tool()
+def affected_tests_shadow(project: ProjectName, base_ref: str = "",
+                          head_ref: str = "",
+                          changed_paths: list[str] | None = None,
+                          ci_failed_tests: list[str] | None = None,
+                          ci_outcome: Literal["success", "failure",
+                                              "unknown"] = "unknown",
+                          ci_run_id: int = 0,
+                          prior_records: list[dict[str, Any]] | None = None,
+                          maximum_chars: int = 20_000) -> dict:
+    """Shadow-compare affected_tests against a completed full-CI run.
+
+    Same selection inputs as affected_tests, plus the test files full CI
+    failed (ci_failed_tests) and its outcome. Reports escapes (failed but
+    not selected), caught failures, selection ratio and a suggested rule
+    per escape; prior_records (earlier reports) add a period summary with
+    the aggregate escape rate. The comparison is recorded in the audit log
+    (counts only). It changes nothing: selection, CI and merge behavior are
+    unaffected, and full CI remains the final gate."""
+    failed = ci_failed_tests or []
+    priors = prior_records or []
+    if ci_outcome not in {"success", "failure", "unknown"} \
+            or len(failed) > 500 or len(priors) > 200 or ci_run_id < 0 \
+            or any(not p or len(p) > 500 or Path(p).is_absolute()
+                   or ".." in Path(p).parts or "\x00" in p for p in failed):
+        return _err("invalid_argument", "Invalid shadow comparison inputs")
+    selection = _affected_tests_impl(project, base_ref, head_ref,
+                                     changed_paths or [], 60_000)
+    if not selection.get("ok"):
+        return selection
+    report = _affected_shadow_report(selection, failed, ci_outcome)
+    report.update({
+        "project": project, "mode": selection.get("mode"),
+        "ci_run_id": ci_run_id or None,
+        "changed_paths": selection.get("changed_paths", []),
+        "expansions": selection.get("expansions", []),
+        "selected_tests": [item["path"]
+                           for item in selection.get("selected_tests", [])],
+    })
+    if priors:
+        report["period_summary"] = _affected_shadow_summary([*priors, report])
+    report["recorded"] = audit(
+        "affected_tests_shadow", project, report["escape_count"] == 0,
+        f"run={ci_run_id} outcome={ci_outcome} "
+        f"selected={report['selected_count']}/{report['total_tests']} "
+        f"failed={len(report['ci_failed_tests'])} "
+        f"escapes={report['escape_count']} verdict={report['verdict']}")
+    budget = max(1_000, min(maximum_chars or 20_000, 60_000))
+    report["maximum_chars"] = budget
+    report["truncated"] = False
+    report["omitted_selected"] = 0
+    while len(json.dumps(report, ensure_ascii=False)) + 40 > budget \
+            and len(report["selected_tests"]) > 1:
+        report["selected_tests"].pop()
+        report["omitted_selected"] += 1
+        report["truncated"] = True
+    report["returned_chars"] = len(json.dumps(report, ensure_ascii=False))
+    return report
 
 
 # --- Phase 1b: diff review + patched-syntax check + CI root causes -----------
