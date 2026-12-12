@@ -1,0 +1,43 @@
+[Unit]
+Description=Moory sandboxed test-execution broker (phase 2b, disabled by default)
+After=network.target
+# Installed by install/update but deliberately NOT enabled there.
+# Enable only via the operator flow after escape self-tests pass.
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/python3 /usr/local/lib/moory/test-broker.py --config /etc/moory/test-execution.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+RuntimeDirectory=moory-test-broker
+RuntimeDirectoryMode=0750
+StateDirectory=moory-test-broker moory-test-jobs
+StateDirectoryMode=0700
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/moory-test-broker /var/lib/moory-test-jobs
+MemoryMax=256M
+CPUQuota=25%
+TasksMax=32
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

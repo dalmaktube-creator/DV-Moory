@@ -1,0 +1,13 @@
+[Unit]
+Description=Moory sandboxed test jobs (aggregate caps, phase 2b)
+Before=slices.target
+
+[Slice]
+# One job at a time on the 2-core server: aggregate caps match the
+# per-profile hard caps, so even a broker bug cannot exceed them.
+MemoryMax=1G
+MemorySwapMax=0
+CPUQuota=100%
+CPUWeight=10
+IOWeight=10
+TasksMax=256

@@ -330,11 +330,14 @@ install -d -o moory -g moory -m 700 "$ROOT/.ssh"
 python3 -m venv "$ROOT/venv"
 "$ROOT/venv/bin/pip" install --upgrade pip
 "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock"
-install -o moory -g moory -m 640 "$SOURCE_DIR/src/moory/server.py" "$ROOT/app/server.py"
-install -o moory -g moory -m 640 "$SOURCE_DIR/src/moory/identity.py" "$ROOT/app/identity.py"
-install -o moory -g moory -m 640 "$SOURCE_DIR/src/moory/oauth.py" "$ROOT/app/oauth.py"
-install -o moory -g moory -m 640 "$SOURCE_DIR/src/moory/test_profiles.py" "$ROOT/app/test_profiles.py"
-"$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py"
+# Generic app-module copy (phase 2b): every src/moory/*.py ships, so a
+# new module can never be silently left behind by the installer.
+for module in "$SOURCE_DIR"/src/moory/*.py; do
+  name=$(basename "$module")
+  [[ $name =~ ^(__init__|[a-z][a-z0-9_]*)\.py$ && ! -L $module ]] || { echo "Unsafe app module: $module" >&2; exit 1; }
+  install -o moory -g moory -m 640 "$module" "$ROOT/app/$name"
+done
+"$ROOT/venv/bin/python" -m py_compile "$ROOT"/app/*.py
 
 [[ -f "$ROOT/config/projects.json" ]] || printf '{}\n' > "$ROOT/config/projects.json"
 chown root:moory "$ROOT/config/projects.json"; chmod 640 "$ROOT/config/projects.json"
@@ -353,13 +356,26 @@ install -o root -g root -m 755 "$SOURCE_DIR/scripts/migrate-caddy-auth.sh" /usr/
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/fetch.sh" /usr/local/lib/moory/fetch.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/restore.sh" /usr/local/lib/moory/restore.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/transfer.py" /usr/local/lib/moory/transfer.py
+# Root-owned test broker (phase 2b): the broker and its schema module
+# must not be writable by the moory user, or the sandbox boundary falls.
+install -o root -g root -m 755 "$SOURCE_DIR/src/moory/test_broker.py" /usr/local/lib/moory/test-broker.py
+install -o root -g root -m 644 "$SOURCE_DIR/src/moory/test_profiles.py" /usr/local/lib/moory/test_profiles.py
+# Execution policy defaults to disabled and is never overwritten.
+if [[ ! -f /etc/moory/test-execution.json ]]; then
+  printf '{\n  "enabled": false,\n  "root": "%s"\n}\n' "$ROOT" > /etc/moory/test-execution.json
+  chown root:moory /etc/moory/test-execution.json; chmod 640 /etc/moory/test-execution.json
+fi
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/moory-setup" /usr/local/bin/moory-setup
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/configure-caddy.sh" /usr/local/bin/moory-configure-caddy
 sed "s|@MOORY_ROOT@|$ROOT|g" "$SOURCE_DIR/systemd/moory.service" > /etc/systemd/system/moory.service
 chmod 644 /etc/systemd/system/moory.service
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.service" /etc/systemd/system/moory-fetch.service
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.timer" /etc/systemd/system/moory-fetch.timer
+install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service
+install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-tests.slice" /etc/systemd/system/moory-tests.slice
 systemctl daemon-reload
+# Deliberately not enabled: test execution stays off until the operator
+# runs the escape self-test and enables it explicitly (phase 2b).
 
 if [[ $UNATTENDED -eq 1 ]]; then
   MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" \

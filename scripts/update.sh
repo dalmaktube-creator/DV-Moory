@@ -19,10 +19,9 @@ NEXT_VENV=$(mktemp -d "$ROOT/.venv-next.XXXXXX")
 PREVIOUS_VENV="$ROOT/.venv-previous"
 VENV_SWAPPED=0
 rm -rf "$PREVIOUS_VENV"
-cp -a "$ROOT/app/server.py" "$BACKUP/server.py"
-cp -a "$ROOT/app/identity.py" "$BACKUP/identity.py" 2>/dev/null || true
-cp -a "$ROOT/app/oauth.py" "$BACKUP/oauth.py" 2>/dev/null || true
-cp -a "$ROOT/app/test_profiles.py" "$BACKUP/test_profiles.py" 2>/dev/null || true
+cp -a "$ROOT/app" "$BACKUP/app"
+cp -a /etc/systemd/system/moory-test-broker.service "$BACKUP/moory-test-broker.service" 2>/dev/null || true
+cp -a /etc/systemd/system/moory-tests.slice "$BACKUP/moory-tests.slice" 2>/dev/null || true
 cp -a /usr/local/bin/moory "$BACKUP/moory"
 cp -a /usr/local/bin/moory-setup "$BACKUP/moory-setup"
 cp -a /usr/local/bin/moory-configure-caddy "$BACKUP/moory-configure-caddy"
@@ -34,15 +33,20 @@ rollback() {
     rm -rf "$ROOT/venv"
     mv "$PREVIOUS_VENV" "$ROOT/venv"
   fi
-  cp -a "$BACKUP/server.py" "$ROOT/app/server.py"
-  cp -a "$BACKUP/identity.py" "$ROOT/app/identity.py" 2>/dev/null || true
-  cp -a "$BACKUP/oauth.py" "$ROOT/app/oauth.py" 2>/dev/null || true
-  cp -a "$BACKUP/test_profiles.py" "$ROOT/app/test_profiles.py" 2>/dev/null || rm -f "$ROOT/app/test_profiles.py"
+  # Restore the whole app directory so modules added by the failed
+  # update do not linger beside the rolled-back server.
+  rm -f "$ROOT"/app/*.py
+  cp -a "$BACKUP/app/." "$ROOT/app/"
+  cp -a "$BACKUP/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service 2>/dev/null || rm -f /etc/systemd/system/moory-test-broker.service
+  cp -a "$BACKUP/moory-tests.slice" /etc/systemd/system/moory-tests.slice 2>/dev/null || rm -f /etc/systemd/system/moory-tests.slice
   cp -a "$BACKUP/moory" "$BACKUP/moory-setup" "$BACKUP/moory-configure-caddy" /usr/local/bin/
   rm -rf /usr/local/lib/moory
   cp -a "$BACKUP/lib-moory" /usr/local/lib/moory
   cp -a "$BACKUP/moory.service" /etc/systemd/system/moory.service
   systemctl daemon-reload
+  if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
+    systemctl restart moory-test-broker 2>/dev/null || true
+  fi
   systemctl restart moory 2>/dev/null || true
 }
 trap rollback ERR
@@ -51,7 +55,7 @@ git -C "$SOURCE" pull --ff-only origin main
 python3 -m venv "$NEXT_VENV"
 chmod 755 "$NEXT_VENV"
 "$NEXT_VENV/bin/pip" install -r "$SOURCE/requirements.lock"
-"$NEXT_VENV/bin/python" -m py_compile "$SOURCE/src/moory/server.py"
+"$NEXT_VENV/bin/python" -m py_compile "$SOURCE"/src/moory/*.py
 mv "$ROOT/venv" "$PREVIOUS_VENV"
 mv "$NEXT_VENV" "$ROOT/venv"
 VENV_SWAPPED=1
@@ -59,10 +63,17 @@ VENV_SWAPPED=1
 # created. Invoke pip through the relocated interpreter and force-reinstall
 # packages so generated entry-point shebangs are rewritten for the final path.
 "$ROOT/venv/bin/python" -m pip install --force-reinstall -r "$SOURCE/requirements.lock"
-install -o moory -g moory -m 640 "$SOURCE/src/moory/server.py" "$ROOT/app/server.py"
-install -o moory -g moory -m 640 "$SOURCE/src/moory/identity.py" "$ROOT/app/identity.py"
-install -o moory -g moory -m 640 "$SOURCE/src/moory/oauth.py" "$ROOT/app/oauth.py"
-install -o moory -g moory -m 640 "$SOURCE/src/moory/test_profiles.py" "$ROOT/app/test_profiles.py"
+# Generic app-module copy (phase 2b): ship every src/moory/*.py and
+# drop stale modules, so the updater can never leave a module behind.
+for stale in "$ROOT"/app/*.py; do
+  [[ -e $stale ]] || continue
+  [[ -f $SOURCE/src/moory/$(basename "$stale") ]] || rm -f "$stale"
+done
+for module in "$SOURCE"/src/moory/*.py; do
+  name=$(basename "$module")
+  [[ $name =~ ^(__init__|[a-z][a-z0-9_]*)\.py$ && ! -L $module ]] || { echo "Unsafe app module: $module" >&2; exit 1; }
+  install -o moory -g moory -m 640 "$module" "$ROOT/app/$name"
+done
 install -d -o moory -g moory -m 750 "$ROOT/state"
 install -o root -g root -m 755 "$SOURCE/scripts/moory" /usr/local/bin/moory
 install -o root -g root -m 755 "$SOURCE/scripts/moory-setup" /usr/local/bin/moory-setup
@@ -75,11 +86,24 @@ install -o root -g root -m 755 "$SOURCE/scripts/migrate-caddy-auth.sh" /usr/loca
 install -o root -g root -m 755 "$SOURCE/scripts/fetch.sh" /usr/local/lib/moory/fetch.sh
 install -o root -g root -m 755 "$SOURCE/scripts/restore.sh" /usr/local/lib/moory/restore.sh
 install -o root -g root -m 755 "$SOURCE/scripts/transfer.py" /usr/local/lib/moory/transfer.py
+install -o root -g root -m 755 "$SOURCE/src/moory/test_broker.py" /usr/local/lib/moory/test-broker.py
+install -o root -g root -m 644 "$SOURCE/src/moory/test_profiles.py" /usr/local/lib/moory/test_profiles.py
+if [[ ! -f /etc/moory/test-execution.json ]]; then
+  printf '{\n  "enabled": false,\n  "root": "%s"\n}\n' "$ROOT" > /etc/moory/test-execution.json
+  chown root:moory /etc/moory/test-execution.json; chmod 640 /etc/moory/test-execution.json
+fi
 sed "s|@MOORY_ROOT@|$ROOT|g" "$SOURCE/systemd/moory.service" > /etc/systemd/system/moory.service
 chmod 644 /etc/systemd/system/moory.service
 install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.service" /etc/systemd/system/moory-fetch.service
 install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.timer" /etc/systemd/system/moory-fetch.timer
-"$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py"
+install -o root -g root -m 644 "$SOURCE/systemd/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service
+install -o root -g root -m 644 "$SOURCE/systemd/moory-tests.slice" /etc/systemd/system/moory-tests.slice
+"$ROOT/venv/bin/python" -m py_compile "$ROOT"/app/*.py
+# The broker unit is installed but never enabled by an update; if the
+# operator had enabled it, restart it on the new code, else leave it off.
+if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
+  systemctl restart moory-test-broker
+fi
 systemctl daemon-reload
 systemctl restart moory
 # Local health always gates the update. Public health additionally gates
