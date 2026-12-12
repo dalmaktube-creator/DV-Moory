@@ -936,8 +936,9 @@ def check_session(layout: Layout, token: str, recipient: str | None = None) -> d
 # public IP and verifies a one-time nonce, so a closed provider
 # firewall/security group is caught here, not after the DNS change.
 DEST_PREFLIGHT_PY = r'''
-import email.utils, json, os, platform, secrets, shutil, socket, subprocess
-import sys, threading, time, urllib.error, urllib.request
+import email.utils, hashlib, http.client, json, os, platform, secrets
+import shutil, socket, ssl, subprocess, sys, threading, time
+import urllib.error, urllib.parse, urllib.request
 
 FAILURES = []
 def ok(msg): print("  ✓ " + msg, flush=True)
@@ -1006,8 +1007,51 @@ def clock_skew_seconds(date_header, now):
         return None
     return abs(dt.timestamp() - now)
 
-def https_reachable(url, timeout=10):
+def pinned_request(server, path, method="GET", body=None, timeout=25):
+    """HTTPS to the source IP with SNI/hostname check for the domain
+    and the certificate fingerprint pinned in the bootstrap command.
+    DNS is never consulted, so an early DNS move cannot break this;
+    the token is only sent after the pin matches.  Returns
+    (status, headers, body_bytes)."""
+    source_ip = os.environ.get("MOORY_SOURCE_IP", "")
+    cert_pin = os.environ.get("MOORY_CERT_PIN", "")
+    parsed = urllib.parse.urlsplit(server)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    ctx = ssl.create_default_context()
+    raw = socket.create_connection((source_ip, port), timeout=timeout)
+    try:
+        tls = ctx.wrap_socket(raw, server_hostname=host)
+    except Exception:
+        raw.close(); raise
+    der = tls.getpeercert(binary_form=True) or b""
+    if cert_pin and hashlib.sha256(der).hexdigest() != cert_pin:
+        tls.close()
+        raise ssl.SSLError("source certificate pin mismatch; "
+                           "create a fresh transfer link")
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                       context=ctx)
+    conn.sock = tls
+    try:
+        headers = {"User-Agent": "moory-transfer-preflight",
+                   "Host": host if port == 443 else f"{host}:{port}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.headers, resp.read()
+    finally:
+        conn.close()
+
+def https_reachable(url, timeout=10, pinned=False):
     """(reachable, date_header, error). Any HTTP status proves reachability."""
+    if pinned and os.environ.get("MOORY_SOURCE_IP"):
+        try:
+            status, headers, _ = pinned_request(url, "/", method="HEAD",
+                                                timeout=timeout)
+            return True, headers.get("Date"), ""
+        except Exception as exc:
+            return False, None, f"{type(exc).__name__}: {exc}"
     req = urllib.request.Request(url, method="HEAD",
                                  headers={"User-Agent": "moory-transfer-preflight"})
     try:
@@ -1046,11 +1090,17 @@ def external_port_probe(server, token, port, timeout=25):
     try:
         body = json.dumps({"token": token, "port": port,
                            "nonce": nonce}).encode()
-        req = urllib.request.Request(
-            server.rstrip("/") + "/moory-transfer/port-check", data=body,
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            result = json.loads(resp.read() or b"{}")
+        if os.environ.get("MOORY_SOURCE_IP"):
+            _, _, data = pinned_request(server, "/moory-transfer/port-check",
+                                        method="POST", body=body,
+                                        timeout=timeout)
+            result = json.loads(data or b"{}")
+        else:
+            req = urllib.request.Request(
+                server.rstrip("/") + "/moory-transfer/port-check", data=body,
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                result = json.loads(resp.read() or b"{}")
         return bool(result.get("ok")), ""
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
@@ -1133,7 +1183,7 @@ def main(argv):
             if allowed is False:
                 bad(f"فایروال iptables ورودی را بسته و برای پورت {port} "
                     "اجازه ندارد؛ آن را باز کن")
-    reachable, date_header, err = https_reachable(server + "/")
+    reachable, date_header, err = https_reachable(server + "/", pinned=True)
     if reachable:
         ok("به سرور فعلی موری دسترسی اینترنتی هست")
     else:
