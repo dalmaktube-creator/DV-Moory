@@ -7,13 +7,21 @@ umask 022
 DOMAIN=${1:-}
 [[ $DOMAIN =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $DOMAIN == *.* && $DOMAIN != *..* && ${#DOMAIN} -le 253 ]] || { echo 'Provide a valid lab domain.' >&2; exit 2; }
 SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-for path in /opt/moory-lab /etc/moory-lab /var/lib/moory-lab /etc/systemd/system/moory-lab-mcp.service /etc/systemd/system/moory-lab-gateway.service; do
-  [[ ! -e $path && ! -L $path ]] || { echo "Refusing to overwrite existing $path" >&2; exit 1; }
-done
-for user in moory-lab-api moory-lab-gw; do
-  if id "$user" >/dev/null 2>&1; then echo "Account $user already exists; stop and inspect it." >&2; exit 1; fi
-done
-if getent group moory-lab >/dev/null; then echo 'Group moory-lab already exists; stop and inspect it.' >&2; exit 1; fi
+# Transfer mode: tokens/queue were restored from the old server inside
+# the encrypted bundle; preserve them so worker/API connections survive.
+PRESERVE=${MOORY_LAB_PRESERVE:-0}
+if [[ $PRESERVE == 1 ]]; then
+  [[ -f /etc/moory-lab/api.token && -f /etc/moory-lab/worker.key ]] || { echo 'Preserve mode requires restored lab tokens.' >&2; exit 1; }
+  [[ ! -e /opt/moory-lab ]] || { echo 'Refusing to overwrite existing /opt/moory-lab' >&2; exit 1; }
+else
+  for path in /opt/moory-lab /etc/moory-lab /var/lib/moory-lab /etc/systemd/system/moory-lab-mcp.service /etc/systemd/system/moory-lab-gateway.service; do
+    [[ ! -e $path && ! -L $path ]] || { echo "Refusing to overwrite existing $path" >&2; exit 1; }
+  done
+  for user in moory-lab-api moory-lab-gw; do
+    if id "$user" >/dev/null 2>&1; then echo "Account $user already exists; stop and inspect it." >&2; exit 1; fi
+  done
+  if getent group moory-lab >/dev/null; then echo 'Group moory-lab already exists; stop and inspect it.' >&2; exit 1; fi
+fi
 for port in 8790 8791; do
   if ss -lntH "sport = :$port" | grep -q .; then echo "Port $port is already in use." >&2; exit 1; fi
 done
@@ -31,11 +39,12 @@ python3 -m venv "$STAGE/venv"
 "$STAGE/venv/bin/python" -m pip install -r "$SOURCE/requirements.lock"
 "$STAGE/venv/bin/python" -m py_compile "$STAGE/app/moory/"*.py
 # No system state is touched until dependencies and syntax checks succeed.
-groupadd --system moory-lab
-useradd --system --no-create-home --shell /usr/sbin/nologin --gid moory-lab moory-lab-api
-useradd --system --no-create-home --shell /usr/sbin/nologin --gid moory-lab moory-lab-gw
+getent group moory-lab >/dev/null || groupadd --system moory-lab
+id moory-lab-api >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --gid moory-lab moory-lab-api
+id moory-lab-gw >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --gid moory-lab moory-lab-gw
 install -d -o root -g moory-lab -m 2770 /var/lib/moory-lab
 install -d -o root -g root -m 700 /etc/moory-lab
+if [[ $PRESERVE != 1 ]]; then
 python3 - <<'PY'
 import os, secrets
 from pathlib import Path
@@ -43,6 +52,7 @@ for name, value in [('api.token', secrets.token_urlsafe(32)), ('worker.key', sec
     fd=os.open('/etc/moory-lab/'+name, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
     with os.fdopen(fd,'w') as f: f.write(value+'\n')
 PY
+fi
 mv -- "$STAGE" /opt/moory-lab; STAGE=''
 sed "s/@LAB_DOMAIN@/$DOMAIN/g" "$SOURCE/systemd/lab/moory-lab-mcp.service" > /etc/systemd/system/moory-lab-mcp.service
 install -m 644 "$SOURCE/systemd/lab/moory-lab-gateway.service" /etc/systemd/system/moory-lab-gateway.service
