@@ -73,6 +73,19 @@ printf 'Caddy autostart: '
 if [[ $CADDY_EXPECTED -eq 1 ]]; then systemctl is-enabled caddy || true; else echo "not expected"; fi
 printf 'MCP listener on port %s: ' "$PORT"; ss -lnt 2>/dev/null | grep -q "127.0.0.1:${PORT}" && echo listening || echo unavailable
 printf 'Projects registry: '; test -r "$ROOT/config/projects.json" && echo readable || echo unavailable
+# Test execution (phase 2b) is off by default; only an enabled policy
+# makes broker health a gate, so a disabled broker never fails updates.
+printf 'Test execution: '
+if grep -q '"enabled": true' /etc/moory/test-execution.json 2>/dev/null; then
+  if systemctl is-active --quiet moory-test-broker && test -S /run/moory-test-broker/broker.sock; then
+    echo enabled
+  else
+    echo "enabled but broker unavailable"
+    fail "test broker is enabled but not active"
+  fi
+else
+  echo disabled
+fi
 printf 'GitHub authentication: '; test -r "$ROOT/config/github-auth.env" && echo configured || echo unavailable
 if "$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py" 2>/dev/null; then
   echo 'Python source: valid'
