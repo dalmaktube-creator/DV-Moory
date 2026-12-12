@@ -114,6 +114,31 @@ class UpdateScriptTests(unittest.TestCase):
         self.assertIn('run_step Install 1 "$INSTALL_TOTAL"', UPDATE)
         self.assertIn("health check (attempt $attempt/10)", UPDATE)
 
+    def test_logs_dir_stays_owned_by_moory(self):
+        # Regression: the updater once created $ROOT/logs as
+        # root:root 700, so the service could no longer write
+        # logs/audit.jsonl, the health check failed all 10 attempts
+        # and every update rolled back. Only logs/update is root-only.
+        self.assertIn(
+            'install -d -o moory -g moory -m 750 "$ROOT/logs"', UPDATE)
+        self.assertIn(
+            'install -d -o root -g root -m 700 "$UPDATE_LOG_DIR"', UPDATE)
+        self.assertNotIn('-o root -g root -m 700 "$ROOT/logs"', UPDATE)
+
+    def test_minimal_line_bar_style(self):
+        # Thin ━/─ line without brackets; mint Download, orange
+        # Install; status grey while running, green only on complete.
+        self.assertIn("bar+='━'", UPDATE)
+        self.assertIn("bar+='─'", UPDATE)
+        self.assertNotIn("bar+='█'", UPDATE)
+        self.assertNotIn("bar+='░'", UPDATE)
+        self.assertIn("colour='52;211;153'", UPDATE)
+        self.assertIn("colour='251;146;60'", UPDATE)
+        self.assertIn("status_colour='170;175;185'", UPDATE)
+        self.assertIn("status_colour='74;222;128'", UPDATE)
+        self.assertIn('"download complete"', UPDATE)
+        self.assertIn('"install complete"', UPDATE)
+
     def test_animation_only_on_terminal(self):
         self.assertIn("[[ -t 1 ]] && UPDATE_TTY=1", UPDATE)
         self.assertIn("if (( UPDATE_TTY ))", UPDATE)
