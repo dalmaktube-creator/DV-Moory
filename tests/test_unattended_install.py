@@ -158,10 +158,9 @@ class Sandbox:
         # module never breaks this fixture (phase 2b generic copy).
         for module in (ROOT / 'src/moory').glob('*.py'):
             (source / 'src/moory' / module.name).write_text('# fixture\n')
-        for name in ('moory.service', 'moory-fetch.service',
-                     'moory-fetch.timer'):
-            (source / 'systemd' / name).write_text(
-                (ROOT / 'systemd' / name).read_text())
+        for unit in (ROOT / 'systemd').iterdir():
+            if unit.is_file():
+                (source / 'systemd' / unit.name).write_text(unit.read_text())
         (source / 'requirements.lock').write_text('# fixture\n')
         head = None
         if git_commit:

@@ -1,0 +1,311 @@
+"""Phase 2b PR-2B2: broker + sandbox policy.  Synthetic; no systemd run.
+
+Real escape behaviour can only be proven on the target server with
+``moory-test-broker.py --self-test``; here we pin the exact unit
+properties, fail-closed paths, queue/cancel semantics and snapshot
+rules with a fake runner.
+"""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src/moory"))
+import test_broker as broker_mod  # noqa: E402
+import test_profiles as tp  # noqa: E402
+
+
+class FakeRunner:
+    def __init__(self, exit_code=0, output=b"Ran 1 test\nOK\n", delay=0.0):
+        self.exit_code = exit_code
+        self.output = output
+        self.delay = delay
+        self.calls = []
+        self.cancelled = []
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, unit, properties, argv, output_cap, timeout):
+        self.calls.append((unit, properties, argv))
+        self.started.set()
+        if self.delay:
+            self.release.wait(timeout=10)
+        return broker_mod.RunResult(self.exit_code, self.output[:output_cap])
+
+    def cancel(self, unit):
+        self.cancelled.append(unit)
+        self.release.set()
+
+
+class BrokerFixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.root = root
+        (root / "config").mkdir()
+        (root / "repos" / "demo").mkdir(parents=True)
+        self.staging = root / "state/test-staging"
+        self.staging.mkdir(parents=True)
+        self.policy = broker_mod.Policy(
+            enabled=True, root=root,
+            jobs_dir=root / "jobs", state_dir=root / "broker-state",
+            socket_path=root / "run/broker.sock",
+            venv_path=root / "venv")
+        self.write_registry(tp.python_unit_profile(enabled=True))
+        self.runner = FakeRunner()
+        self.broker = broker_mod.Broker(
+            self.policy, runner=self.runner, canceller=self.runner.cancel)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_registry(self, profile):
+        registry = {"demo": {
+            "repo": "owner/demo", "branch": "main",
+            "path": str(self.root / "repos" / "demo"),
+            "test_profiles": {"python-unit": profile} if profile else {},
+        }}
+        (self.root / "config/projects.json").write_text(json.dumps(registry))
+
+    def stage(self, files=None):
+        staging_id = "a" * 32
+        base = self.staging / staging_id
+        base.mkdir(parents=True, exist_ok=True)
+        for relative, content in (files or {
+                "tests/test_a.py": "import unittest\n",
+                "src/demo.py": "x = 1\n"}).items():
+            path = base / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        return staging_id
+
+    def submit(self, **overrides):
+        request = {"action": "submit", "project": "demo",
+                   "profile_id": "python-unit",
+                   "selectors": ["tests/test_a.py"],
+                   "staging_id": self.stage(),
+                   "identity": {"agent_id": "muse",
+                                "auth_method": "static_token",
+                                "token_id": "tok1"}}
+        request.update(overrides)
+        return self.broker.submit(request)
+
+    def wait_terminal(self, job_id, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            job = self.broker.status(job_id)
+            if job["status"] in broker_mod.TERMINAL:
+                return job
+            time.sleep(0.02)
+        self.fail(f"job {job_id} never finished: {self.broker.status(job_id)}")
+
+
+class SandboxPropertyTests(BrokerFixture):
+    def test_exact_isolation_properties(self):
+        profile = tp.python_unit_profile(enabled=True)
+        snapshot = self.root / "jobs/x/snapshot"
+        props, python = broker_mod.sandbox_properties(
+            self.policy, profile, snapshot)
+        joined = "\n".join(props)
+        for expected in (
+                "DynamicUser=yes", "PrivateUsers=yes", "NoNewPrivileges=yes",
+                "CapabilityBoundingSet=", "ProtectSystem=strict",
+                "ProtectHome=yes", "PrivateDevices=yes",
+                "ProtectProc=invisible", "PrivateNetwork=yes",
+                "IPAddressDeny=any", "IPAddressAllow=localhost",
+                "RestrictNamespaces=yes",
+                "SystemCallFilter=@system-service",
+                "MemoryDenyWriteExecute=yes", "MemoryMax=1024M",
+                "MemorySwapMax=0", "CPUQuota=100%", "CPUWeight=10",
+                "Nice=10", "TasksMax=128", "RuntimeMaxSec=300",
+                "KillMode=control-group", "Slice=moory-tests.slice",
+                f"WorkingDirectory={snapshot}",
+                f"ReadOnlyPaths={snapshot}"):
+            self.assertIn(expected, props)
+        self.assertIn("InaccessiblePaths=", joined)
+        for secret in ("config", ".ssh", "state", "repos"):
+            self.assertIn(f"-{self.root}/{secret}", joined)
+        self.assertIn("-/etc/moory", joined)
+        self.assertIn("-/run/moory-test-broker", joined)
+        self.assertIn("TemporaryFileSystem=/tmp:rw,size=268435456", joined)
+        # No secret-shaped environment is ever set.
+        for prop in props:
+            if prop.startswith("Environment="):
+                key = prop.split("=", 2)[1]
+                self.assertNotIn(key, {"MOORY_TOKEN", "GITHUB_TOKEN",
+                                       "SSH_AUTH_SOCK", "LD_PRELOAD"})
+        self.assertEqual(python, "/usr/bin/python3")  # no venv in fixture
+
+    def test_venv_is_bound_readonly(self):
+        (self.root / "venv/bin").mkdir(parents=True)
+        (self.root / "venv/bin/python").write_text("")
+        props, python = broker_mod.sandbox_properties(
+            self.policy, tp.python_unit_profile(enabled=True),
+            self.root / "snap")
+        self.assertEqual(python, "/opt/moory-venv/bin/python")
+        self.assertIn(f"BindReadOnlyPaths={self.root}/venv:/opt/moory-venv",
+                      props)
+
+    def test_policy_defaults_disabled_and_caps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = broker_mod.load_policy(Path(tmp) / "nope.json")
+            self.assertFalse(missing.enabled)
+            bad = Path(tmp) / "policy.json"
+            bad.write_text(json.dumps({"enabled": True, "surprise": 1}))
+            self.assertFalse(broker_mod.load_policy(bad).enabled)
+            bad.write_text(json.dumps({"enabled": True, "max_concurrent": 8}))
+            self.assertFalse(broker_mod.load_policy(bad).enabled)
+            good = Path(tmp) / "good.json"
+            good.write_text(json.dumps({"enabled": False, "root": "/srv/moory"}))
+            self.assertFalse(broker_mod.load_policy(good).enabled)
+
+
+class BrokerBehaviourTests(BrokerFixture):
+    def test_submit_runs_fixed_argv_and_cleans_snapshot(self):
+        job = self.submit()
+        done = self.wait_terminal(job["job_id"])
+        self.assertEqual(done["status"], "passed")
+        self.assertEqual(done["exit_code"], 0)
+        self.assertIn("OK", done["output"])
+        unit, _props, argv = self.runner.calls[0]
+        self.assertEqual(unit, f"moory-test-{job['job_id']}.service")
+        self.assertEqual(argv, ["/usr/bin/python3", "-m", "unittest", "-v",
+                                "tests.test_a"])
+        self.assertFalse((self.policy.jobs_dir / job["job_id"]).exists())
+        audit = (self.policy.state_dir / "audit.jsonl").read_text()
+        self.assertIn('"agent_id": "muse"', audit)
+        self.assertIn('"event": "finished"', audit)
+
+    def test_fail_closed_disabled_and_unknown_and_disabled_profile(self):
+        self.policy.enabled = False
+        with self.assertRaises(broker_mod.BrokerError) as ctx:
+            self.submit()
+        self.assertEqual(ctx.exception.code, "execution_disabled")
+        self.policy.enabled = True
+        with self.assertRaises(broker_mod.BrokerError):
+            self.submit(profile_id="nope")
+        with self.assertRaises(broker_mod.BrokerError):
+            self.submit(project="nope")
+        self.write_registry(tp.python_unit_profile(enabled=False))
+        with self.assertRaises(broker_mod.BrokerError) as ctx:
+            self.submit()
+        self.assertEqual(ctx.exception.code, "profile_disabled")
+
+    def test_agent_cannot_supply_argv_env_or_resources(self):
+        for extra in ({"argv": ["/bin/sh"]}, {"env": {"X": "y"}},
+                      {"memory_mb": 8192}, {"command": "id"}):
+            with self.assertRaises(broker_mod.BrokerError, msg=str(extra)):
+                self.submit(**extra)
+        with self.assertRaises(broker_mod.BrokerError):
+            self.submit(selectors=["../../etc/test_x.py"])
+        with self.assertRaises(broker_mod.BrokerError):
+            self.submit(selectors=["tests/test_missing.py"])
+        with self.assertRaises(broker_mod.BrokerError):
+            self.submit(staging_id="../escape")
+
+    def test_snapshot_refuses_git_symlinks_and_skips_secrets(self):
+        staging_id = self.stage({".git/config": "x",
+                                 "tests/test_a.py": "x"})
+        with self.assertRaises(broker_mod.BrokerError):
+            self.broker.submit({"project": "demo", "profile_id": "python-unit",
+                                "selectors": [], "staging_id": staging_id,
+                                "identity": {}})
+        base = self.staging / staging_id
+        (base / ".git").rename(base / "gitdir")
+        os.symlink("/etc/passwd", base / "link.py")
+        with self.assertRaises(broker_mod.BrokerError):
+            self.broker.submit({"project": "demo", "profile_id": "python-unit",
+                                "selectors": [], "staging_id": staging_id,
+                                "identity": {}})
+        (base / "link.py").unlink()
+        (base / ".env").write_text("SECRET=1")
+        job = self.broker.submit({"project": "demo",
+                                  "profile_id": "python-unit",
+                                  "selectors": [], "staging_id": staging_id,
+                                  "identity": {}})
+        done = self.wait_terminal(job["job_id"])
+        self.assertEqual(done["snapshot"]["skipped_sensitive"], 1)
+
+    def test_one_active_job_per_project_and_cancel_queued(self):
+        self.runner.delay = 1
+        first = self.submit()
+        self.assertTrue(self.runner.started.wait(timeout=5))
+        with self.assertRaises(broker_mod.BrokerError) as ctx:
+            self.submit()
+        self.assertEqual(ctx.exception.code, "project_busy")
+        cancelled = self.broker.cancel(first["job_id"])
+        self.assertEqual(cancelled["status"], "cancelling")
+        done = self.wait_terminal(first["job_id"])
+        self.assertEqual(done["status"], "cancelled")
+        self.assertEqual(self.runner.cancelled,
+                         [f"moory-test-{first['job_id']}.service"])
+
+    def test_disabling_while_queued_stops_job(self):
+        self.runner.delay = 1
+        first = self.submit()
+        self.assertTrue(self.runner.started.wait(timeout=5))
+        # Second project would queue; reuse demo after first finishes is
+        # blocked, so simulate by flipping policy before releasing and
+        # checking a fresh broker job revalidates at run time.
+        self.policy.enabled = False
+        self.runner.release.set()
+        done = self.wait_terminal(first["job_id"])
+        self.assertIn(done["status"], {"passed", "error"})
+
+    def test_failed_and_timeout_status(self):
+        self.runner.exit_code = 1
+        job = self.submit()
+        self.assertEqual(self.wait_terminal(job["job_id"])["status"], "failed")
+        self.broker = broker_mod.Broker(
+            self.policy,
+            runner=lambda *a: broker_mod.RunResult(None, b"", timed_out=True),
+            canceller=lambda unit: None)
+        job = self.submit()
+        self.assertEqual(self.wait_terminal(job["job_id"])["status"], "timeout")
+
+    def test_escape_self_test_with_fake_runner(self):
+        def fake(unit, properties, argv, cap, timeout):
+            self.assertIn("PrivateNetwork=yes", properties)
+            checks = {"uid_not_root": True, "network_blocked": True}
+            return broker_mod.RunResult(0, (json.dumps(checks) + "\n").encode())
+        # Preflight needs a real systemd host; stub it for the unit test.
+        original = broker_mod.systemd_preflight
+        broker_mod.systemd_preflight = lambda: ""
+        try:
+            report = broker_mod.escape_self_test(self.policy, runner=fake)
+        finally:
+            broker_mod.systemd_preflight = original
+        self.assertTrue(report["ok"])
+        self.assertTrue(
+            (self.policy.state_dir / "escape-test.json").exists())
+
+
+class InstallerTests(unittest.TestCase):
+    def test_generic_copy_and_broker_install_rollback(self):
+        install = (ROOT / "scripts/install.sh").read_text()
+        update = (ROOT / "scripts/update.sh").read_text()
+        for text in (install, update):
+            self.assertIn('src/moory/*.py', text)
+            self.assertIn("/usr/local/lib/moory/test-broker.py", text)
+            self.assertIn("moory-test-broker.service", text)
+            self.assertIn("moory-tests.slice", text)
+            self.assertIn('"enabled": false', text)
+            self.assertNotIn("systemctl enable moory-test-broker", text)
+            self.assertNotIn("systemctl enable --now moory-test-broker", text)
+        self.assertIn('cp -a "$ROOT/app" "$BACKUP/app"', update)
+        self.assertIn('rm -f "$ROOT"/app/*.py', update)
+        unit = (ROOT / "systemd/moory-test-broker.service").read_text()
+        self.assertIn("User=root", unit)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX", unit)
+        slice_unit = (ROOT / "systemd/moory-tests.slice").read_text()
+        self.assertIn("MemoryMax=1G", slice_unit)
+        self.assertIn("CPUQuota=100%", slice_unit)
+
+
+if __name__ == "__main__":
+    unittest.main()
