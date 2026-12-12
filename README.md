@@ -102,6 +102,7 @@ Known platform limits:
 - `docs/ARCHITECTURE-FA.md` — architecture
 - `docs/MIGRATION-FA.md` — migration
 - `docs/TRANSFER-FA.md` — transfer to a new server (one-time link, one command, DNS only)
+- `docs/TEST-EXECUTION-FA.md` — sandboxed test execution (phase 2b, disabled by default, operator activation)
 - `SECURITY.md` — vulnerability reporting
 
 ## License

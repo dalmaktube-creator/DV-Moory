@@ -360,6 +360,7 @@ install -o root -g root -m 755 "$SOURCE_DIR/scripts/transfer.py" /usr/local/lib/
 # must not be writable by the moory user, or the sandbox boundary falls.
 install -o root -g root -m 755 "$SOURCE_DIR/src/moory/test_broker.py" /usr/local/lib/moory/test-broker.py
 install -o root -g root -m 644 "$SOURCE_DIR/src/moory/test_profiles.py" /usr/local/lib/moory/test_profiles.py
+install -o root -g root -m 644 "$SOURCE_DIR/src/moory/test_activation.py" /usr/local/lib/moory/test_activation.py
 # Execution policy defaults to disabled and is never overwritten.
 if [[ ! -f /etc/moory/test-execution.json ]]; then
   printf '{\n  "enabled": false,\n  "root": "%s"\n}\n' "$ROOT" > /etc/moory/test-execution.json

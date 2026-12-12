@@ -88,6 +88,7 @@ install -o root -g root -m 755 "$SOURCE/scripts/restore.sh" /usr/local/lib/moory
 install -o root -g root -m 755 "$SOURCE/scripts/transfer.py" /usr/local/lib/moory/transfer.py
 install -o root -g root -m 755 "$SOURCE/src/moory/test_broker.py" /usr/local/lib/moory/test-broker.py
 install -o root -g root -m 644 "$SOURCE/src/moory/test_profiles.py" /usr/local/lib/moory/test_profiles.py
+install -o root -g root -m 644 "$SOURCE/src/moory/test_activation.py" /usr/local/lib/moory/test_activation.py
 if [[ ! -f /etc/moory/test-execution.json ]]; then
   printf '{\n  "enabled": false,\n  "root": "%s"\n}\n' "$ROOT" > /etc/moory/test-execution.json
   chown root:moory /etc/moory/test-execution.json; chmod 640 /etc/moory/test-execution.json
