@@ -34,7 +34,11 @@ SPINNER_INDEX=0
 
 if [[ -r $UPDATE_LOG_HELPER ]]; then
   UPDATE_LOG_DIR="$ROOT/logs/update"
-  install -d -o root -g root -m 700 "$ROOT/logs" "$UPDATE_LOG_DIR"
+  # $ROOT/logs itself must stay owned by moory: the service writes
+  # logs/audit.jsonl there and the health check verifies that. Only
+  # the update-log subdirectory is root-only.
+  install -d -o moory -g moory -m 750 "$ROOT/logs"
+  install -d -o root -g root -m 700 "$UPDATE_LOG_DIR"
   python3 "$UPDATE_LOG_HELPER" prune "$UPDATE_LOG_DIR" || true
   UPDATE_LOG="$UPDATE_LOG_DIR/update-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
   exec 3>&1 4>&2
@@ -60,19 +64,29 @@ warn_terminal() { printf '%s\n' "$*" >&3; printf '%s\n' "$*"; }
 
 render_bar() {
   # $1 label, $2 finished steps, $3 total steps, $4 current step name
+  # Minimal Line style: a thin ━/─ line, no brackets. Download is
+  # mint, Install is orange; the status text is grey while running
+  # and green only once that stage is complete.
   local label=$1 done_steps=$2 total_steps=$3 current=$4
   local pct=$(( done_steps * 100 / total_steps ))
-  local filled=$(( done_steps * 20 / total_steps )) bar="" i
-  for ((i = 0; i < 20; i++)); do
-    if (( i < filled )); then bar+='█'; else bar+='░'; fi
+  local filled=$(( done_steps * 28 / total_steps )) bar="" i
+  local filled_bar="" empty_bar=""
+  for ((i = 0; i < 28; i++)); do
+    if (( i < filled )); then bar+='━'; filled_bar+='━';
+    else bar+='─'; empty_bar+='─'; fi
   done
   if (( UPDATE_TTY )); then
-    local frame=${SPINNER_FRAMES:SPINNER_INDEX%4:1}
-    if (( done_steps >= total_steps )); then frame='✔'; fi
-    printf '\r\033[K\033[36m%s\033[0m [%s] %3d%% (%d/%d) %s %s' \
-      "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$frame" "$current" >&3
+    local colour='251;146;60' frame=${SPINNER_FRAMES:SPINNER_INDEX%4:1}
+    local status_colour='170;175;185'
+    if [[ $label == Download ]]; then colour='52;211;153'; fi
+    if (( done_steps >= total_steps )); then
+      frame='✔'; status_colour='74;222;128'
+    fi
+    printf '\r\033[K\033[38;2;%sm%-8s\033[0m \033[38;2;%sm%s\033[38;2;55;60;72m%s\033[0m %3d%% (%d/%d) \033[38;2;%sm%s %s\033[0m' \
+      "$colour" "$label" "$colour" "$filled_bar" "$empty_bar" \
+      "$pct" "$done_steps" "$total_steps" "$status_colour" "$frame" "$current" >&3
   else
-    printf '%s [%s] %d%% (%d/%d) %s\n' \
+    printf '%s %s %d%% (%d/%d) %s\n' \
       "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$current" >&3
   fi
   printf '%s %d%% (%d/%d) %s\n' "$label" "$pct" "$done_steps" "$total_steps" "$current"
@@ -353,7 +367,7 @@ finish_bar_line
 trap - ERR INT TERM
 close_update_log
 if (( UPDATE_TTY )); then
-  printf '\033[38;5;82m✔ Moory updated successfully.\033[0m\n'
+  printf '\033[38;2;74;222;128m✔ Moory updated successfully.\033[0m\n'
 else
   printf '✔ Moory updated successfully.\n'
 fi
