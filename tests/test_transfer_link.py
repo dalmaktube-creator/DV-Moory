@@ -103,6 +103,31 @@ class LinkTests(unittest.TestCase):
         self.assertNotIn("/moory-transfer/",
                          self.old.p("etc/caddy/conf.d/moory.caddy").read_text())
 
+    def test_caddy_route_caddy_fmt_tab_shape(self):
+        # Regression: configure-caddy.sh runs `caddy fmt --overwrite`,
+        # which rewrites the managed site with tab indentation; the
+        # route insert must accept that real on-server shape.
+        site = self.old.p("etc/caddy/conf.d/moory.caddy")
+        original = ("https://moory.example.org:443 {\n"
+                    "\trequest_body {\n\t\tmax_size 1MB\n\t}\n"
+                    "\treverse_proxy 127.0.0.1:8787 {\n"
+                    "\t\theader_up Host 127.0.0.1:8787\n\t}\n}\n")
+        site.write_text(original)
+        transfer.caddy_route(self.old, add=True)
+        text = site.read_text()
+        self.assertIn("\thandle_path /moory-transfer/* {", text)
+        self.assertLess(text.index("/moory-transfer/"),
+                        text.index("reverse_proxy 127.0.0.1:8787"))
+        transfer.caddy_route(self.old, add=False)
+        self.assertEqual(site.read_text(), original)
+
+    def test_caddy_route_unknown_shape_refused(self):
+        site = self.old.p("etc/caddy/conf.d/moory.caddy")
+        site.write_text("https://moory.example.org:443 {\n"
+                        "\trespond \"hi\" 200\n}\n")
+        with self.assertRaises(transfer.TransferError):
+            transfer.caddy_route(self.old, add=True)
+
 
 if __name__ == "__main__":
     unittest.main()
