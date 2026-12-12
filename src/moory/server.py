@@ -237,7 +237,7 @@ LOCAL_READ_TOOLS = frozenset({
     "moory_capabilities", "moory_tool_catalog", "worker_context", "prepare_change_context",
     "worker_benchmark", "validate_changes", "validate_project", "release_readiness",
     "inspect_ci_failure", "code_outline", "server_diagnostics", "find_symbol",
-    "find_references", "repo_map", "review_diff",
+    "find_references", "repo_map", "review_diff", "affected_tests",
 })
 CORE_TOOLS = LOCAL_READ_TOOLS | frozenset({
     "sync_project", "checkout_branch", "create_branch", "discard_local_changes",
@@ -491,7 +491,9 @@ mcp = CompactMCPServer(
         "Search/list results paginate with opaque next_cursor values and maximum_chars budgets; a cursor_stale "
         "error means restart from page one. Errors carry error_code/retryable/stage; outcome_unknown=true means "
         "verify state before retrying. Use review_diff and apply_change_set check_only (syntax) before applying, "
-        "and inspect_ci_failure detail=summary for parsed root causes. A dirty tree that must be "
+        "and inspect_ci_failure detail=summary for parsed root causes. Use affected_tests to "
+        "select Python tests for a diff (reason and confidence per test; uncertainty expands, "
+        "full CI stays the final gate). A dirty tree that must be "
         "abandoned is recovered with discard_local_changes: preview first (check_only), then execute "
         "with its required_confirmation; untracked files need include_untracked=true. "
         + OPERATION_AUTHORIZATION_GUIDANCE
@@ -1888,6 +1890,7 @@ def moory_capabilities() -> dict:
             "code_outline": "one file structure; Python exact, Kotlin/Java approximate regex",
         },
         "review": "review_diff gives deterministic block/warn findings; apply_change_set check_only also syntax-checks patched .py/.json/.toml without applying. Warnings never block; block findings and syntax errors do.",
+        "affected_tests": "read-only Python test selection for base..head, explicit changed_paths, or working tree vs HEAD; AST import graph union of base/head plus name mapping, string/path references and conftest subtrees; conftest/config/lockfile/workflow/unknown data/dynamic loaders expand, over 70% becomes all; every test has a reason path and confidence, maximum_chars budgets output; full CI remains the final gate",
         "pagination": "search_tracked_code, worker_context search and list_tracked_files return exact totals plus next_cursor; pass cursor back unchanged. cursor_stale means the tree changed: restart from page one. maximum_chars caps response size; budget_truncated discloses cuts.",
         "errors": "Failures carry error_code, retryable and stage beside the legacy error text. outcome_unknown=true (e.g. git_timeout on a mutation) means verify current state before retrying.",
         "ci": "inspect_ci_failure detail=summary returns up to 3 parsed root causes (pytest/Gradle/Kotlin) with evidence_request offsets; detail=evidence/full keep grouped logs and the full-log cursor.",
@@ -1994,7 +1997,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
              "git_diff", "list_tracked_files", "read_tracked_file",
              "read_tracked_files", "search_tracked_code", "worker_context",
              "prepare_change_context", "repo_map", "find_symbol",
-             "find_references", "code_outline", "review_diff",
+             "find_references", "code_outline", "review_diff", "affected_tests",
              "validate_changes", "validate_project", "worker_benchmark",
              "release_readiness", "inspect_ci_failure", "sync_project",
              "checkout_branch", "create_branch", "discard_local_changes",
@@ -2366,6 +2369,7 @@ class _PySymbols(ast.NodeVisitor):
         self.truncated = False
         self._skip_name_ids: set[int] = set()      # definition/local targets
         self._string_roles: dict[int, tuple[str, Any]] = {}  # id(Constant) -> (role, receiver)
+        self.literals: list[dict[str, Any]] = []  # path-like string literals
 
     # -- helpers ---------------------------------------------------------
     @property
@@ -2686,7 +2690,16 @@ class _PySymbols(ast.NodeVisitor):
             self._ref(node.id, "name", node, role="store")
 
     def visit_Constant(self, node: ast.Constant) -> None:
-        if not isinstance(node.value, str) or len(node.value) > 200:
+        if not isinstance(node.value, str) or len(node.value) > 300:
+            return
+        # Path-like literals (loaded modules, data files, scripts) feed the
+        # affected_tests graph; bounded and never returned raw.
+        if ("/" in node.value or "\\" in node.value or Path(node.value).suffix.lower()
+                in {".py", ".json", ".yaml", ".yml", ".toml", ".sql", ".sh",
+                    ".md", ".txt", ".html", ".css", ".js"}) \
+                and len(self.literals) < 2_000:
+            self.literals.append({"value": node.value, "line": node.lineno})
+        if len(node.value) > 200:
             return
         role, receiver = self._string_roles.get(id(node), ("string", None))
         if _SYMBOL_DOTTED_RE.match(node.value):
@@ -2698,7 +2711,7 @@ def _parse_python_symbols(text: str) -> dict[str, Any]:
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError) as error:
-        return {"defs": [], "imports": [], "refs": [], "scopes": {},
+        return {"defs": [], "imports": [], "refs": [], "scopes": {}, "literals": [],
                 "error": {"line": getattr(error, "lineno", None), "error": str(error)[:300]},
                 "truncated": False}
     # Docstrings are prose, not string references.
@@ -2716,7 +2729,8 @@ def _parse_python_symbols(text: str) -> dict[str, Any]:
     visitor.visit_Constant = visit_constant  # type: ignore[method-assign]
     visitor.visit(tree)
     return {"defs": visitor.defs, "imports": visitor.imports, "refs": visitor.refs,
-            "scopes": visitor.scopes, "error": None, "truncated": visitor.truncated}
+            "scopes": visitor.scopes, "literals": visitor.literals,
+            "error": None, "truncated": visitor.truncated}
 
 
 _JVM_TYPE_RE = re.compile(
@@ -2803,8 +2817,8 @@ def _parse_jvm_symbols(text: str, language: str) -> dict[str, Any]:
         depth += line.count("{") - line.count("}")
         if depth < 0:
             depth = 0
-    return {"defs": defs, "imports": [], "refs": [], "scopes": {}, "error": None,
-            "truncated": False, "package": package}
+    return {"defs": defs, "imports": [], "refs": [], "scopes": {}, "literals": [],
+            "error": None, "truncated": False, "package": package}
 
 
 def _parse_symbol_file(language: str, text: str) -> dict[str, Any]:
@@ -3421,10 +3435,13 @@ def _symbol_blob_bytes(project: ProjectName, oids: list[str]) -> dict[str, bytes
 
 def _symbol_cache_put(key: tuple[str, str], record: dict[str, Any]) -> None:
     global _SYMBOL_FILE_CACHE_RECORDS
-    records = len(record["defs"]) + len(record["refs"]) + len(record["imports"])
+    records = (len(record["defs"]) + len(record["refs"]) + len(record["imports"])
+               + len(record.get("literals", [])))
     old = _SYMBOL_FILE_CACHE.pop(key, None)
     if old is not None:
-        _SYMBOL_FILE_CACHE_RECORDS -= len(old["defs"]) + len(old["refs"]) + len(old["imports"])
+        _SYMBOL_FILE_CACHE_RECORDS -= (len(old["defs"]) + len(old["refs"])
+                                      + len(old["imports"])
+                                      + len(old.get("literals", [])))
     _SYMBOL_FILE_CACHE[key] = record
     _SYMBOL_FILE_CACHE_RECORDS += records
     while len(_SYMBOL_FILE_CACHE) > SYMBOL_FILE_CACHE_MAX_ENTRIES \
@@ -3615,6 +3632,606 @@ def repo_map(project: ProjectName, focus: str = "", maximum_chars: int = 6_000,
             "parse_errors": built["index"]["parse_errors"][:20],
             "index_complete": not built["index"]["parse_errors"] and not built["meta"]["skipped"]["too_large"],
             **_render_repo_map(built["index"], focus, maximum_chars)}
+
+# --- Phase 2a: affected_tests (read-only test selection) -------------------
+# Static Python import graph over the phase-1 AST index; repository code is
+# parsed, never executed. Philosophy: a false positive (running an extra
+# test) is cheap, a false negative (missing a failing test) is not, so every
+# uncertainty expands the selection instead of narrowing it. Full CI stays
+# the final gate; this selector is only a fast lane / explanation aid.
+# Android/Go are out of scope: non-Python code changes expand to all tests.
+
+AFFECTED_ALL_THRESHOLD = 0.70
+_AFFECTED_GLOBAL_NAMES = {
+    "pyproject.toml", "setup.py", "setup.cfg", "tox.ini", "pytest.ini",
+    ".coveragerc", "conftest.py", "sitecustomize.py", "usercustomize.py",
+    "requirements.lock", "uv.lock", "poetry.lock", "pipfile.lock",
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock",
+    "go.sum", "gemfile.lock", "composer.lock", "gradle.lockfile",
+    "dockerfile", "docker-compose.yml", "docker-compose.yaml",
+    "package.json", "cargo.toml", "go.mod", ".gitattributes", ".gitignore",
+    "makefile", "cmakelists.txt", "libs.versions.toml",
+    "build.gradle", "build.gradle.kts", "settings.gradle",
+    "settings.gradle.kts", "gradle.properties", "gradle-wrapper.properties",
+    "test.sh",
+}
+_AFFECTED_DOC_SUFFIXES = {".md", ".rst", ".adoc", ".markdown"}
+_AFFECTED_DYNAMIC_NAMES = {
+    "eval", "exec", "__import__", "import_module", "spec_from_file_location",
+    "SourceFileLoader", "load_module", "entry_points", "iter_entry_points",
+    "load_entry_point", "runpy",
+}
+_AFFECTED_CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1}
+
+
+def _affected_is_test_path(path: str) -> bool:
+    name = Path(path).name.lower()
+    return path.lower().endswith(".py") and (
+        name.startswith("test_") or name.endswith(("_test.py", "_tests.py")))
+
+
+def _affected_classify(path: str) -> str:
+    """docs | global | conftest | test | python | unknown (expand)."""
+    lower = path.lower()
+    name = Path(lower).name
+    if name == "conftest.py":
+        return "conftest"
+    if lower.startswith(".github/workflows/") or name in _AFFECTED_GLOBAL_NAMES \
+            or (name.startswith("requirements") and name.endswith(".txt")) \
+            or name.endswith(".lock"):
+        return "global"
+    if _affected_is_test_path(path):
+        return "test"
+    if lower.endswith(".py"):
+        return "python"
+    if Path(lower).suffix in _AFFECTED_DOC_SUFFIXES or name in {
+            "license", "licence", "notice", "authors", "changelog"} \
+            or (lower.startswith("docs/") and Path(lower).suffix in {".txt", ""}):
+        return "docs"
+    return "unknown"
+
+
+def _affected_dynamic_markers(file: dict[str, Any]) -> set[str]:
+    markers: set[str] = set()
+    record = file["record"]
+    for imp in record.get("imports", []):
+        if imp.get("imported") in _AFFECTED_DYNAMIC_NAMES:
+            markers.add("dynamic_import")
+        if (imp.get("module") or "").split(".")[0] in {"importlib", "pkgutil", "runpy"} \
+                and imp.get("imported"):
+            markers.add("dynamic_import")
+    for ref in record.get("refs", []):
+        chain = ref.get("chain") or []
+        name = ref.get("name", "")
+        if ref.get("kind") == "string":
+            continue
+        if name in _AFFECTED_DYNAMIC_NAMES or (chain and chain[-1] in _AFFECTED_DYNAMIC_NAMES):
+            markers.add("plugin_loading" if "entry_point" in name else "dynamic_import")
+        if chain and chain[0] == "subprocess":
+            markers.add("subprocess")
+    return markers
+
+
+def _affected_graph(indexes: list[dict[str, Any]],
+                    all_files: set[str]) -> dict[str, Any]:
+    """Union import/string/literal/name/conftest graph over base+head.
+
+    Edge dependent -> dependency. Unioning both sides means deleting an
+    import (or a whole file) cannot hide the old dependency.
+    """
+    files: dict[str, dict[str, Any]] = {}
+    for index in indexes:
+        for path, file in index["files"].items():
+            if file.get("language") == "python":
+                files.setdefault(path, file)
+    # A path present on both sides keeps both records' edges (below), so
+    # collect every record, not just the first.
+    records: dict[str, list[dict[str, Any]]] = {}
+    for index in indexes:
+        for path, file in index["files"].items():
+            if file.get("language") == "python":
+                records.setdefault(path, []).append(file)
+    module_paths: dict[str, set[str]] = {}
+    for index in indexes:
+        for path, file in index["files"].items():
+            if file.get("language") == "python" and file.get("module"):
+                module_paths.setdefault(file["module"], set()).add(path)
+    nodes = set(all_files) | set(files)
+    edges: dict[str, dict[str, dict[str, str]]] = {}
+
+    def add_edge(dependent: str, dependency: str, rule: str, confidence: str) -> None:
+        if dependent == dependency or not dependency:
+            return
+        slot = edges.setdefault(dependent, {})
+        old = slot.get(dependency)
+        if old is None or _AFFECTED_CONFIDENCE_RANK[confidence] > \
+                _AFFECTED_CONFIDENCE_RANK[old["confidence"]]:
+            slot[dependency] = {"rule": rule, "confidence": confidence}
+
+    def add_module(dependent: str, dotted: str | None, rule: str,
+                   confidence: str) -> bool:
+        """Edge to a module and its parent packages; True if any resolved."""
+        if not dotted:
+            return False
+        parts = dotted.split(".")
+        resolved = False
+        for cut in range(len(parts), 0, -1):
+            for path in module_paths.get(".".join(parts[:cut]), ()):
+                add_edge(dependent, path, rule, confidence)
+                resolved = True
+        return resolved
+
+    uncertain: dict[str, set[str]] = {}
+    dynamic: dict[str, set[str]] = {}
+    root_modules = {m.split(".")[0] for m in module_paths}
+    for path, file_records in records.items():
+        for file in file_records:
+            markers = _affected_dynamic_markers(file)
+            if markers:
+                dynamic.setdefault(path, set()).update(markers)
+            for imp in file["record"].get("imports", []):
+                imported = imp.get("imported", "")
+                if imported == "*":
+                    targets = [_resolve_import_base(file, imp.get("module", ""),
+                                                    imp.get("level", 0))]
+                elif imported:
+                    base = _resolve_import_base(file, imp.get("module", ""),
+                                                imp.get("level", 0))
+                    targets = [f"{base}.{imported}" if base else imported, base]
+                else:
+                    targets = [imp.get("module", "")]
+                for target in targets:
+                    if target and not add_module(path, target, "import", "high") \
+                            and target.split(".")[0] in root_modules:
+                        uncertain.setdefault(path, set()).add("unresolved_repo_import")
+                if imp.get("level") and _resolve_import_base(
+                        file, imp.get("module", ""), imp["level"]) is None:
+                    uncertain.setdefault(path, set()).add("unresolved_relative_import")
+            for ref in file["record"].get("refs", []):
+                if ref.get("kind") == "string" and ref.get("chain"):
+                    add_module(path, ".".join(ref["chain"]),
+                               "string_reference", "medium")
+            for literal in file["record"].get("literals", []):
+                value = str(literal.get("value", "")).replace("\\", "/").strip()
+                value = value[2:] if value.startswith("./") else value
+                if not value or len(value) > 300:
+                    continue
+                if "/" in value:
+                    for node in nodes:
+                        if value == node or value.endswith("/" + node) \
+                                or node.endswith("/" + value.lstrip("/")):
+                            add_edge(path, node, "path_literal", "medium")
+                elif "." in value:
+                    matches = [n for n in nodes if Path(n).name == value]
+                    for node in matches:
+                        add_edge(path, node, "path_literal",
+                                 "medium" if len(matches) == 1 else "low")
+            # Package __init__ runs when any submodule is imported.
+            parts = path.split("/")[:-1]
+            for cut in range(len(parts), 0, -1):
+                init = "/".join([*parts[:cut], "__init__.py"])
+                if init in files:
+                    add_edge(path, init, "package_init", "high")
+    # Name mapping foo.py <-> tests/test_foo.py (mirrored path preferred,
+    # every same-stem candidate otherwise: homonyms expand, never narrow).
+    by_stem: dict[str, list[str]] = {}
+    for node in nodes:
+        if node.lower().endswith(".py") and not _affected_is_test_path(node) \
+                and Path(node).name != "__init__.py":
+            by_stem.setdefault(Path(node).stem, []).append(node)
+    for node in nodes:
+        if not _affected_is_test_path(node):
+            continue
+        stem = Path(node).stem
+        stem = stem[5:] if stem.startswith("test_") else \
+            stem[:-5] if stem.endswith("_test") else stem[:-6]
+        candidates = by_stem.get(stem, [])
+        mirrored = [c for c in candidates
+                    if c.endswith("/" + stem + ".py") or c == stem + ".py"]
+        for candidate in candidates:
+            add_edge(node, candidate, "name_mapping",
+                     "medium" if candidate in mirrored or len(candidates) == 1
+                     else "low")
+        # pytest loads conftest.py from the test's directory and ancestors.
+        parts = node.split("/")[:-1]
+        for cut in range(len(parts), -1, -1):
+            conftest = "/".join([*parts[:cut], "conftest.py"]) if cut else "conftest.py"
+            if conftest in files or conftest in nodes:
+                add_edge(node, conftest, "conftest", "high")
+    reverse: dict[str, dict[str, dict[str, str]]] = {}
+    for dependent, deps in edges.items():
+        for dependency, meta in deps.items():
+            slot = reverse.setdefault(dependency, {})
+            old = slot.get(dependent)
+            if old is None or _AFFECTED_CONFIDENCE_RANK[meta["confidence"]] > \
+                    _AFFECTED_CONFIDENCE_RANK[old["confidence"]]:
+                slot[dependent] = meta
+    return {"files": files, "nodes": nodes, "edges": edges, "reverse": reverse,
+            "dynamic": dynamic, "uncertain": uncertain}
+
+
+def _affected_tests_in_indexes(
+        base_index: dict[str, Any], head_index: dict[str, Any],
+        changed: list[dict[str, Any]],
+        base_files: set[str] | None = None, head_files: set[str] | None = None,
+        maximum_chars: int = 20_000, index_incomplete: bool = False) -> dict[str, Any]:
+    """Pure selector. changed: [{status, path, old_path?}]; statuses follow
+    git name-status (A/M/D/R/C/T) or '?' for an explicit path list."""
+    base_files = set(base_files) if base_files is not None else set(base_index["files"])
+    head_files = set(head_files) if head_files is not None else set(head_index["files"])
+    graph = _affected_graph([base_index, head_index], base_files | head_files)
+    reverse, dynamic = graph["reverse"], graph["dynamic"]
+    # Selectable tests exist at head; a changed test missing from the index
+    # (untracked) is still selectable, a deleted one is not runnable.
+    changed_paths = [c["path"] for c in changed if c.get("path")]
+    deleted = {c["path"] for c in changed if c.get("status") == "D"}
+    tests = sorted({p for p in head_files if _affected_is_test_path(p)}
+                   | {p for p in changed_paths
+                      if _affected_is_test_path(p) and p not in deleted})
+    test_set = set(tests)
+    selected: dict[str, list[dict[str, Any]]] = {}
+    expansions: list[dict[str, Any]] = []
+    uncertainties: list[dict[str, Any]] = []
+
+    def select(test: str, changed_path: str, rule: str, confidence: str,
+               via: list[str]) -> None:
+        if test not in test_set:
+            return
+        reasons = selected.setdefault(test, [])
+        reason = {"changed_path": changed_path, "rule": rule,
+                  "confidence": confidence, "via": via}
+        if reason not in reasons and len(reasons) < 5:
+            reasons.append(reason)
+
+    def select_all(changed_path: str, rule: str, confidence: str = "low") -> None:
+        expansions.append({"changed_path": changed_path, "rule": rule,
+                           "scope": "all_tests"})
+        for test in tests:
+            select(test, changed_path, rule, confidence, [changed_path, test])
+
+    def closure(start: str, changed_path: str) -> None:
+        """Reverse transitive dependents of start, shortest path as reason."""
+        seen = {start}
+        queue: list[tuple[str, list[str], str, str]] = [(start, [start], "", "high")]
+        while queue:
+            node, via, _rule, _conf = queue.pop(0)
+            for dependent, meta in sorted(reverse.get(node, {}).items()):
+                if dependent in seen:
+                    continue
+                seen.add(dependent)
+                path = [*via, dependent]
+                if dependent in test_set:
+                    select(dependent, changed_path, meta["rule"],
+                           meta["confidence"], path)
+                queue.append((dependent, path, meta["rule"], meta["confidence"]))
+
+    parse_error_paths = {e["path"] for index in (base_index, head_index)
+                         for e in index.get("parse_errors", [])}
+    for entry in changed:
+        for path in [entry.get("old_path"), entry.get("path")]:
+            if not path:
+                continue
+            if is_sensitive_path(path):
+                select_all("[sensitive]", "sensitive_path")
+                continue
+            kind = _affected_classify(path)
+            if kind == "global":
+                select_all(path, "global_config_or_lockfile")
+                continue
+            if kind == "conftest":
+                directory = path.rsplit("/", 1)[0] if "/" in path else ""
+                subtree = [t for t in tests
+                           if not directory or t.startswith(directory + "/")]
+                expansions.append({"changed_path": path, "rule": "conftest_subtree",
+                                   "scope": f"{len(subtree)}_tests"})
+                for test in subtree:
+                    select(test, path, "conftest_subtree", "high", [path, test])
+                closure(path, path)
+                continue
+            if kind == "docs":
+                before = len(selected)
+                closure(path, path)  # a test may literally read the doc
+                if len(selected) == before:
+                    expansions.append({"changed_path": path, "rule": "docs_only",
+                                       "scope": "no_tests"})
+                continue
+            if kind == "unknown":
+                before = {t: len(r) for t, r in selected.items()}
+                closure(path, path)
+                gained = any(len(r) > before.get(t, 0)
+                             for t, r in selected.items())
+                if not gained:
+                    # Unknown data/config/code we cannot map: expand.
+                    select_all(path, "unknown_file_expands")
+                else:
+                    expansions.append({"changed_path": path,
+                                       "rule": "referenced_file",
+                                       "scope": "referencing_tests"})
+                continue
+            # test or python source
+            if path in parse_error_paths:
+                select_all(path, "parse_error_expands")
+                continue
+            if kind == "test" and path not in deleted:
+                select(path, path, "changed_test", "high", [path])
+            closure(path, path)
+            if Path(path).name == "__init__.py":
+                package = path.rsplit("/", 1)[0] if "/" in path else ""
+                for test in tests:
+                    if package and test.startswith(package + "/"):
+                        select(test, path, "package_init_subtree", "medium",
+                               [path, test])
+            markers = dynamic.get(path, set())
+            if "plugin_loading" in markers:
+                select_all(path, "plugin_loading_expands")
+            elif markers:
+                expansions.append({"changed_path": path,
+                                   "rule": "dynamic_code_in_change",
+                                   "scope": "dependents_low_confidence"})
+                uncertainties.append({"path": path, "kind": sorted(markers)})
+            # Files that load code dynamically may load this module through
+            # a computed name the graph cannot see: they (and their test
+            # dependents) are affected by any Python change.
+            for loader, loader_markers in sorted(dynamic.items()) if kind == "python" else []:
+                if loader == path or not loader_markers & {"dynamic_import",
+                                                           "plugin_loading"}:
+                    continue
+                if loader in test_set:
+                    select(loader, path, "dynamic_loader_uncertainty", "low",
+                           [path, loader])
+                else:
+                    before = {t: len(r) for t, r in selected.items()}
+                    closure(loader, path)
+                    for test, reasons in selected.items():
+                        if len(reasons) > before.get(test, 0):
+                            reasons[-1] = {**reasons[-1],
+                                           "rule": "dynamic_loader_uncertainty",
+                                           "confidence": "low",
+                                           "via": [path, *reasons[-1]["via"]]}
+            for holder, kinds in sorted(graph["uncertain"].items()) if kind == "python" else []:
+                if holder in test_set:
+                    select(holder, path, "unresolved_import_uncertainty", "low",
+                           [path, holder])
+                    uncertainties.append({"path": holder, "kind": sorted(kinds)})
+    if index_incomplete and any(_affected_classify(p) in {"python", "test"}
+                                for p in changed_paths):
+        select_all("[index]", "index_incomplete_expands")
+    if parse_error_paths & test_set:
+        for test in sorted(parse_error_paths & test_set):
+            select(test, test, "test_parse_error", "low", [test])
+        uncertainties.append({"path": "[tests]", "kind": ["parse_error"]})
+    total = len(tests)
+    all_selected = total > 0 and len(selected) == total
+    if total and not all_selected and len(selected) >= AFFECTED_ALL_THRESHOLD * total:
+        expansions.append({"changed_path": "[selection]",
+                           "rule": "threshold_exceeded", "scope": "all_tests"})
+        for test in tests:
+            if test not in selected:
+                select(test, "[selection]", "threshold_exceeded", "low",
+                       ["[selection]", test])
+        all_selected = True
+    rendered = []
+    for test in sorted(selected):
+        reasons = sorted(selected[test],
+                         key=lambda r: -_AFFECTED_CONFIDENCE_RANK[r["confidence"]])
+        rendered.append({"path": test, "confidence": reasons[0]["confidence"],
+                         "reasons": reasons})
+    result: dict[str, Any] = {
+        "ok": True, "language_scope": "python",
+        "changed_paths": sorted({p for p in changed_paths
+                                 if not is_sensitive_path(p)}),
+        "filtered_sensitive_changed": sum(
+            1 for p in changed_paths if is_sensitive_path(p)),
+        "total_tests": total, "selected_count": len(rendered),
+        "all_tests_selected": all_selected,
+        "selection_ratio": round(len(rendered) / total, 4) if total else 0.0,
+        "threshold": AFFECTED_ALL_THRESHOLD,
+        "selected_tests": rendered, "expansions": expansions,
+        "uncertainties": uncertainties,
+        "deleted_tests": sorted(p for p in deleted if _affected_is_test_path(p)),
+        "truncated": False, "budget_truncated": False, "omitted_selected": 0,
+        "note": "Static selection only; full CI remains the final gate. "
+                "Uncertainty expands the selection, never narrows it.",
+    }
+    budget = max(1_000, min(maximum_chars or 20_000, 60_000))
+    result["maximum_chars"] = budget
+    while len(json.dumps(result, ensure_ascii=False)) + 40 > budget:
+        if any(len(item["reasons"]) > 1 for item in rendered):
+            for item in rendered:
+                item["reasons"] = item["reasons"][:1]
+            result["budget_truncated"] = True
+            continue
+        if any(len(item["reasons"][0]["via"]) > 2 for item in rendered):
+            for item in rendered:
+                via = item["reasons"][0]["via"]
+                item["reasons"][0]["via"] = [via[0], "...", via[-1]]
+            result["budget_truncated"] = True
+            continue
+        if len(rendered) > 1:
+            rendered.pop()
+            result["omitted_selected"] += 1
+            result["truncated"] = True
+            result["budget_truncated"] = True
+            continue
+        break
+    result["returned_chars"] = len(json.dumps(result, ensure_ascii=False))
+    return result
+
+
+def _all_tracked_files(project: ProjectName,
+                       resolved_ref: str) -> tuple[set[str], int] | dict:
+    """(safe paths, sensitive count) or an error dict."""
+    if resolved_ref:
+        result = run_git(project, ["ls-tree", "-r", "--name-only", "-z",
+                                   resolved_ref], output_limit=4_000_000)
+    else:
+        result = run_git(project, ["ls-files", "-z"], output_limit=4_000_000)
+    if not result.get("ok"):
+        return result
+    if result.get("truncated"):
+        return _err("inventory_incomplete", "Tracked-file inventory is incomplete",
+                    retryable=True, stage="preflight", truncated=True)
+    paths = [p for p in result["output"].split("\x00") if p]
+    safe = {p for p in paths if not is_sensitive_path(p)}
+    return safe, len(paths) - len(safe)
+
+
+def _diff_name_status(project: ProjectName, base: str,
+                      head: str) -> list[dict[str, Any]] | dict:
+    result = run_git(project, ["diff", "--name-status", "-z", "--find-renames",
+                               base, head], output_limit=2_000_000)
+    if not result.get("ok"):
+        return result
+    if result.get("truncated"):
+        return _err("inventory_incomplete", "Diff inventory is incomplete",
+                    retryable=True, stage="preflight", truncated=True)
+    fields = [f for f in result["output"].split("\x00") if f]
+    changed: list[dict[str, Any]] = []
+    index = 0
+    while index < len(fields):
+        status = fields[index][:1]
+        index += 1
+        if status in {"R", "C"} and index + 1 < len(fields):
+            changed.append({"status": status, "old_path": fields[index],
+                            "path": fields[index + 1]})
+            index += 2
+        elif index < len(fields):
+            changed.append({"status": status, "path": fields[index]})
+            index += 1
+    return changed
+
+
+def _working_tree_changes(project: ProjectName) -> list[dict[str, Any]] | dict:
+    result = run_git(project, ["status", "--porcelain=v1", "-z",
+                               "--untracked-files=all"], output_limit=2_000_000)
+    if not result.get("ok"):
+        return result
+    if result.get("truncated"):
+        return _err("inventory_incomplete", "Status inventory is incomplete",
+                    retryable=True, stage="preflight", truncated=True)
+    fields = result["output"].split("\x00")
+    changed: list[dict[str, Any]] = []
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        if "R" in code or "C" in code:
+            old = fields[index] if index < len(fields) else ""
+            index += 1
+            changed.append({"status": "R", "old_path": old, "path": path})
+        elif code == "??":
+            changed.append({"status": "A", "path": path})
+        elif "D" in code:
+            changed.append({"status": "D", "path": path})
+        else:
+            changed.append({"status": "M", "path": path})
+    return changed
+
+
+def _affected_tests_impl(project: ProjectName, base_ref: str, head_ref: str,
+                         changed_paths: list[str],
+                         maximum_chars: int) -> dict:
+    if PROJECTS.get(project) is None:
+        return _err("unknown_project", "Unknown project")
+    modes = sum(bool(x) for x in (base_ref or head_ref, changed_paths))
+    if modes > 1 or bool(base_ref) != bool(head_ref):
+        return _err("invalid_argument",
+                    "Give base_ref+head_ref, changed_paths, or neither "
+                    "(working tree vs HEAD)")
+    if changed_paths:
+        if len(changed_paths) > 200 or any(
+                not p or len(p) > 500 or Path(p).is_absolute()
+                or ".." in Path(p).parts or "\x00" in p for p in changed_paths):
+            return _err("invalid_argument", "Invalid changed_paths")
+        built = _get_symbol_index(project, "")
+        if "error" in built:
+            return {"ok": False, **{k: v for k, v in built.items() if k != "index"}}
+        inventory = _all_tracked_files(project, "")
+        if isinstance(inventory, dict):
+            return inventory
+        files, _sensitive = inventory
+        changed = [{"status": "?", "path": p} for p in changed_paths]
+        result = _affected_tests_in_indexes(
+            built["index"], built["index"], changed, files, files,
+            maximum_chars,
+            index_incomplete=bool(built["meta"]["skipped"]["too_large"]))
+        result.update({"project": project, "mode": "explicit_paths",
+                       "index_complete": not built["index"]["parse_errors"]
+                       and not built["meta"]["skipped"]["too_large"]})
+        return result
+    if base_ref:
+        base_ok, base_resolved = resolve_read_ref(project, base_ref)
+        head_ok, head_resolved = resolve_read_ref(project, head_ref)
+        if not base_ok:
+            return _err("invalid_argument", base_resolved)
+        if not head_ok:
+            return _err("invalid_argument", head_resolved)
+        changed = _diff_name_status(project, base_resolved, head_resolved)
+        mode = "ref_range"
+    else:
+        base_ok, base_resolved = resolve_read_ref(project, "HEAD")
+        if not base_ok:
+            return _err("invalid_argument", base_resolved)
+        head_resolved = ""
+        changed = _working_tree_changes(project)
+        mode = "working_tree"
+    if isinstance(changed, dict):
+        return changed
+    base_built = _get_symbol_index(project, base_resolved)
+    if "error" in base_built:
+        return {"ok": False, **{k: v for k, v in base_built.items() if k != "index"}}
+    head_built = _get_symbol_index(project, head_resolved)
+    if "error" in head_built:
+        return {"ok": False, **{k: v for k, v in head_built.items() if k != "index"}}
+    base_inventory = _all_tracked_files(project, base_resolved)
+    head_inventory = _all_tracked_files(project, head_resolved)
+    if isinstance(base_inventory, dict):
+        return base_inventory
+    if isinstance(head_inventory, dict):
+        return head_inventory
+    base_files, _ = base_inventory
+    head_files, _ = head_inventory
+    if mode == "working_tree":
+        head_files |= {c["path"] for c in changed if c["status"] == "A"}
+        head_files -= {c["path"] for c in changed if c["status"] == "D"}
+    incomplete = bool(base_built["meta"]["skipped"]["too_large"]
+                      or head_built["meta"]["skipped"]["too_large"])
+    result = _affected_tests_in_indexes(
+        base_built["index"], head_built["index"], changed,
+        base_files, head_files, maximum_chars, index_incomplete=incomplete)
+    result.update({
+        "project": project, "mode": mode,
+        "base_ref": base_resolved, "head_ref": head_resolved or None,
+        "index_complete": not incomplete
+        and not base_built["index"]["parse_errors"]
+        and not head_built["index"]["parse_errors"],
+        "parse_errors": (base_built["index"]["parse_errors"]
+                         + head_built["index"]["parse_errors"])[:20],
+    })
+    return result
+
+
+@mcp.tool()
+def affected_tests(project: ProjectName, base_ref: str = "", head_ref: str = "",
+                   changed_paths: list[str] | None = None,
+                   maximum_chars: int = 20_000) -> dict:
+    """Select Python tests affected by a change, read-only, without running
+    code. Modes: base_ref+head_ref diff, explicit changed_paths, or neither
+    for the working tree vs HEAD (deletes/renames included). Static AST
+    import graph over the union of base and head, plus name mapping
+    (foo.py <-> test_foo.py), string/path references (mock.patch targets,
+    loaded file paths) and conftest subtrees. Uncertainty expands:
+    conftest, config/lockfile/workflow, unknown data files, dynamic
+    loaders and parse errors widen the selection, and a selection over
+    70% of tests becomes all tests. Every selected test carries a reason
+    path and confidence; maximum_chars budgets the output. Full CI remains
+    the final gate. Android/Go are out of scope."""
+    return _affected_tests_impl(project, base_ref, head_ref,
+                                changed_paths or [], maximum_chars)
+
 
 
 # --- Phase 1b: diff review + patched-syntax check + CI root causes -----------

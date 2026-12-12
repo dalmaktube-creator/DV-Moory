@@ -1,0 +1,203 @@
+"""Phase 2a affected_tests: pure selector fixtures + tool-layer guards.
+
+Run: PYTHONPATH=src python3 -m unittest tests.test_affected_tests
+No repository code is executed; fixtures are in-memory texts.
+"""
+import unittest
+from unittest import mock
+
+from moory import server
+
+BASE = {
+    "pkg/__init__.py": "from .a import helper\n",
+    "pkg/a.py": "def helper():\n    return 1\n",
+    "pkg/b.py": "from .a import helper\ndef use():\n    return helper()\n",
+    "pkg/c.py": "import pkg.b\n",
+    "other.py": "x = 1\n",
+    "tests/test_a.py": "from pkg.a import helper\ndef test_h():\n    assert helper()\n",
+    "tests/test_b.py": "from pkg import b\ndef test_b():\n    pass\n",
+    "tests/test_c.py": "import pkg.c\ndef test_c():\n    pass\n",
+    "tests/test_other.py": "import other\ndef test_o():\n    pass\n",
+    "tests/test_mock.py": (
+        "from unittest.mock import patch\ndef test_m():\n"
+        "    with patch('pkg.a.helper'):\n        pass\n"),
+    "tests/test_load.py": (
+        "import importlib.util\n"
+        "spec = importlib.util.spec_from_file_location('a', 'pkg/a.py')\n"),
+    "tests/test_star.py": "from pkg.a import *\ndef test_s():\n    pass\n",
+    "tests/conftest.py": "x = 1\n",
+    "tests/sub/test_sub.py": "def test_s():\n    pass\n",
+    "tests/sub/conftest.py": "x = 1\n",
+    "README.md": "# hi\n",
+    "data.json": "{}\n",
+    "tests/test_data.py": "def test_d():\n    open('data.json')\n",
+}
+
+
+def select(base, head, changed, **kw):
+    base_index, _ = server._index_from_texts(base)
+    head_index, _ = server._index_from_texts(head)
+    return server._affected_tests_in_indexes(
+        base_index, head_index, changed, set(base), set(head), **kw)
+
+
+def paths(result):
+    return [item["path"] for item in result["selected_tests"]]
+
+
+class SelectorTests(unittest.TestCase):
+    def test_direct_transitive_string_literal_and_star(self):
+        result = select(BASE, BASE, [{"status": "M", "path": "pkg/a.py"}])
+        for expected in ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py",
+                         "tests/test_mock.py", "tests/test_load.py",
+                         "tests/test_star.py"):
+            self.assertIn(expected, paths(result))
+        self.assertNotIn("tests/test_other.py", paths(result))
+        item = next(i for i in result["selected_tests"]
+                    if i["path"] == "tests/test_c.py")
+        self.assertEqual(item["confidence"], "high")
+        self.assertEqual(item["reasons"][0]["via"][0], "pkg/a.py")
+        self.assertEqual(item["reasons"][0]["via"][-1], "tests/test_c.py")
+
+    def test_init_reexport_wakes_package_dependents(self):
+        result = select(BASE, BASE, [{"status": "M", "path": "pkg/__init__.py"}])
+        self.assertIn("tests/test_b.py", paths(result))
+        self.assertIn("tests/test_a.py", paths(result))
+
+    def test_union_base_head_deleted_import_and_deleted_file(self):
+        head = dict(BASE)
+        head["tests/test_a.py"] = "def test_h():\n    pass\n"
+        result = select(BASE, head, [{"status": "M", "path": "pkg/a.py"}])
+        self.assertIn("tests/test_a.py", paths(result))  # base edge survives
+        head2 = {k: v for k, v in BASE.items() if k != "pkg/a.py"}
+        result = select(BASE, head2, [{"status": "D", "path": "pkg/a.py"}])
+        self.assertIn("tests/test_a.py", paths(result))
+
+    def test_rename_uses_old_and_new_path(self):
+        head = dict(BASE)
+        head["pkg/a2.py"] = head.pop("pkg/a.py")
+        result = select(BASE, head, [{"status": "R", "old_path": "pkg/a.py",
+                                      "path": "pkg/a2.py"}])
+        self.assertIn("tests/test_a.py", paths(result))
+
+    def test_conftest_subtree_and_root(self):
+        result = select(BASE, BASE,
+                        [{"status": "M", "path": "tests/sub/conftest.py"}])
+        self.assertEqual(paths(result), ["tests/sub/test_sub.py"])
+        result = select(BASE, BASE, [{"status": "M", "path": "tests/conftest.py"}])
+        self.assertIn("tests/sub/test_sub.py", paths(result))
+        self.assertNotIn("tests/test_data.py", paths(result)[:0])
+
+    def test_global_config_lockfile_workflow_expand_all(self):
+        for path in ("pyproject.toml", "requirements.lock", "requirements.txt",
+                     ".github/workflows/ci.yml", "pytest.ini", "tox.ini"):
+            result = select(BASE, BASE, [{"status": "M", "path": path}])
+            self.assertTrue(result["all_tests_selected"], path)
+            self.assertEqual(result["selected_count"], result["total_tests"])
+
+    def test_docs_only_and_referenced_doc(self):
+        result = select(BASE, BASE, [{"status": "M", "path": "README.md"}])
+        self.assertEqual(paths(result), [])
+        texts = dict(BASE)
+        texts["tests/test_readme.py"] = "def test_r():\n    open('README.md')\n"
+        result = select(texts, texts, [{"status": "M", "path": "README.md"}])
+        self.assertEqual(paths(result), ["tests/test_readme.py"])
+
+    def test_unknown_file_expands_unless_referenced(self):
+        result = select(BASE, BASE, [{"status": "M", "path": "data.json"}])
+        self.assertEqual(paths(result), ["tests/test_data.py"])
+        result = select(BASE, BASE, [{"status": "M", "path": "mystery.bin"}])
+        self.assertTrue(result["all_tests_selected"])
+        result = select(BASE, BASE, [{"status": "M", "path": "app.go"}])
+        self.assertTrue(result["all_tests_selected"])  # Go out of scope
+
+    def test_name_mapping_and_homonyms(self):
+        texts = {"foo.py": "x = 1\n", "tests/test_foo.py": "def test_f():\n    pass\n",
+                 "bar.py": "y = 1\n", "tests/test_bar.py": "def test_b():\n    pass\n"}
+        result = select(texts, texts, [{"status": "M", "path": "foo.py"}])
+        self.assertEqual(paths(result), ["tests/test_foo.py"])
+        self.assertEqual(result["selected_tests"][0]["reasons"][0]["rule"],
+                         "name_mapping")
+        texts = {"x/foo.py": "x = 1\n", "y/foo.py": "y = 1\n",
+                 "tests/test_foo.py": "def test_f():\n    pass\n",
+                 "tests/test_z.py": "def test_z():\n    pass\n"}
+        result = select(texts, texts, [{"status": "M", "path": "y/foo.py"}])
+        self.assertIn("tests/test_foo.py", paths(result))
+
+    def test_changed_test_always_selected_deleted_test_not_runnable(self):
+        result = select(BASE, BASE, [{"status": "M", "path": "tests/test_other.py"}])
+        self.assertEqual(paths(result), ["tests/test_other.py"])
+        head = {k: v for k, v in BASE.items() if k != "tests/test_other.py"}
+        result = select(BASE, head, [{"status": "D", "path": "tests/test_other.py"}])
+        self.assertNotIn("tests/test_other.py", paths(result))
+        self.assertEqual(result["deleted_tests"], ["tests/test_other.py"])
+
+    def test_dynamic_loader_and_plugin_and_parse_error_expand(self):
+        texts = {"a.py": "x = 1\n", "b.py": "y = 1\n",
+                 "tests/test_dyn.py": "import importlib\nm = importlib.import_module(name)\n",
+                 "tests/test_b.py": "import b\ndef test_b():\n    pass\n"}
+        result = select(texts, texts, [{"status": "M", "path": "a.py"}])
+        self.assertIn("tests/test_dyn.py", paths(result))
+        texts = dict(BASE)
+        texts["pkg/a.py"] = "from importlib.metadata import entry_points\nentry_points()\n"
+        result = select(texts, texts, [{"status": "M", "path": "pkg/a.py"}])
+        self.assertTrue(result["all_tests_selected"])
+        texts = dict(BASE)
+        texts["pkg/a.py"] = "def broken(:\n"
+        base_index, _ = server._index_from_texts(texts)
+        base_index["parse_errors"] = [{"path": "pkg/a.py", "error": "x"}]
+        result = server._affected_tests_in_indexes(
+            base_index, base_index, [{"status": "M", "path": "pkg/a.py"}],
+            set(texts), set(texts))
+        self.assertTrue(result["all_tests_selected"])
+
+    def test_threshold_becomes_all_and_budget(self):
+        texts = {"a.py": "x = 1\n",
+                 **{f"tests/test_{i}.py": "import a\n" for i in range(3)},
+                 "tests/test_9.py": "def test_9():\n    pass\n"}
+        result = select(texts, texts, [{"status": "M", "path": "a.py"}])
+        self.assertTrue(result["all_tests_selected"])
+        self.assertEqual(len(paths(result)), 4)
+        result = select(BASE, BASE, [{"status": "M", "path": "pyproject.toml"}],
+                        maximum_chars=1000)
+        self.assertLessEqual(result["returned_chars"], 1000)
+        self.assertTrue(result["budget_truncated"])
+        self.assertGreater(result["omitted_selected"], 0)
+        self.assertEqual(result["selected_count"], result["total_tests"])
+
+
+class ToolLayerTests(unittest.TestCase):
+    def test_registration_read_scope_discoverability(self):
+        self.assertIn("affected_tests", server.LOCAL_READ_TOOLS)
+        self.assertIn("affected_tests", server.CORE_TOOLS)
+        self.assertIn("affected_tests",
+                      server.moory_tool_catalog("core")["tools"]["core"])
+        self.assertTrue(server._is_read_tool("affected_tests"))
+        self.assertEqual(server._required_scope("affected_tests"), "moory:read")
+        self.assertIn("affected_tests", server.moory_capabilities())
+
+    def test_explicit_paths_mode_and_invalid_combinations(self):
+        index, _ = server._index_from_texts(BASE)
+        built = {"index": index, "meta": {"skipped": {"too_large": 0}}}
+        projects = {"demo": {"path": server.Path("/nonexistent"),
+                             "repo": "x/y", "branch": "main"}}
+        with mock.patch.object(server, "PROJECTS", projects), \
+                mock.patch.object(server, "_get_symbol_index",
+                                  lambda p, r: built), \
+                mock.patch.object(server, "_all_tracked_files",
+                                  lambda p, r: (set(BASE), 0)):
+            result = server.affected_tests("demo", changed_paths=["pkg/a.py"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["mode"], "explicit_paths")
+            self.assertIn("tests/test_a.py", paths(result))
+            bad = server.affected_tests("demo", base_ref="main",
+                                        changed_paths=["pkg/a.py"])
+            self.assertFalse(bad["ok"])
+            bad = server.affected_tests("demo", changed_paths=["../escape.py"])
+            self.assertFalse(bad["ok"])
+            bad = server.affected_tests("nope", changed_paths=["pkg/a.py"])
+            self.assertFalse(bad["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
