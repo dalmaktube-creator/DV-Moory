@@ -22,6 +22,7 @@ rm -rf "$PREVIOUS_VENV"
 cp -a "$ROOT/app/server.py" "$BACKUP/server.py"
 cp -a "$ROOT/app/identity.py" "$BACKUP/identity.py" 2>/dev/null || true
 cp -a "$ROOT/app/oauth.py" "$BACKUP/oauth.py" 2>/dev/null || true
+cp -a "$ROOT/app/test_profiles.py" "$BACKUP/test_profiles.py" 2>/dev/null || true
 cp -a /usr/local/bin/moory "$BACKUP/moory"
 cp -a /usr/local/bin/moory-setup "$BACKUP/moory-setup"
 cp -a /usr/local/bin/moory-configure-caddy "$BACKUP/moory-configure-caddy"
@@ -36,6 +37,7 @@ rollback() {
   cp -a "$BACKUP/server.py" "$ROOT/app/server.py"
   cp -a "$BACKUP/identity.py" "$ROOT/app/identity.py" 2>/dev/null || true
   cp -a "$BACKUP/oauth.py" "$ROOT/app/oauth.py" 2>/dev/null || true
+  cp -a "$BACKUP/test_profiles.py" "$ROOT/app/test_profiles.py" 2>/dev/null || rm -f "$ROOT/app/test_profiles.py"
   cp -a "$BACKUP/moory" "$BACKUP/moory-setup" "$BACKUP/moory-configure-caddy" /usr/local/bin/
   rm -rf /usr/local/lib/moory
   cp -a "$BACKUP/lib-moory" /usr/local/lib/moory
@@ -60,6 +62,7 @@ VENV_SWAPPED=1
 install -o moory -g moory -m 640 "$SOURCE/src/moory/server.py" "$ROOT/app/server.py"
 install -o moory -g moory -m 640 "$SOURCE/src/moory/identity.py" "$ROOT/app/identity.py"
 install -o moory -g moory -m 640 "$SOURCE/src/moory/oauth.py" "$ROOT/app/oauth.py"
+install -o moory -g moory -m 640 "$SOURCE/src/moory/test_profiles.py" "$ROOT/app/test_profiles.py"
 install -d -o moory -g moory -m 750 "$ROOT/state"
 install -o root -g root -m 755 "$SOURCE/scripts/moory" /usr/local/bin/moory
 install -o root -g root -m 755 "$SOURCE/scripts/moory-setup" /usr/local/bin/moory-setup

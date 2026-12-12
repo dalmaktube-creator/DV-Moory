@@ -30,9 +30,12 @@ from typing import Any, Literal
 import jwt
 from mcp.server import MCPServer
 
+_SIBLING_MODULES = ("identity.py", "oauth.py", "test_profiles.py")
+
+
 def _auth_modules_present(directory: Path) -> bool:
     return all((directory / name).is_file() and not (directory / name).is_symlink()
-               for name in ("identity.py", "oauth.py"))
+               for name in _SIBLING_MODULES)
 
 
 def _trusted_source_dir(directory: Path) -> bool:
@@ -44,7 +47,7 @@ def _trusted_source_dir(directory: Path) -> bool:
             return False
         euid = os.geteuid() if hasattr(os, "geteuid") else None
         egid = os.getegid() if hasattr(os, "getegid") else None
-        for path in (directory, directory / "identity.py", directory / "oauth.py"):
+        for path in (directory, *(directory / name for name in _SIBLING_MODULES)):
             info = path.lstat()
             if path.is_symlink():
                 return False
@@ -79,6 +82,28 @@ except ImportError:  # package import (tests, tooling)
     from moory.identity import (CURRENT_IDENTITY, Identity, IdentityStore,
                                 authenticate_token)
     from moory.oauth import OAuthHandler, OAuthStore, public_base
+try:
+    from test_profiles import (ProfileError, profile_summary,
+                               validate_test_profiles)
+except ImportError:
+    try:
+        from moory.test_profiles import (ProfileError, profile_summary,
+                                         validate_test_profiles)
+    except ImportError:
+        # Old-updater layout with no source checkout either: execution
+        # profiles are unavailable (disabled), never half-validated.
+        class ProfileError(ValueError):
+            pass
+
+        def validate_test_profiles(raw):  # type: ignore[no-redef]
+            if raw:
+                raise ProfileError(
+                    "test_profiles present but test_profiles.py is missing; "
+                    "update Moory before enabling test execution")
+            return {}
+
+        def profile_summary(profiles):  # type: ignore[no-redef]
+            return {}
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 ProjectName = str
@@ -125,7 +150,15 @@ def load_projects() -> dict[str, dict[str, Any]]:
                 write_branches.append(pattern)
         if path == REPOS_ROOT or REPOS_ROOT not in path.parents:
             raise ValueError("Project path must be under the Moory repositories directory")
-        projects[name] = {"repo": repo, "branch": branch, "write_branches": write_branches, "path": path}
+        # Operator-defined test-execution allowlist (phase 2b).  Absent
+        # means no runnable profile; invalid means the registry is
+        # rejected loudly instead of silently widening or dropping it.
+        try:
+            test_profiles = validate_test_profiles(config.get("test_profiles"))
+        except ProfileError as error:
+            raise ValueError(f"Invalid test_profiles for {name}: {error}") from error
+        projects[name] = {"repo": repo, "branch": branch, "write_branches": write_branches,
+                          "path": path, "test_profiles": test_profiles}
     return projects
 
 
@@ -331,6 +364,10 @@ def _tool_exposed(name: str) -> bool:
     return name.startswith("github_") or name in {"server_diagnostics", "moory_capabilities", "moory_tool_catalog"}
 
 
+# Phase 2b job tools run repository code: they require the separate
+# moory:execute scope, never plain write/admin (see identity.has_scope).
+EXECUTE_TOOLS = frozenset({"run_tests", "test_job_status", "cancel_test_job"})
+
 ADMIN_TOOL_MARKERS = ("repository_settings", "collaborator", "ruleset",
                       "environments", "environment", "actions_variable",
                       "secret_scanning", "code_scanning", "dependabot",
@@ -338,6 +375,8 @@ ADMIN_TOOL_MARKERS = ("repository_settings", "collaborator", "ruleset",
 
 
 def _required_scope(name: str) -> str:
+    if name in EXECUTE_TOOLS:
+        return "moory:execute"
     if _is_read_tool(name):
         return "moory:read"
     if any(marker in name for marker in ADMIN_TOOL_MARKERS):
@@ -1379,6 +1418,8 @@ def list_projects() -> dict:
             "path": str(config["path"]),
             "allowed_branch": config["branch"],
             "write_branches": list(config.get("write_branches") or [config["branch"]]),
+            # Ids/enabled/caps only; argv and env stay operator-side.
+            "test_profiles": profile_summary(config.get("test_profiles") or {}),
         }
         for name, config in PROJECTS.items()
         if CURRENT_IDENTITY.get() is None or CURRENT_IDENTITY.get().project_allowed(name)

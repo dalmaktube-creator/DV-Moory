@@ -1,6 +1,6 @@
-# Changelog
-
 ## Unreleased
+
+- Phase 2b PR-2B1 (schema and scope only, no execution): operator-defined `test_profiles` allowlist in the server-side project registry with strict validation and hard caps for the 2-core server (1GB RAM, 1 CPU core, 5-minute timeout, no network, fixed argv, allowlisted env, bounded Python test-file selectors; profiles default to disabled and repository content cannot define them), preserved across project re-registration and copied by install/update. New separate `moory:execute` scope: never implied by write or admin, never held by the legacy shared token, and never issued or carried by OAuth (read-only clients cannot run code); the future `run_tests`/`test_job_status`/`cancel_test_job` tools already map to it. Nothing executes yet and no profile is enabled.
 
 - Add `affected_tests_shadow` (phase 2a shadow): compares an `affected_tests` selection with a completed full-CI run's failed tests and reports escapes (failed but not selected), caught failures, selection ratio, a suggested rule per escape, and an aggregate escape rate over prior reports. Unknown CI outcomes, failures without named tests and truncated selections are inconclusive, never a pass. The comparison is recorded in the audit log (counts only) and changes nothing: selection, CI and merge behavior are unaffected and full CI remains the final gate.
 
