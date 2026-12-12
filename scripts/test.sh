@@ -22,6 +22,7 @@ PYTHONPATH="$ROOT/src" python3 -m unittest discover -s "$ROOT/tests" -p "test_af
 python3 "${ROOT}/tests/test_identity.py"
 PYTHONPATH="$ROOT/src" python3 -m unittest discover -s "$ROOT/tests" -p "test_test_profiles.py"
 PYTHONPATH="$ROOT/src" python3 -m unittest discover -s "$ROOT/tests" -p "test_test_broker.py"
+PYTHONPATH="$ROOT/src" python3 -m unittest discover -s "$ROOT/tests" -p "test_test_runner.py"
 python3 "${ROOT}/tests/test_oauth.py"
 python3 "${ROOT}/tests/test_legacy_upgrade.py"
 python3 "${ROOT}/tests/test_unattended_install.py"

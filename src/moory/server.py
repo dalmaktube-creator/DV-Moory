@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -71,7 +72,9 @@ def _trusted_source_dir(directory: Path) -> bool:
 # Load the auth modules from that checkout when they are missing here.
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
-if not _auth_modules_present(_HERE) or not (_HERE / "test_profiles.py").is_file():
+if not _auth_modules_present(_HERE) or not all(
+        (_HERE / name).is_file()
+        for name in ("test_profiles.py", "test_runner.py")):
     for _candidate in (os.environ.get("MOORY_SOURCE_DIR", ""),
                        "/opt/moory/src/moory"):
         if _candidate and _trusted_source_dir(Path(_candidate)):
@@ -107,6 +110,28 @@ except ImportError:
 
         def profile_summary(profiles):  # type: ignore[no-redef]
             return {}
+
+try:
+    from test_runner import BrokerClient, RunnerError, format_job, stage_snapshot
+    from test_profiles import validate_selectors as _validate_selectors
+except ImportError:
+    try:
+        from moory.test_runner import (BrokerClient, RunnerError, format_job,
+                                       stage_snapshot)
+        from moory.test_profiles import validate_selectors as _validate_selectors
+    except ImportError:
+        BrokerClient = None  # type: ignore[assignment]
+        format_job = None  # type: ignore[assignment]
+        stage_snapshot = None  # type: ignore[assignment]
+
+        class RunnerError(RuntimeError):  # type: ignore[no-redef]
+            def __init__(self, code: str, message: str):
+                super().__init__(message)
+                self.code = code
+
+        def _validate_selectors(selectors):  # type: ignore[no-redef]
+            raise RunnerError("execution_unavailable",
+                              "test execution modules are missing")
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 ProjectName = str
@@ -282,6 +307,7 @@ CORE_TOOLS = LOCAL_READ_TOOLS | frozenset({
     "github_health",
     "github_get_actions_log", "github_get_workflow_run", "github_list_workflow_runs",
     "github_get_pull_request", "github_create_pull_request",
+    "run_tests", "test_job_status", "cancel_test_job",
 })
 LOG_SNAPSHOT_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
 LOG_CACHE_LOCK = threading.Lock()
@@ -537,7 +563,10 @@ mcp = CompactMCPServer(
         "and inspect_ci_failure detail=summary for parsed root causes. Use affected_tests to "
         "select Python tests for a diff (reason and confidence per test; uncertainty expands, "
         "full CI stays the final gate); affected_tests_shadow compares it with full-CI failures "
-        "(escapes) without affecting behavior. A dirty tree that must be "
+        "(escapes) without affecting behavior. Sandboxed test execution, when the operator has "
+        "enabled a profile and granted moory:execute, is run_tests (profile id plus test-file "
+        "selectors only; never a shell command) with test_job_status/cancel_test_job; it runs "
+        "offline on a snapshot with hard caps and never replaces full CI. A dirty tree that must be "
         "abandoned is recovered with discard_local_changes: preview first (check_only), then execute "
         "with its required_confirmation; untracked files need include_untracked=true. "
         + OPERATION_AUTHORIZATION_GUIDANCE
@@ -1958,7 +1987,8 @@ def moory_capabilities() -> dict:
             "validate and review the diff",
             "commit, push, and inspect CI",
         ],
-        "heavy_work": "Use GitHub Actions for APKs, binaries, emulators, matrices, and long tests.",
+        "test_execution": "run_tests/test_job_status/cancel_test_job require the separate moory:execute scope and an operator-enabled profile (see list_projects test_profiles); the agent sends only profile_id and Python test-file selectors, execution is offline on a read-only snapshot in a systemd sandbox (1GB, 1 core, 5 minutes, one job server-wide), results parse unittest output with up to 3 root causes at summary/evidence/full detail, and full CI remains the final gate. Disabled by default.",
+        "heavy_work": "Use GitHub Actions for APKs, binaries, emulators, matrices, and long tests; sandboxed run_tests is only for the enabled python-unit profile.",
     }
 
 
@@ -2049,7 +2079,8 @@ TOOL_GROUPS: dict[str, list[str]] = {
              "release_readiness", "inspect_ci_failure", "sync_project",
              "checkout_branch", "create_branch", "discard_local_changes",
              "apply_change_set", "apply_unified_patch", "commit_changes",
-             "push_project", "github_health", "github_get_actions_log",
+             "push_project", "run_tests", "test_job_status",
+             "cancel_test_job", "github_health", "github_get_actions_log",
              "github_get_workflow_run", "github_list_workflow_runs",
              "github_get_pull_request", "github_create_pull_request"],
     "git": ["delete_branch", "merge_branch", "rename_branch"],
@@ -4413,6 +4444,145 @@ def affected_tests_shadow(project: ProjectName, base_ref: str = "",
         report["truncated"] = True
     report["returned_chars"] = len(json.dumps(report, ensure_ascii=False))
     return report
+
+
+# --- Phase 2b: sandboxed test jobs (moory:execute only) ----------------------
+# The agent sends a profile id and test-file selectors; the operator
+# profile, the root-owned broker and the systemd sandbox decide
+# everything else.  Disabled unless the operator enabled both the
+# policy and the profile (PR-2B4) and granted this identity execute.
+
+TEST_BROKER_SOCKET = os.environ.get(
+    "MOORY_TEST_BROKER_SOCKET", "/run/moory-test-broker/broker.sock")
+
+
+def _broker_client():
+    if BrokerClient is None:
+        raise RunnerError("execution_unavailable",
+                          "test execution modules are missing; update Moory")
+    return BrokerClient(TEST_BROKER_SOCKET)
+
+
+def _job_identity() -> dict[str, str]:
+    identity = CURRENT_IDENTITY.get()
+    if identity is None:
+        return {"agent_id": "local", "auth_method": "local",
+                "token_id": "", "client_id": ""}
+    return {"agent_id": identity.agent_id,
+            "auth_method": identity.auth_method,
+            "token_id": identity.token_id,
+            "client_id": identity.client_id}
+
+
+@mcp.tool()
+def run_tests(project: ProjectName, profile_id: str = "python-unit",
+              selectors: list[str] | None = None) -> dict:
+    """Queue a sandboxed test job for an operator-enabled profile.
+
+    Requires moory:execute.  ``selectors`` are repository-relative
+    Python test files (e.g. tests/test_foo.py, typically from
+    affected_tests); empty means the profile default (whole tests/
+    tree).  No command, argv, env or resource choice is accepted.
+    Execution is offline on a read-only snapshot with hard caps
+    (1GB, 1 core, 5 minutes, one job server-wide).  Returns a job_id;
+    poll test_job_status.  Full CI remains the final gate."""
+    config = PROJECTS.get(project)
+    if config is None:
+        return _err("unknown_project", "Unknown project")
+    profile = (config.get("test_profiles") or {}).get(profile_id)
+    if profile is None:
+        audit("run_tests", project, False, f"profile={profile_id} unknown")
+        return _err("unknown_profile",
+                    f"project {project} has no test profile {profile_id}",
+                    stage="execution")
+    if not profile.get("enabled"):
+        audit("run_tests", project, False, f"profile={profile_id} disabled")
+        return _err("profile_disabled",
+                    f"test profile {profile_id} is disabled; the operator "
+                    "must enable test execution first",
+                    stage="execution")
+    try:
+        clean_selectors = _validate_selectors(selectors or [])
+    except Exception as error:
+        return _err("invalid_selector", str(error)[:300], stage="execution")
+    staging_id = hashlib.sha256(
+        f"{project}:{time.time_ns()}:{os.getpid()}".encode()).hexdigest()[:32]
+    staging_dir = ROOT / "state/test-staging" / staging_id
+    try:
+        with project_lock(project):
+            listing = run_git(
+                project,
+                ["ls-files", "-co", "--exclude-standard", "-z"],
+                output_limit=4_000_000)
+            if not listing["ok"]:
+                return _err("snapshot_failed",
+                            "could not list working-tree files",
+                            stage="execution")
+            files = [item for item in listing["output"].split("\x00") if item]
+            if stage_snapshot is None:
+                raise RunnerError("execution_unavailable",
+                                  "test execution modules are missing")
+            snapshot = stage_snapshot(config["path"], files, staging_dir)
+            response = _broker_client().request({
+                "action": "submit", "project": project,
+                "profile_id": profile_id, "selectors": clean_selectors,
+                "staging_id": staging_id, "identity": _job_identity(),
+            })
+    except RunnerError as error:
+        audit("run_tests", project, False,
+              f"profile={profile_id} code={error.code}")
+        return _err(error.code, str(error), stage="execution")
+    finally:
+        # The broker copied the snapshot synchronously on submit.
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    job = response.get("job") or {}
+    audit("run_tests", project, True,
+          f"profile={profile_id} selectors={len(clean_selectors)} "
+          f"job={job.get('job_id', '')}")
+    result = format_job(job, detail="summary")
+    result["snapshot_fingerprint"] = snapshot["fingerprint"]
+    result["staged_files"] = snapshot["files"]
+    return result
+
+
+@mcp.tool()
+def test_job_status(job_id: str,
+                    detail: Literal["summary", "evidence", "full"] = "summary",
+                    maximum_chars: int = 20_000) -> dict:
+    """Read a sandboxed test job: status, unittest counts, up to three
+    root causes, and output at summary/evidence/full detail with a
+    character budget.  Requires moory:execute."""
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id or ""):
+        return _err("invalid_argument", "invalid job_id", stage="execution")
+    try:
+        response = _broker_client().request(
+            {"action": "status", "job_id": job_id})
+    except RunnerError as error:
+        return _err(error.code, str(error), stage="execution")
+    result = format_job(response.get("job") or {}, detail=detail,
+                        maximum_chars=maximum_chars)
+    if result.get("output"):
+        result["output"] = _mask_sensitive_text(result["output"])[0]
+    return result
+
+
+@mcp.tool()
+def cancel_test_job(job_id: str) -> dict:
+    """Cancel a queued or running sandboxed test job (whole cgroup).
+    Requires moory:execute."""
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id or ""):
+        return _err("invalid_argument", "invalid job_id", stage="execution")
+    try:
+        response = _broker_client().request(
+            {"action": "cancel", "job_id": job_id})
+    except RunnerError as error:
+        audit("cancel_test_job", "", False, f"job={job_id} code={error.code}")
+        return _err(error.code, str(error), stage="execution")
+    job = response.get("job") or {}
+    audit("cancel_test_job", str(job.get("project", "")), True,
+          f"job={job_id} status={job.get('status', '')}")
+    return format_job(job, detail="summary")
+
 
 
 # --- Phase 1b: diff review + patched-syntax check + CI root causes -----------
