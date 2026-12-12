@@ -613,6 +613,210 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TRANSFER_PORT = 8799
 SESSION_TTL = 1800
 MAX_FAILED_ATTEMPTS = 20
+TTL_RECOMMENDED = 60
+TTL_MAX_OK = 300
+
+
+def _global_ip(value: str) -> str:
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return ""
+    return str(ip) if ip.is_global else ""
+
+
+def detect_public_ip(layout: Layout | None = None) -> str:
+    """This server's public IP, independent of the domain's DNS record.
+
+    The bootstrap must reach the source even if the owner already moved
+    DNS to the new server, so the domain record is never consulted here.
+    An explicit MOORY_PUBLIC_IP wins; otherwise an external echo service
+    (correct behind NAT) and then local global interface addresses.
+    A wrong answer cannot leak the token: TLS hostname + certificate
+    pinning below fail before anything secret is sent.
+    """
+    explicit = os.environ.get("MOORY_PUBLIC_IP", "")
+    if layout is not None:
+        explicit = explicit or layout.install_env().get("MOORY_PUBLIC_IP", "")
+    if _global_ip(explicit):
+        return _global_ip(explicit)
+    if layout is not None and str(layout.prefix) != "/":
+        return ""
+    for url in ("https://api4.ipify.org", "https://api.ipify.org",
+                "https://icanhazip.com"):
+        try:
+            req = _urlreq.Request(url, headers={"User-Agent": "moory-transfer"})
+            with _urlreq.urlopen(req, timeout=8) as resp:
+                found = _global_ip(resp.read(128).decode(errors="replace"))
+            if found:
+                return found
+        except Exception:
+            continue
+    if shutil.which("ip"):
+        proc = run(["ip", "-j", "addr"], check=False, timeout=15)
+        try:
+            for iface in json.loads(proc.stdout.decode(errors="replace")):
+                for addr in iface.get("addr_info", []):
+                    found = _global_ip(addr.get("local", ""))
+                    if found:
+                        return found
+        except ValueError:
+            pass
+    return ""
+
+
+def cert_pins(domain: str, https_port: int) -> dict:
+    """Fingerprint + SPKI pin of the certificate Caddy serves locally.
+
+    Connecting to the source IP with SNI/verification for the domain
+    already proves the peer holds the domain certificate; the pin in
+    the bootstrap command additionally proves it is this server's
+    current key, not a freshly issued one elsewhere.
+    """
+    import base64
+    import socket
+    import ssl
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection(("127.0.0.1", https_port), timeout=10) as raw:
+            with ctx.wrap_socket(raw, server_hostname=domain) as tls:
+                der = tls.getpeercert(binary_form=True)
+    except Exception:
+        return {}
+    if not der:
+        return {}
+    pins = {"cert_pin": _hashlib.sha256(der).hexdigest(), "spki_pin": ""}
+    if shutil.which("openssl"):
+        try:
+            pem = ssl.DER_cert_to_PEM_cert(der).encode()
+            pub = run(["openssl", "x509", "-pubkey", "-noout"],
+                      input_bytes=pem, timeout=15).stdout
+            spki = run(["openssl", "pkey", "-pubin", "-outform", "der"],
+                       input_bytes=pub, timeout=15).stdout
+            if spki:
+                pins["spki_pin"] = base64.b64encode(
+                    _hashlib.sha256(spki).digest()).decode()
+        except Exception:
+            pass
+    return pins
+
+
+def bootstrap_command(domain: str, https_port: int, token: str,
+                      source_ip: str = "", spki_pin: str = "") -> str:
+    authority = domain if https_port == 443 else f"{domain}:{https_port}"
+    link = f"https://{authority}/moory-transfer/bootstrap/{token}"
+    if not source_ip:
+        return f"curl -fsSL {link} | sudo bash"
+    addr = f"[{source_ip}]" if ":" in source_ip else source_ip
+    parts = ["curl", "-fsSL", "--resolve",
+             f"'{domain}:{https_port}:{addr}'"]
+    if spki_pin:
+        parts += ["--pinnedpubkey", f"'sha256//{spki_pin}'"]
+    parts += [link, "|", "sudo", "bash"]
+    return " ".join(parts)
+
+
+def parse_dns_ttls(data: bytes) -> list[int]:
+    """TTLs of answer records in a DNS response (compression-safe)."""
+    if len(data) < 12:
+        return []
+    qd = int.from_bytes(data[4:6], "big")
+    an = int.from_bytes(data[6:8], "big")
+    pos = 12
+
+    def skip_name(p: int) -> int:
+        while p < len(data):
+            size = data[p]
+            if size == 0:
+                return p + 1
+            if size & 0xC0 == 0xC0:
+                return p + 2
+            p += size + 1
+        return p
+
+    for _ in range(qd):
+        pos = skip_name(pos) + 4
+    ttls = []
+    for _ in range(an):
+        pos = skip_name(pos)
+        if pos + 10 > len(data):
+            break
+        ttls.append(int.from_bytes(data[pos + 4:pos + 8], "big"))
+        pos += 10 + int.from_bytes(data[pos + 8:pos + 10], "big")
+    return ttls
+
+
+def dns_ttl(domain: str) -> int | None:
+    """Remaining TTL of the domain's A/AAAA records, or None if unknown.
+
+    A plain DNS query (no dig dependency) to the system resolver, then
+    1.1.1.1.  Remaining TTL is what matters: it bounds how long the
+    final DNS change can take to be seen everywhere.
+    """
+    import socket
+    resolvers = []
+    try:
+        for line in Path("/etc/resolv.conf").read_text().splitlines():
+            if line.startswith("nameserver") and len(line.split()) > 1:
+                resolvers.append(line.split()[1])
+    except OSError:
+        pass
+    resolvers.append("1.1.1.1")
+    ttls: list[int] = []
+    for qtype in (1, 28):  # A, AAAA
+        query = _secrets.token_bytes(2) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+        for label in domain.rstrip(".").split("."):
+            query += bytes([len(label)]) + label.encode()
+        query += b"\x00" + qtype.to_bytes(2, "big") + b"\x00\x01"
+        for resolver in resolvers:
+            try:
+                family = socket.AF_INET6 if ":" in resolver else socket.AF_INET
+                with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(4)
+                    sock.sendto(query, (resolver, 53))
+                    data, _ = sock.recvfrom(4096)
+                ttls += parse_dns_ttls(data)
+                break
+            except OSError:
+                continue
+    return min(ttls) if ttls else None
+
+
+def ttl_gate(domain: str, *, interactive: bool = False,
+             accept_high_ttl: bool = False, ttl_value: int | None = None,
+             input_fn=input, print_fn=print) -> bool:
+    """Guide the owner through DNS order before a link is created.
+
+    Returns True when link creation may proceed.  A high TTL needs a
+    conscious confirmation (interactive) or --accept-high-ttl; an
+    unknown TTL only warns, because the IP-pinned bootstrap no longer
+    depends on DNS at all -- TTL now only bounds final cutover time.
+    """
+    ttl = dns_ttl(domain) if ttl_value is None else ttl_value
+    if ttl is None:
+        print_fn("• TTL دامنه بررسی نشد (پاسخی از DNS نیامد)؛ ادامه می‌دهیم. "
+                 "اگر می‌توانی، TTL رکورد دامنه را روی ۶۰ ثانیه بگذار و "
+                 "IP را فعلاً عوض نکن؛ سرور جدید خودش می‌گوید کی عوضش کنی.")
+        return True
+    if ttl <= TTL_MAX_OK:
+        print_fn(f"✓ TTL دامنه {ttl} ثانیه است؛ برای انتقال مناسب است. "
+                 "IP دامنه را فعلاً عوض نکن؛ سرور جدید خودش می‌گوید کی.")
+        return True
+    print_fn(f"⚠ TTL دامنه الان {ttl} ثانیه است و تغییر نهایی DNS ممکن است "
+             "تا همین اندازه طول بکشد.\n"
+             "  در پنل DNS (مثلاً Cloudflare) فقط TTL رکورد دامنه‌ی موری را "
+             "روی ۶۰ ثانیه بگذار.\n"
+             "  IP دامنه را فعلاً عوض نکن؛ سرور جدید وقتی آماده شد خودش "
+             "می‌گوید «حالا IP را عوض کن» و IP دقیق را می‌دهد.\n"
+             "  بعد از کم‌کردن TTL، دوباره گزینه‌ی انتقال را بزن.")
+    if accept_high_ttl:
+        print_fn("• با تأیید آگاهانه (--accept-high-ttl) ادامه می‌دهیم.")
+        return True
+    if interactive:
+        choice = input_fn("با همین TTL بالا ادامه می‌دهی؟ [y/N]: ").strip().lower()
+        return choice in ("y", "yes")
+    return False
 
 
 def _token_hash(token: str) -> str:
