@@ -1001,6 +1001,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="ask about dirty projects instead of stopping")
     sub.add_parser("serve", help="run the loopback transfer daemon (session)")
     sub.add_parser("status", help="show transfer session/state")
+    sub.add_parser("finish", help="verify the new server and finish (PR4)")
+    sub.add_parser("rollback", help="unfreeze the old server (PR4)")
     recv = sub.add_parser("receive", help="new-server staged receive")
     recv.add_argument("--server", required=True)
     recv.add_argument("--token", required=True)
@@ -1064,6 +1066,10 @@ def main(argv: list[str] | None = None) -> int:
                               "session": (load_session(layout)
                                           if layout.session_file.is_file()
                                           else None)}, indent=2, default=str))
+        elif args.command in ("finish", "rollback"):
+            print(f"transfer {args.command}: not available until the "
+                  "freeze/cutover step is installed; nothing changed.")
+            return 1
         elif args.command == "receive":
             result = receive(layout, args.server, args.token,
                              skip_install=args.skip_install,
