@@ -64,9 +64,26 @@ class MenuUITests(unittest.TestCase):
                 self.assertGreaterEqual(result.count('╭'), 5)
                 self.assertGreaterEqual(result.count('╰'), 5)
                 self.assertIn('● OFF', result)
-                if width >= 58:
-                    self.assertIn('CPU 0.5 core', result)
-                    self.assertIn('RAM 512 MB', result)
+                if width >= 48:
+                    self.assertIn('CPU 0.5', result)
+                    self.assertIn('RAM 512MB', result)
+
+    def test_menu_is_compact_single_column(self):
+        # Boxes are sized to the longest title (~52 columns, not the
+        # terminal) with no blank lines, so the whole menu fits one
+        # window without scrolling.
+        for width in (120, 80, 40):
+            with self.subTest(width=width):
+                result = self.run_shell(
+                    "\ntest_execution_summary() { printf 'OFF|1|1024'; }; "
+                    "header; render_menu\n", width)
+                lines = result.splitlines()
+                self.assertLessEqual(len(lines), 35)
+                self.assertTrue(all(line.strip() for line in lines))
+                self.assertTrue(all(len(line) <= min(width, 52)
+                                    for line in lines))
+                self.assertEqual(result.count('╭'), 5)
+                self.assertEqual(result.count('╰'), 5)
 
     def test_test_execution_toggle_uses_safe_enable_disable(self):
         # OFF + confirm -> existing enable flow (self-test/broker/health);
