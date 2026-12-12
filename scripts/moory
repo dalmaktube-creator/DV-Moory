@@ -312,6 +312,23 @@ backup_restore_menu() {
   esac
 }
 
+transfer_menu() {
+  need_root; header
+  printf "${C_BOLD}TRANSFER TO A NEW SERVER${C_RESET}\n\n"
+  info "Creates a short one-time link; run its single command on the new server."
+  info "Everything else is automatic; only the DNS change stays with you."
+  printf "\n  1) Create one-time transfer link\n  2) Transfer status\n  3) Finish transfer (on the new server)\n  4) Roll back (on the old server)\n  0) Back\n"
+  local choice; choice=$(ask "Choose an option")
+  case "$choice" in
+    1) python3 /usr/local/lib/moory/transfer.py create-link --interactive;;
+    2) python3 /usr/local/lib/moory/transfer.py status;;
+    3) python3 /usr/local/lib/moory/transfer.py finish;;
+    4) python3 /usr/local/lib/moory/transfer.py rollback;;
+    0) return;;
+    *) warn "Invalid option";;
+  esac
+}
+
 menu_pair() {
   local left_number=$1 left_text=$2 right_number=${3:-} right_text=${4:-}
   printf "  ${C_CYAN}%2s${C_RESET}  %-27s" "$left_number" "$left_text"
@@ -329,7 +346,7 @@ render_menu() {
     menu_pair 7 'Restart MCP service'    3 'List repositories'
     menu_pair 8 'View service logs'      4 'Remove repository'
     menu_pair 9 'Backup & restore'      14 'Safe repository fetch'
-    menu_pair 11 'Update Moory'
+    menu_pair 11 'Update Moory'          17 'Transfer to new server'
     printf "\n  ${C_BOLD}${C_BLUE}%-31s %s${C_RESET}\n" 'CONNECTION & SECURITY' 'LAPTOP LAB'
     menu_pair 5 'GitHub authentication' 15 'Install isolated lab'
     menu_pair 6 'Notion connection info' 16 'Enable lab HTTPS (reload)'
@@ -337,7 +354,7 @@ render_menu() {
     menu_pair 12 'Domain, port & HTTPS'
   else
     menu_heading 'SYSTEM & MAINTENANCE'
-    menu_single 1 'System status'; menu_single 7 'Restart MCP service'; menu_single 8 'View service logs'; menu_single 9 'Backup & restore'; menu_single 11 'Update Moory'
+    menu_single 1 'System status'; menu_single 7 'Restart MCP service'; menu_single 8 'View service logs'; menu_single 9 'Backup & restore'; menu_single 11 'Update Moory'; menu_single 17 'Transfer to new server'
     menu_heading 'REPOSITORIES'
     menu_single 2 'Add repository'; menu_single 3 'List repositories'; menu_single 4 'Remove repository'; menu_single 14 'Safe repository fetch'
     menu_heading 'CONNECTION & SECURITY'
@@ -369,6 +386,7 @@ main_menu() {
       9) backup_restore_menu; pause;; 10) rotate_token; pause;; 11) /usr/local/lib/moory/update.sh; pause;;
       12) configure_endpoint; pause;; 13) /usr/local/lib/moory/uninstall.sh; exit 0;;
       14) safe_fetch_menu; pause;;
+      17) transfer_menu; pause;;
       15) domain=$(ask "Lab domain (separate from Moory)"); /opt/moory/scripts/install-lab.sh "$domain"; pause;;
       16) domain=$(ask "Lab domain"); /opt/moory/scripts/configure-lab-caddy.sh "$domain"; pause;;
       0) clear 2>/dev/null || true; exit 0;; *) warn "Invalid option"; sleep 1;;
@@ -393,5 +411,5 @@ auth_cli() {
 
 case ${1:-menu} in
   menu) main_menu;; status) system_status;; add) add_project;; list) list_projects;; remove) remove_project;; logs) show_logs;; restart) restart_service;; connection) show_connection;; fetch) safe_fetch_menu;; backup) backup_config;; restore) restore_config;; rotate-token) rotate_token;; update) need_root; /usr/local/lib/moory/update.sh;; token) shift; auth_cli identity.py "$@";; oauth) shift; auth_cli oauth.py "$@";; lab-install) /opt/moory/scripts/install-lab.sh "${2:-}";; lab-enable) /opt/moory/scripts/configure-lab-caddy.sh "${2:-}";;
-  *) echo "Usage: moory [menu|status|add|list|remove|logs|restart|connection|fetch|backup|restore|rotate-token|update|token create|list|revoke|rotate|oauth enroll-passkey|list-clients|revoke-client|report|lab-install DOMAIN|lab-enable DOMAIN]"; exit 2;;
+  *) echo "Usage: moory [menu|transfer|status|add|list|remove|logs|restart|connection|fetch|backup|restore|rotate-token|update|token create|list|revoke|rotate|oauth enroll-passkey|list-clients|revoke-client|report|lab-install DOMAIN|lab-enable DOMAIN]"; exit 2;;
 esac

@@ -1,0 +1,107 @@
+"""Transfer PR3 tests: one-time link session, daemon hello, staged
+receive, recipient binding, expiry, Caddy route, bootstrap script."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_transfer_bundle as tb
+
+transfer = tb.transfer
+
+
+class LinkTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        if not shutil.which("age"):
+            bindir = base / "bin"; bindir.mkdir()
+            for name, body in (("age", tb.FAKE_AGE), ("age-keygen", tb.FAKE_KEYGEN)):
+                path = bindir / name
+                path.write_text(body); os.chmod(path, 0o755)
+            old = os.environ["PATH"]
+            os.environ["PATH"] = f"{bindir}:{old}"
+            self.addCleanup(os.environ.__setitem__, "PATH", old)
+        self.old = tb.make_server(base / "old")
+        self.new = transfer.Layout(prefix=base / "new")
+        site = self.old.p("etc/caddy/conf.d/moory.caddy")
+        site.parent.mkdir(parents=True, exist_ok=True)
+        site.write_text("https://moory.example.org:443 {\n"
+                        "    reverse_proxy 127.0.0.1:8787 {\n    }\n}\n")
+        self.daemon = transfer.TransferDaemon(self.old, port=0)
+        self.daemon.httpd = ThreadingHTTPServer(("127.0.0.1", 0),
+                                                self.daemon.handler_class())
+        self.port = self.daemon.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.daemon.httpd.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+        self.addCleanup(self.daemon.httpd.shutdown)
+
+    def test_link_hello_receive_end_to_end_staged(self):
+        info = transfer.create_session(self.old)
+        self.assertIn("/moory-transfer/bootstrap/", info["link"])
+        self.assertTrue(info["command"].startswith("curl -fsSL https://"))
+        token = info["link"].rsplit("/", 1)[1]
+        # Bootstrap script pins the exact commit and carries the token once.
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}/moory-transfer/bootstrap/{token}") as resp:
+            script = resp.read().decode()
+        self.assertIn("a" * 40, script)
+        self.assertIn("transfer.py receive", script)
+        # Staged receive: trial decrypt, apply, old stays primary.
+        result = transfer.receive(self.new, f"http://127.0.0.1:{self.port}",
+                                  token, skip_install=True, skip_clone=True)
+        self.assertEqual(result["manifest"]["epoch"], info["epoch"])
+        self.assertEqual(self.new.transfer_state()["state"], "staging")
+        self.assertTrue(self.new.p("srv/moory/state/oauth.json").is_file())
+        session = transfer.load_session(self.old)
+        self.assertEqual(session["state"], "staged-sent")
+        self.assertEqual(session["bound_recipient"], result["recipient"])
+
+    def test_wrong_token_and_recipient_binding(self):
+        info = transfer.create_session(self.old)
+        token = info["link"].rsplit("/", 1)[1]
+        with self.assertRaises(transfer.TransferError):
+            transfer.check_session(self.old, "wrong-token")
+        transfer.check_session(self.old, token, "age1" + "q" * 58)
+        with self.assertRaises(transfer.TransferError):
+            transfer.check_session(self.old, token, "age1" + "z" * 58)
+
+    def test_dirty_stops_link_creation_by_default(self):
+        dirty = tb.make_server(Path(self.tmp.name) / "dirty", dirty=True)
+        with self.assertRaises(transfer.TransferError):
+            transfer.create_session(dirty)
+        info = transfer.create_session(dirty, allow_dirty=True)
+        self.assertEqual(info["attention"], ["demo"])
+
+    def test_expired_link_is_refused(self):
+        info = transfer.create_session(self.old, ttl=-1)
+        token = info["link"].rsplit("/", 1)[1]
+        with self.assertRaises(transfer.TransferError):
+            transfer.check_session(self.old, token)
+
+    def test_caddy_route_add_and_remove(self):
+        transfer.caddy_route(self.old, add=True)
+        text = self.old.p("etc/caddy/conf.d/moory.caddy").read_text()
+        self.assertIn("handle_path /moory-transfer/*", text)
+        self.assertLess(text.index("/moory-transfer/"),
+                        text.index("reverse_proxy 127.0.0.1:8787"))
+        transfer.caddy_route(self.old, add=True)  # idempotent
+        self.assertEqual(text.count("/moory-transfer/"),
+                         self.old.p("etc/caddy/conf.d/moory.caddy")
+                         .read_text().count("/moory-transfer/"))
+        transfer.caddy_route(self.old, add=False)
+        self.assertNotIn("/moory-transfer/",
+                         self.old.p("etc/caddy/conf.d/moory.caddy").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

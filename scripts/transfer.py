@@ -570,6 +570,417 @@ def verify_bundle(identity: Path, bundle: Path) -> tuple[dict, dict[str, bytes]]
     return parse_bundle(age_decrypt(identity, bundle.read_bytes()))
 
 
+# ------------------------------------------------- one-time link (PR3) --
+# Owner flow: menu "Transfer" -> short one-time bootstrap link -> one
+# command on the new server.  The old server serves the link through its
+# existing Caddy site (no new firewall port): a temporary handle_path
+# route proxies /moory-transfer/* to a loopback daemon that only lives
+# for the session.  The token is stored hashed, expires in 30 minutes,
+# binds to the first age recipient that says hello, and dies after use.
+import hashlib as _hashlib
+import hmac as _hmac
+import secrets as _secrets
+import threading as _threading
+import urllib.request as _urlreq
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TRANSFER_PORT = 8799
+SESSION_TTL = 1800
+MAX_FAILED_ATTEMPTS = 20
+
+
+def _token_hash(token: str) -> str:
+    return _hashlib.sha256(token.encode()).hexdigest()
+
+
+def create_session(layout: Layout, *, allow_dirty: bool = False,
+                   include_lab: bool = True, new_domain: str = "",
+                   ttl: int = SESSION_TTL) -> dict:
+    report = preflight(layout)
+    if not report["domain"]:
+        raise TransferError("no public domain is configured; configure the "
+                            "domain/HTTPS first so the new server can reach "
+                            "this one through the existing Caddy site")
+    if report["attention"] and not allow_dirty:
+        raise TransferError(
+            "projects with uncommitted/unpushed work: "
+            + ", ".join(report["attention"])
+            + ". Commit+push, or choose the conscious allow-dirty option.")
+    if new_domain and not (DOMAIN_RE.match(new_domain) and "." in new_domain):
+        raise TransferError(f"invalid new domain: {new_domain}")
+    state = layout.transfer_state()
+    if state.get("state") == "fenced":
+        raise TransferError("this server is fenced (already transferred away); "
+                            "roll back first if that was a mistake")
+    token = _secrets.token_urlsafe(32)
+    session = {
+        "token_hash": _token_hash(token),
+        "epoch": int(state.get("epoch", 0)) + 1,
+        "created_at": int(time.time()), "expires_at": int(time.time()) + ttl,
+        "allow_dirty": allow_dirty, "include_lab": include_lab,
+        "new_domain": new_domain, "bound_recipient": None,
+        "state": "awaiting", "failed_attempts": 0,
+        "source_commit": report["source_commit"], "domain": report["domain"],
+        "https_port": report["https_port"],
+    }
+    layout.session_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = layout.session_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(session, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(layout.session_file)
+    authority = report["domain"]
+    if report["https_port"] != 443:
+        authority += f":{report['https_port']}"
+    link = f"https://{authority}/moory-transfer/bootstrap/{token}"
+    return {"link": link, "command": f"curl -fsSL {link} | sudo bash",
+            "epoch": session["epoch"], "expires_at": session["expires_at"],
+            "attention": report["attention"], "lab": report["lab"],
+            "projects": [p["name"] for p in report["projects"]]}
+
+
+def load_session(layout: Layout) -> dict:
+    if not layout.session_file.is_file():
+        raise TransferError("no transfer session; create a link first")
+    return json.loads(layout.session_file.read_text())
+
+
+def save_session(layout: Layout, session: dict) -> None:
+    tmp = layout.session_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(session, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(layout.session_file)
+
+
+def check_session(layout: Layout, token: str, recipient: str | None = None) -> dict:
+    session = load_session(layout)
+    if int(time.time()) > session["expires_at"] and session["state"] not in ("fenced",):
+        raise TransferError("transfer link expired; create a new one from the menu")
+    if not _hmac.compare_digest(_token_hash(token), session["token_hash"]):
+        session["failed_attempts"] = session.get("failed_attempts", 0) + 1
+        if session["failed_attempts"] >= MAX_FAILED_ATTEMPTS:
+            layout.session_file.unlink(missing_ok=True)
+            raise TransferError("too many failed attempts; session destroyed")
+        save_session(layout, session)
+        raise TransferError("invalid transfer token")
+    if recipient is not None:
+        if not AGE_RECIPIENT_RE.match(recipient):
+            raise TransferError("invalid age recipient")
+        bound = session.get("bound_recipient")
+        if bound and bound != recipient:
+            raise TransferError("transfer link is already bound to another "
+                                "new server; create a new link if that was not you")
+        if not bound:
+            session["bound_recipient"] = recipient
+            session["state"] = "bound"
+            save_session(layout, session)
+    return session
+
+
+def bootstrap_script(session: dict, token: str) -> str:
+    commit = session["source_commit"]
+    authority = session["domain"]
+    if session["https_port"] != 443:
+        authority += f":{session['https_port']}"
+    return f"""#!/usr/bin/env bash
+# Moory transfer bootstrap (one-time link). Installs the pinned version
+# and hands over to the transfer receiver; no prompts, no secrets typed.
+set -Eeuo pipefail
+[[ ${{EUID}} -eq 0 ]] || {{ echo "Run with sudo." >&2; exit 1; }}
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y git curl ca-certificates age python3
+REPO_URL=https://github.com/dalmaktube-creator/DV-Moory.git
+if [[ -d /opt/moory/.git ]]; then
+  git -C /opt/moory fetch --tags origin
+  git -C /opt/moory fetch origin {commit} || true
+  git -C /opt/moory checkout --detach {commit}
+else
+  rm -rf /opt/moory
+  git clone --depth 1 --branch main "$REPO_URL" /opt/moory
+  git -C /opt/moory fetch --depth 1 origin {commit} || true
+  git -C /opt/moory checkout --detach {commit}
+fi
+[[ $(git -C /opt/moory rev-parse HEAD) == {commit} ]] || {{ echo "Pinned commit checkout failed" >&2; exit 1; }}
+exec python3 /opt/moory/scripts/transfer.py receive \\
+  --server https://{authority} --token {token}
+"""
+
+
+CADDY_ROUTE = """    handle_path /moory-transfer/* {
+        reverse_proxy 127.0.0.1:%d
+    }
+""" % TRANSFER_PORT
+
+
+def caddy_route(layout: Layout, *, add: bool) -> None:
+    """Add/remove the temporary transfer route in the managed Caddy site."""
+    site = layout.p("etc/caddy/conf.d/moory.caddy")
+    if not site.is_file():
+        if add:
+            raise TransferError("Caddy site /etc/caddy/conf.d/moory.caddy not found")
+        return
+    text = site.read_text()
+    if add and "/moory-transfer/" not in text:
+        marker = "    reverse_proxy 127.0.0.1:"
+        if marker not in text:
+            raise TransferError("managed Caddy site has an unexpected shape; "
+                                "refusing to edit it")
+        text = text.replace(marker, CADDY_ROUTE + marker, 1)
+        site.write_text(text)
+    elif not add and "/moory-transfer/" in text:
+        site.write_text(text.replace(CADDY_ROUTE, "", 1))
+    else:
+        return
+    if str(layout.prefix) == "/":
+        run(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"])
+        run(["systemctl", "reload", "caddy"], check=False)
+
+
+class TransferDaemon:
+    """Loopback-only session server; Caddy terminates TLS in front."""
+
+    def __init__(self, layout: Layout, port: int = TRANSFER_PORT):
+        self.layout = layout
+        self.port = port
+        self.httpd: ThreadingHTTPServer | None = None
+
+    def handler_class(self):
+        daemon = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # never log tokens/URLs
+                pass
+
+            def _send(self, code, body: bytes, ctype="application/json"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _json(self, code, obj):
+                self._send(code, (json.dumps(obj) + "\n").encode())
+
+            def _body(self) -> dict:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 65536:
+                    raise TransferError("request too large")
+                return json.loads(self.rfile.read(length) or b"{}")
+
+            def do_GET(self):
+                self.path = self.path.removeprefix("/moory-transfer")
+                try:
+                    if self.path.startswith("/bootstrap/"):
+                        token = self.path[len("/bootstrap/"):]
+                        session = check_session(daemon.layout, token)
+                        self._send(200, bootstrap_script(session, token).encode(),
+                                   "text/x-shellscript")
+                    elif self.path == "/status":
+                        session = load_session(daemon.layout)
+                        self._json(200, {k: session.get(k) for k in
+                                         ("state", "epoch", "expires_at")})
+                    else:
+                        self._json(404, {"error": "not found"})
+                except TransferError as exc:
+                    self._json(403, {"error": str(exc)})
+
+            def do_POST(self):
+                self.path = self.path.removeprefix("/moory-transfer")
+                try:
+                    body = self._body()
+                    token = body.get("token", "")
+                    if self.path == "/hello":
+                        session = check_session(daemon.layout, token,
+                                                body.get("recipient", ""))
+                        plaintext = build_bundle(
+                            daemon.layout, epoch=session["epoch"],
+                            allow_dirty=session["allow_dirty"],
+                            include_lab=session["include_lab"], kind="full")
+                        if session.get("new_domain"):
+                            plaintext = _with_new_domain(plaintext,
+                                                         session["new_domain"])
+                        ciphertext = age_encrypt(session["bound_recipient"], plaintext)
+                        session["state"] = "staged-sent"
+                        save_session(daemon.layout, session)
+                        self._send(200, ciphertext, "application/octet-stream")
+                    elif self.path == "/ready":
+                        session = check_session(daemon.layout, token,
+                                                body.get("recipient", ""))
+                        ciphertext = daemon.on_ready(session)
+                        self._send(200, ciphertext, "application/octet-stream")
+                        _threading.Thread(target=daemon.shutdown_soon,
+                                          daemon=True).start()
+                    elif self.path == "/abort":
+                        check_session(daemon.layout, token)
+                        daemon.abort()
+                        self._json(200, {"ok": True})
+                    else:
+                        self._json(404, {"error": "not found"})
+                except TransferError as exc:
+                    self._json(403, {"error": str(exc)})
+                except Exception as exc:  # fail loudly, keep daemon alive
+                    self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+        return Handler
+
+    def on_ready(self, session: dict) -> bytes:
+        raise TransferError("freeze/cutover is not available in this build")
+
+    def abort(self) -> None:
+        self.layout.session_file.unlink(missing_ok=True)
+        caddy_route(self.layout, add=False)
+        _threading.Thread(target=self.shutdown_soon, daemon=True).start()
+
+    def shutdown_soon(self) -> None:
+        time.sleep(0.5)
+        if self.httpd:
+            self.httpd.shutdown()
+
+    def serve(self) -> None:
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port),
+                                         self.handler_class())
+        try:
+            self.httpd.serve_forever()
+        finally:
+            self.httpd.server_close()
+
+
+def _with_new_domain(plaintext: bytes, new_domain: str) -> bytes:
+    manifest, payload = parse_bundle(plaintext)
+    manifest["new_domain"] = new_domain
+    # Rebuild tar with the amended manifest (checksums unchanged).
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        raw = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+        info = tarfile.TarInfo("manifest.json"); info.size = len(raw); info.mode = 0o600
+        tar.addfile(info, io.BytesIO(raw))
+        modes = {f["dest"]: f["mode"] for f in manifest["files"]}
+        for dest, data in sorted(payload.items()):
+            info = tarfile.TarInfo(f"payload/{dest}")
+            info.size = len(data); info.mode = modes[dest]
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _post(server: str, path: str, obj: dict, timeout: int = 900) -> bytes:
+    req = _urlreq.Request(server.rstrip("/") + "/moory-transfer" + path,
+                          data=json.dumps(obj).encode(),
+                          headers={"Content-Type": "application/json"},
+                          method="POST")
+    try:
+        with _urlreq.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except _urlreq.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:400]
+        raise TransferError(f"old server refused {path}: {detail}") from exc
+
+
+def clone_projects(layout: Layout, manifest: dict) -> list[str]:
+    """Reclone clean projects; transferred dirty clones are already here."""
+    done = []
+    transferred = {r["name"] for r in manifest.get("transferred_repos", [])}
+    ssh_config = layout.p("srv/moory/.ssh/config")
+    ssh_text = ssh_config.read_text(errors="replace") if ssh_config.is_file() else ""
+    token_file = layout.p("srv/moory/config/github-token")
+    for proj in manifest.get("projects", []):
+        name, repo, branch = proj["name"], proj["repo"], proj["branch"] or "main"
+        path = layout.p(proj["path"] or f"/srv/moory/repos/{name}")
+        if name in transferred or (path / ".git").exists():
+            done.append(name)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        alias = f"github-moory-{name.replace('_', '-')}"
+        env = dict(os.environ, HOME=str(layout.p("srv/moory")),
+                   GIT_TERMINAL_PROMPT="0")
+        askpass = None
+        if f"Host {alias}" in ssh_text:
+            url = f"git@{alias}:{repo}.git"
+        else:
+            url = f"https://github.com/{repo}.git"
+            if token_file.is_file():
+                fd, askpass = tempfile.mkstemp(prefix="moory-askpass-")
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(f"#!/bin/sh\ncat {token_file}\n")
+                os.chmod(askpass, 0o700)
+                env["GIT_ASKPASS"] = askpass
+                env["GIT_USERNAME"] = "x-access-token"
+        try:
+            proc = subprocess.run(
+                ["git", "clone", "--branch", branch, url, str(path)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=1800)
+            if proc.returncode != 0:
+                raise TransferError(
+                    f"clone of {name} failed: "
+                    f"{proc.stderr.decode(errors='replace')[:300]}")
+        finally:
+            if askpass:
+                os.unlink(askpass)
+        head = git(path, "rev-parse", "HEAD")
+        if proj.get("head") and head != proj["head"]:
+            print(f"note: {name} HEAD moved since export "
+                  f"({proj['head'][:8]} -> {head[:8]}); using current {branch}")
+        done.append(name)
+    return done
+
+
+def staged_install(layout: Layout, manifest: dict) -> None:
+    """Install the pinned version unattended, Caddy deferred to cutover."""
+    env = layout.install_env()
+    answer = layout.p("etc/moory/transfer-answer.env")
+    domain = manifest.get("new_domain") or manifest.get("domain", "")
+    lines = {
+        "MOORY_ROOT": manifest.get("root", "/srv/moory"),
+        "MOORY_PORT": str(manifest.get("port", 8787)),
+        "MOORY_DOMAIN": domain,
+        "MOORY_HTTPS_PORT": str(manifest.get("https_port", 443)),
+        "MOORY_CONFIGURE_CADDY": "0",
+        "MOORY_GITHUB_AUTH_MODE": "existing",
+        "MOORY_SOURCE_REF": manifest["source_commit"],
+    }
+    for key in ("MOORY_TOOL_PROFILE", "MOORY_READ_ONLY", "MOORY_LEGACY_TOKEN_DISABLED"):
+        if env.get(key):
+            lines[key] = env[key]
+    answer.parent.mkdir(parents=True, exist_ok=True)
+    answer.write_text("".join(f"{k}={v}\n" for k, v in lines.items()))
+    os.chmod(answer, 0o600)
+    installer = layout.p("opt/moory/scripts/install.sh")
+    if not installer.is_file():
+        raise TransferError(f"pinned installer not found: {installer}")
+    run([str(installer), "--unattended", "--config", str(answer)], timeout=1800)
+    answer.unlink(missing_ok=True)
+
+
+def receive(layout: Layout, server: str, token: str, *,
+            skip_install: bool = False, skip_clone: bool = False) -> dict:
+    """New-server side, staged phase: bundle -> trial decrypt -> install
+    pinned -> clones -> loopback health.  The old server is still the
+    live primary throughout; nothing here is reachable from outside."""
+    identity = layout.p("etc/moory/transfer-age.key")
+    recipient = age_keygen(identity)
+    print("Contacting the old server and downloading the encrypted bundle...")
+    ciphertext = _post(server, "/hello", {"token": token, "recipient": recipient})
+    bundle_path = layout.p("run/moory-transfer/bundle.age")
+    bundle_path.parent.mkdir(parents=True, exist_ok=True)
+    bundle_path.write_bytes(ciphertext)
+    os.chmod(bundle_path, 0o600)
+    # Trial decryption + checksum verification BEFORE anything is applied
+    # and long before the old server freezes.
+    manifest, payload = verify_bundle(identity, bundle_path)
+    print(f"Bundle verified: epoch {manifest['epoch']}, "
+          f"{len(payload)} files, pinned commit {manifest['source_commit'][:8]}")
+    apply_bundle(layout, manifest, payload, state="staging")
+    if not skip_install:
+        print("Installing the pinned Moory version (unattended, no Caddy yet)...")
+        staged_install(layout, manifest)
+        # Installer rewrites install.env; re-apply state/registry exactly.
+        apply_bundle(layout, manifest, payload, state="staging")
+    if not skip_clone:
+        print("Cloning clean projects (dirty ones arrived in the bundle)...")
+        clone_projects(layout, manifest)
+    return {"manifest": manifest, "recipient": recipient,
+            "identity": str(identity), "bundle": str(bundle_path)}
+
 # ----------------------------------------------------------------- CLI --
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="moory transfer", description=__doc__)
@@ -582,6 +993,19 @@ def main(argv: list[str] | None = None) -> int:
     exp.add_argument("--allow-dirty", action="store_true",
                      help="transfer dirty/unpushed clones whole instead of stopping")
     exp.add_argument("--no-lab", action="store_true")
+    link = sub.add_parser("create-link", help="menu flow: one-time bootstrap link")
+    link.add_argument("--allow-dirty", action="store_true")
+    link.add_argument("--no-lab", action="store_true")
+    link.add_argument("--new-domain", default="")
+    link.add_argument("--interactive", action="store_true",
+                      help="ask about dirty projects instead of stopping")
+    sub.add_parser("serve", help="run the loopback transfer daemon (session)")
+    sub.add_parser("status", help="show transfer session/state")
+    recv = sub.add_parser("receive", help="new-server staged receive")
+    recv.add_argument("--server", required=True)
+    recv.add_argument("--token", required=True)
+    recv.add_argument("--skip-install", action="store_true")
+    recv.add_argument("--skip-clone", action="store_true")
     for name in ("verify", "import"):
         cmd = sub.add_parser(name, help=f"{name} an age-encrypted bundle")
         cmd.add_argument("--identity", required=True, type=Path)
@@ -600,6 +1024,51 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({k: manifest[k] for k in
                               ("epoch", "kind", "source_commit", "domain")}, indent=2))
             print(f"OK: {len(manifest['files'])} files, checksums verified")
+        elif args.command == "create-link":
+            allow = args.allow_dirty
+            if args.interactive and not allow:
+                report = preflight(layout)
+                if report["attention"]:
+                    print("Projects with uncommitted/unpushed work: "
+                          + ", ".join(report["attention"]))
+                    print("1) Stop (commit+push first)  "
+                          "2) Transfer the full dirty clone in the bundle")
+                    choice = input("Choose [1]: ").strip()
+                    if choice != "2":
+                        print("Transfer cancelled; nothing changed.")
+                        return 0
+                    allow = True
+            info = create_session(layout, allow_dirty=allow,
+                                  include_lab=not args.no_lab,
+                                  new_domain=args.new_domain)
+            caddy_route(layout, add=True)
+            # Daemon lives only for this session, detached from the menu.
+            daemon_cmd = [sys.executable,
+                          "/usr/local/lib/moory/transfer.py", "serve"]
+            if shutil.which("systemd-run") and str(layout.prefix) == "/":
+                run(["systemd-run", "--unit=moory-transfer", "--collect",
+                     "--quiet", *daemon_cmd], check=False)
+            else:
+                subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            print("\nRun this ONE command on the NEW server (link expires "
+                  "in 30 minutes, works once):\n")
+            print(f"  {info['command']}\n")
+            print("Everything else is automatic. Only the DNS change "
+                  "stays with you; the receiver will tell you when.")
+        elif args.command == "serve":
+            TransferDaemon(layout).serve()
+        elif args.command == "status":
+            print(json.dumps({"state": layout.transfer_state(),
+                              "session": (load_session(layout)
+                                          if layout.session_file.is_file()
+                                          else None)}, indent=2, default=str))
+        elif args.command == "receive":
+            result = receive(layout, args.server, args.token,
+                             skip_install=args.skip_install,
+                             skip_clone=args.skip_clone)
+            print("Staged and verified. Old server is still primary.")
         elif args.command == "import":
             manifest, payload = verify_bundle(args.identity, args.bundle)
             apply_bundle(layout, manifest, payload)
