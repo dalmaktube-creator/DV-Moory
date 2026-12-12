@@ -1283,10 +1283,23 @@ exec python3 /opt/moory/scripts/transfer.py receive \\
     return script
 
 
-CADDY_ROUTE = """    handle_path /moory-transfer/* {
-        reverse_proxy 127.0.0.1:%d
-    }
-""" % TRANSFER_PORT
+# configure-caddy.sh runs `caddy fmt --overwrite` on the managed site,
+# which rewrites indentation to tabs; older/hand-written sites may use
+# spaces. Accept either known shape, anchored to the loopback proxy
+# line, and insert the route in the file's own indentation style.
+_CADDY_PROXY_RE = re.compile(
+    r"^([ \t]*)reverse_proxy[ \t]+127\.0\.0\.1:\d+\b", re.M)
+_CADDY_ROUTE_RE = re.compile(
+    r"^[ \t]*handle_path /moory-transfer/\* \{[ \t]*\n"
+    r"[ \t]*reverse_proxy[ \t]+127\.0\.0\.1:\d+[ \t]*\n"
+    r"[ \t]*\}[ \t]*\n", re.M)
+
+
+def _caddy_route_text(indent: str) -> str:
+    inner = indent + ("\t" if "\t" in indent else "    ")
+    return (f"{indent}handle_path /moory-transfer/* {{\n"
+            f"{inner}reverse_proxy 127.0.0.1:{TRANSFER_PORT}\n"
+            f"{indent}}}\n")
 
 
 def caddy_route(layout: Layout, *, add: bool) -> None:
@@ -1298,14 +1311,19 @@ def caddy_route(layout: Layout, *, add: bool) -> None:
         return
     text = site.read_text()
     if add and "/moory-transfer/" not in text:
-        marker = "    reverse_proxy 127.0.0.1:"
-        if marker not in text:
+        match = _CADDY_PROXY_RE.search(text)
+        if match is None:
             raise TransferError("managed Caddy site has an unexpected shape; "
                                 "refusing to edit it")
-        text = text.replace(marker, CADDY_ROUTE + marker, 1)
+        route = _caddy_route_text(match.group(1))
+        text = text[:match.start()] + route + text[match.start():]
         site.write_text(text)
     elif not add and "/moory-transfer/" in text:
-        site.write_text(text.replace(CADDY_ROUTE, "", 1))
+        cleaned, removed = _CADDY_ROUTE_RE.subn("", text, count=1)
+        if not removed:
+            raise TransferError("managed Caddy site has an unexpected shape; "
+                                "refusing to edit it")
+        site.write_text(cleaned)
     else:
         return
     if str(layout.prefix) == "/":
