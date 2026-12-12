@@ -58,7 +58,8 @@ class LinkTests(unittest.TestCase):
         self.assertIn("transfer.py receive", script)
         # Staged receive: trial decrypt, apply, old stays primary.
         result = transfer.receive(self.new, f"http://127.0.0.1:{self.port}",
-                                  token, skip_install=True, skip_clone=True)
+                                  token, skip_install=True, skip_clone=True,
+                                  staged_only=True)
         self.assertEqual(result["manifest"]["epoch"], info["epoch"])
         self.assertEqual(self.new.transfer_state()["state"], "staging")
         self.assertTrue(self.new.p("srv/moory/state/oauth.json").is_file())
