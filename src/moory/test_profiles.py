@@ -8,19 +8,35 @@ broker re-reads and re-validates this same schema before running
 anything.  Nothing in this module executes code.
 
 Defaults are safe: a project without ``test_profiles`` has no runnable
-profile, and every profile defaults to ``enabled: false``.  Resource
-requests above the hard caps for the small (2-core) server are rejected
-at validation time, never silently clamped upward.
+profile, and every profile defaults to ``enabled: false``.
+
+CPU/RAM allocation is the operator's decision, made in the Moory menu
+(``moory test-execution resources``): default 1 core / 1024 MB, minimum
+0.25 core / 256 MB, maximum the server's own capacity.  The broker
+applies the lowest of profile, operator allocation and server capacity,
+so no layer can widen another.  Values below the minimum or above the
+server capacity are rejected at setting time, never silently clamped.
 """
 from __future__ import annotations
 
+import os
 import re
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
-# Hard caps for the 2-core server (owner decision, phase 2 proposal §7.6).
-# A profile may ask for less, never more.
-MAX_MEMORY_MB = 1024
-MAX_CPU_PERCENT = 100          # one core
+# Operator resource allocation (owner decision): the menu sets CPU/RAM
+# between the minimum and the server capacity; the default stays the
+# conservative 1 core / 1 GB that suits the small (1-2 core) servers.
+MIN_MEMORY_MB = 256
+MIN_CPU_PERCENT = 25           # 0.25 core
+DEFAULT_MEMORY_MB = 1024
+DEFAULT_CPU_PERCENT = 100      # one core
+# Absolute sanity ceilings for a stored profile/allocation value, far
+# above any real server here; the effective cap is always the lowest of
+# profile, operator allocation and detected server capacity.
+MAX_MEMORY_MB = 1_048_576
+MAX_CPU_PERCENT = 25_600       # 256 cores
 MAX_TIMEOUT_SECONDS = 300      # five minutes
 MAX_TASKS = 256
 MAX_OUTPUT_BYTES = 1_000_000
@@ -149,17 +165,18 @@ def validate_profile(profile_id: Any, raw: Any) -> dict[str, Any]:
             f"test profile {profile_id}: network must be 'none' "
             "(provisioning with network is a separate, later decision)")
     limits = {}
-    for key, default, cap in (
-            ("timeout_seconds", 300, MAX_TIMEOUT_SECONDS),
-            ("memory_mb", 1024, MAX_MEMORY_MB),
-            ("cpu_percent", 100, MAX_CPU_PERCENT),
-            ("tasks_max", 128, MAX_TASKS),
-            ("output_bytes", 262_144, MAX_OUTPUT_BYTES)):
+    for key, default, floor, cap in (
+            ("timeout_seconds", 300, 1, MAX_TIMEOUT_SECONDS),
+            ("memory_mb", DEFAULT_MEMORY_MB, MIN_MEMORY_MB, MAX_MEMORY_MB),
+            ("cpu_percent", DEFAULT_CPU_PERCENT, MIN_CPU_PERCENT,
+             MAX_CPU_PERCENT),
+            ("tasks_max", 128, 1, MAX_TASKS),
+            ("output_bytes", 262_144, 1, MAX_OUTPUT_BYTES)):
         value = raw.get(key, default)
-        if not _is_int(value) or not 1 <= value <= cap:
+        if not _is_int(value) or not floor <= value <= cap:
             raise ProfileError(
                 f"test profile {profile_id}: {key} must be an integer "
-                f"between 1 and {cap}")
+                f"between {floor} and {cap}")
         limits[key] = value
     pythonpath = raw.get("pythonpath", [])
     if not isinstance(pythonpath, list) or len(pythonpath) > 8:
@@ -219,19 +236,22 @@ def profile_summary(profiles: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def python_unit_profile(*, enabled: bool = False) -> dict[str, Any]:
+def python_unit_profile(*, enabled: bool = False,
+                        cpu_percent: int = DEFAULT_CPU_PERCENT,
+                        memory_mb: int = DEFAULT_MEMORY_MB) -> dict[str, Any]:
     """The phase-2b starter profile (dv-moory / dv-lab), disabled by default.
 
     Selectors become unittest module names; with no selector the whole
-    ``tests/`` tree is discovered.  Caps are the hard server caps.
+    ``tests/`` tree is discovered.  CPU/RAM carry the operator's menu
+    allocation (default 1 core / 1024 MB).
     """
     return validate_profile("python-unit", {
         "enabled": enabled,
         "argv": ["{python}", "-m", "unittest", _SELECTOR_PLACEHOLDER],
         "default_args": ["discover", "-v", "-s", "tests", "-p", "test_*.py"],
         "timeout_seconds": MAX_TIMEOUT_SECONDS,
-        "memory_mb": MAX_MEMORY_MB,
-        "cpu_percent": MAX_CPU_PERCENT,
+        "memory_mb": memory_mb,
+        "cpu_percent": cpu_percent,
         "tasks_max": 128,
         "output_bytes": 262_144,
         "network": "none",
@@ -239,6 +259,140 @@ def python_unit_profile(*, enabled: bool = False) -> dict[str, Any]:
         "env": {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"},
         "selector_kind": "python-test-file",
     })
+
+
+# --- operator resource allocation ------------------------------------------
+
+def server_capacity() -> dict[str, int]:
+    """Detected server capacity: CPU cores (as percent) and total RAM MB.
+
+    CPU uses the affinity mask when available so a container/cpuset is
+    honoured; RAM uses MemTotal.  Falls back to conservative defaults
+    (1 core / 1024 MB) when detection fails, never to "unlimited".
+    """
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cores = os.cpu_count() or 1
+    cores = max(1, int(cores))
+    memory_mb = 0
+    try:
+        for line in Path("/proc/meminfo").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                memory_mb = int(line.split()[1]) // 1024
+                break
+    except (OSError, ValueError, IndexError):
+        memory_mb = 0
+    if memory_mb <= 0:
+        try:
+            memory_mb = (os.sysconf("SC_PHYS_PAGES")
+                         * os.sysconf("SC_PAGE_SIZE")) // (1024 * 1024)
+        except (ValueError, OSError, AttributeError):
+            memory_mb = 0
+    if memory_mb <= 0:
+        memory_mb = DEFAULT_MEMORY_MB
+    return {"cpu_cores": cores, "cpu_percent": cores * 100,
+            "memory_mb": int(memory_mb)}
+
+
+def default_resources() -> dict[str, int]:
+    return {"cpu_percent": DEFAULT_CPU_PERCENT,
+            "memory_mb": DEFAULT_MEMORY_MB}
+
+
+def validate_resources(cpu_percent: Any, memory_mb: Any,
+                       capacity: dict[str, int] | None = None,
+                       ) -> dict[str, int]:
+    """Validate an operator allocation against minimum and capacity.
+
+    Raises ProfileError with an operator-facing message naming the
+    minimum, the requested value and the server capacity.
+    """
+    capacity = capacity or server_capacity()
+    if not _is_int(cpu_percent):
+        raise ProfileError("CPU allocation must be a number of cores, "
+                           "e.g. 0.5")
+    if not _is_int(memory_mb):
+        raise ProfileError("RAM allocation must be a whole number of MB, "
+                           "e.g. 512")
+    if cpu_percent < MIN_CPU_PERCENT:
+        raise ProfileError(
+            f"CPU allocation {cpu_percent / 100:g} core is below the "
+            f"minimum {MIN_CPU_PERCENT / 100:g} core")
+    if cpu_percent > capacity["cpu_percent"]:
+        raise ProfileError(
+            f"CPU allocation {cpu_percent / 100:g} cores exceeds this "
+            f"server's capacity of {capacity['cpu_cores']} core(s)")
+    if memory_mb < MIN_MEMORY_MB:
+        raise ProfileError(
+            f"RAM allocation {memory_mb} MB is below the minimum "
+            f"{MIN_MEMORY_MB} MB")
+    if memory_mb > capacity["memory_mb"]:
+        raise ProfileError(
+            f"RAM allocation {memory_mb} MB exceeds this server's "
+            f"capacity of {capacity['memory_mb']} MB")
+    return {"cpu_percent": cpu_percent, "memory_mb": memory_mb}
+
+
+def parse_cpu_cores(text: Any) -> int:
+    """'0.5' -> 50 (percent of one core); hundredths are the finest step."""
+    try:
+        cores = Decimal(str(text).strip())
+    except InvalidOperation as error:
+        raise ProfileError(
+            f"invalid CPU allocation {text!r}: use cores, e.g. 0.5"
+        ) from error
+    if not cores.is_finite():
+        raise ProfileError(f"invalid CPU allocation {text!r}")
+    percent = cores * 100
+    if percent != percent.to_integral_value():
+        raise ProfileError(
+            "CPU allocation supports hundredths of a core, e.g. 0.25, "
+            "0.5, 1, 1.5")
+    return int(percent)
+
+
+def parse_memory_mb(text: Any) -> int:
+    """'512' / '512MB' / '1GB' / '0.5GB' -> whole MB."""
+    raw = str(text).strip().upper().replace(" ", "")
+    factor = 1
+    for suffix, mult in (("GB", 1024), ("G", 1024), ("MB", 1), ("M", 1)):
+        if raw.endswith(suffix):
+            raw, factor = raw[:-len(suffix)], mult
+            break
+    try:
+        value = Decimal(raw) * factor
+    except InvalidOperation as error:
+        raise ProfileError(
+            f"invalid RAM allocation {text!r}: use MB, e.g. 512 or 1GB"
+        ) from error
+    if not value.is_finite() or value != value.to_integral_value():
+        raise ProfileError(
+            "RAM allocation must be a whole number of MB, e.g. 512")
+    return int(value)
+
+
+def effective_resources(profile: dict[str, Any],
+                        allocation: dict[str, int] | None,
+                        capacity: dict[str, int] | None = None,
+                        ) -> dict[str, int]:
+    """Lowest of profile, operator allocation and server capacity.
+
+    This is what the broker puts on the transient unit, so a transferred
+    allocation larger than the new server is clamped to that server,
+    and no layer can widen another.
+    """
+    allocation = allocation or default_resources()
+    capacity = capacity or server_capacity()
+    return {
+        "cpu_percent": max(1, min(int(profile["cpu_percent"]),
+                                  int(allocation["cpu_percent"]),
+                                  capacity["cpu_percent"])),
+        "memory_mb": max(1, min(int(profile["memory_mb"]),
+                                int(allocation["memory_mb"]),
+                                capacity["memory_mb"])),
+    }
 
 
 def expand_argv(profile: dict[str, Any], selectors: list[str],

@@ -28,13 +28,66 @@ class ProfileSchemaTests(unittest.TestCase):
 
     def test_caps_are_hard(self):
         base = tp.python_unit_profile()
-        for key, over in (("memory_mb", 1025), ("cpu_percent", 101),
-                          ("timeout_seconds", 301), ("tasks_max", 257),
+        for key, over in (("timeout_seconds", 301), ("tasks_max", 257),
                           ("output_bytes", 1_000_001), ("memory_mb", 0),
+                          ("memory_mb", 255), ("cpu_percent", 24),
+                          ("memory_mb", tp.MAX_MEMORY_MB + 1),
+                          ("cpu_percent", tp.MAX_CPU_PERCENT + 1),
                           ("timeout_seconds", True)):
             raw = {**base, key: over}
             with self.assertRaises(tp.ProfileError, msg=f"{key}={over}"):
                 tp.validate_profile("python-unit", raw)
+        # Above the default is the operator's allocation decision, not
+        # a schema error; the broker clamps to allocation + capacity.
+        bigger = tp.python_unit_profile(cpu_percent=150, memory_mb=2048)
+        self.assertEqual(bigger["cpu_percent"], 150)
+        self.assertEqual(bigger["memory_mb"], 2048)
+
+    def test_resource_allocation_bounds_and_parsing(self):
+        capacity = {"cpu_cores": 2, "cpu_percent": 200, "memory_mb": 4096}
+        self.assertEqual(
+            tp.validate_resources(50, 512, capacity),
+            {"cpu_percent": 50, "memory_mb": 512})
+        self.assertEqual(tp.validate_resources(25, 256, capacity),
+                         {"cpu_percent": 25, "memory_mb": 256})
+        self.assertEqual(tp.validate_resources(200, 4096, capacity),
+                         {"cpu_percent": 200, "memory_mb": 4096})
+        for cpu, memory in ((24, 512), (50, 255), (201, 512), (50, 4097),
+                            (0, 512), (50, 0)):
+            with self.assertRaises(tp.ProfileError, msg=f"{cpu}/{memory}"):
+                tp.validate_resources(cpu, memory, capacity)
+        self.assertEqual(tp.parse_cpu_cores("0.5"), 50)
+        self.assertEqual(tp.parse_cpu_cores("0.25"), 25)
+        self.assertEqual(tp.parse_cpu_cores("1.5"), 150)
+        self.assertEqual(tp.parse_cpu_cores("2"), 200)
+        for bad in ("", "abc", "0.333", "-1x", "nan", "inf"):
+            with self.assertRaises(tp.ProfileError, msg=bad):
+                tp.parse_cpu_cores(bad)
+        self.assertEqual(tp.parse_memory_mb("512"), 512)
+        self.assertEqual(tp.parse_memory_mb("512MB"), 512)
+        self.assertEqual(tp.parse_memory_mb("1GB"), 1024)
+        self.assertEqual(tp.parse_memory_mb("0.5GB"), 512)
+        for bad in ("", "abc", "1.5", "512XB"):
+            with self.assertRaises(tp.ProfileError, msg=bad):
+                tp.parse_memory_mb(bad)
+
+    def test_effective_resources_is_lowest_of_three(self):
+        capacity = {"cpu_cores": 2, "cpu_percent": 200, "memory_mb": 4096}
+        profile = tp.python_unit_profile(cpu_percent=150, memory_mb=2048)
+        self.assertEqual(
+            tp.effective_resources(
+                profile, {"cpu_percent": 50, "memory_mb": 512}, capacity),
+            {"cpu_percent": 50, "memory_mb": 512})
+        small = {"cpu_cores": 1, "cpu_percent": 100, "memory_mb": 1024}
+        self.assertEqual(
+            tp.effective_resources(
+                profile, {"cpu_percent": 200, "memory_mb": 4096}, small),
+            {"cpu_percent": 100, "memory_mb": 1024})
+        detected = tp.server_capacity()
+        self.assertGreaterEqual(detected["cpu_cores"], 1)
+        self.assertEqual(detected["cpu_percent"],
+                         detected["cpu_cores"] * 100)
+        self.assertGreater(detected["memory_mb"], 0)
 
     def test_repo_cannot_define_command_or_network_or_env(self):
         base = tp.python_unit_profile()
@@ -187,7 +240,7 @@ class ServerProfileTests(unittest.TestCase):
             "repo": "owner/demo", "branch": "main",
             "path": str(self.root / "repos" / "demo"),
             "test_profiles": {"python-unit": {
-                **tp.python_unit_profile(), "memory_mb": 4096}},
+                **tp.python_unit_profile(), "memory_mb": 128}},
         }}
         (self.root / "config/projects.json").write_text(json.dumps(registry))
         try:

@@ -16,6 +16,11 @@ Fail-closed everywhere: policy disabled, profile missing/disabled,
 systemd/cgroup unavailable, snapshot invalid, or queue full all mean
 "do not run".  There is no unsandboxed fallback path in this file.
 
+CPU/RAM come from the operator's menu allocation in
+``test-resources.json`` beside the policy (default 1 core / 1024 MB,
+minimum 0.25 core / 256 MB); the unit gets the lowest of profile,
+allocation and detected server capacity.
+
 The service is installed but NOT enabled by install/update; enabling
 is an explicit operator step after ``--self-test`` escape checks pass
 on the real server (PR-2B4).
@@ -42,13 +47,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
-    from test_profiles import (MAX_CONCURRENT_JOBS, MAX_QUEUED_JOBS,
-                               ProfileError, expand_argv, validate_selectors, python_unit_profile,
+    from test_profiles import (DEFAULT_CPU_PERCENT, DEFAULT_MEMORY_MB,
+                               MAX_CONCURRENT_JOBS, MAX_CPU_PERCENT,
+                               MAX_MEMORY_MB, MAX_QUEUED_JOBS,
+                               MIN_CPU_PERCENT, MIN_MEMORY_MB, ProfileError,
+                               effective_resources, expand_argv,
+                               python_unit_profile, validate_selectors,
                                validate_test_profiles)
 except ImportError:  # package import (tests, tooling)
-    from moory.test_profiles import (MAX_CONCURRENT_JOBS, MAX_QUEUED_JOBS,
-                                     ProfileError, expand_argv,
-                                     validate_selectors, python_unit_profile,
+    from moory.test_profiles import (DEFAULT_CPU_PERCENT,
+                                     DEFAULT_MEMORY_MB, MAX_CONCURRENT_JOBS,
+                                     MAX_CPU_PERCENT, MAX_MEMORY_MB,
+                                     MAX_QUEUED_JOBS, MIN_CPU_PERCENT,
+                                     MIN_MEMORY_MB, ProfileError,
+                                     effective_resources, expand_argv,
+                                     python_unit_profile, validate_selectors,
                                      validate_test_profiles)
 
 JOB_ID_RE = re.compile(r"[a-f0-9]{32}\Z")
@@ -88,6 +101,10 @@ class Policy:
     allowed_uid: int | None = None  # moory uid; None = resolve by name
     max_concurrent: int = MAX_CONCURRENT_JOBS
     max_queued: int = MAX_QUEUED_JOBS
+    # Operator menu allocation; loaded from test-resources.json beside
+    # the policy file, never from the agent or the repository.
+    cpu_percent: int = DEFAULT_CPU_PERCENT
+    memory_mb: int = DEFAULT_MEMORY_MB
 
     def __post_init__(self):
         if self.registry_path is None:
@@ -102,6 +119,12 @@ class Policy:
         if not 0 <= self.max_queued <= MAX_QUEUED_JOBS:
             raise BrokerError("invalid_policy",
                               "max_queued exceeds the hard server cap")
+        if not MIN_CPU_PERCENT <= self.cpu_percent <= MAX_CPU_PERCENT:
+            raise BrokerError("invalid_policy",
+                              "cpu allocation outside the allowed range")
+        if not MIN_MEMORY_MB <= self.memory_mb <= MAX_MEMORY_MB:
+            raise BrokerError("invalid_policy",
+                              "memory allocation outside the allowed range")
 
 
 _POLICY_KEYS = {"enabled", "root", "registry_path", "staging_dir", "jobs_dir",
@@ -131,6 +154,21 @@ def load_policy(path: Path) -> Policy:
             if not isinstance(raw[key], int) or isinstance(raw[key], bool):
                 return Policy(enabled=False)
             kwargs[key] = raw[key]
+    resources_path = Path(path).with_name("test-resources.json")
+    if resources_path.exists():
+        try:
+            resources = json.loads(
+                resources_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return Policy(enabled=False)
+        if not isinstance(resources, dict) \
+                or set(resources) != {"cpu_percent", "memory_mb"} \
+                or any(not isinstance(resources[key], int)
+                       or isinstance(resources[key], bool)
+                       for key in resources):
+            return Policy(enabled=False)
+        kwargs["cpu_percent"] = resources["cpu_percent"]
+        kwargs["memory_mb"] = resources["memory_mb"]
     try:
         return Policy(**kwargs)
     except BrokerError:
@@ -167,7 +205,9 @@ def load_registry_profile(policy: Policy, project: str,
 # --- sandbox unit -----------------------------------------------------------
 
 def sandbox_properties(policy: Policy, profile: dict[str, Any],
-                       snapshot: Path) -> tuple[list[str], str]:
+                       snapshot: Path,
+                       capacity: dict[str, int] | None = None,
+                       ) -> tuple[list[str], str]:
     """Exact transient-unit properties; also returns the interpreter.
 
     Pure function so tests can pin every isolation property.  The
@@ -192,7 +232,13 @@ def sandbox_properties(policy: Policy, profile: dict[str, Any],
         "PYTHONNOUSERSITE": "1",
         **{k: v for k, v in profile.get("env", {}).items()},
     }
-    memory_mb = int(profile["memory_mb"])
+    # Lowest of profile, operator allocation and server capacity: a
+    # transferred allocation larger than this server is clamped here.
+    effective = effective_resources(
+        profile,
+        {"cpu_percent": policy.cpu_percent, "memory_mb": policy.memory_mb},
+        capacity)
+    memory_mb = effective["memory_mb"]
     props = [
         "Slice=moory-tests.slice",
         "DynamicUser=yes",
@@ -229,7 +275,7 @@ def sandbox_properties(policy: Policy, profile: dict[str, Any],
         f"MemoryMax={memory_mb}M",
         f"MemoryHigh={max(1, memory_mb * 9 // 10)}M",
         "MemorySwapMax=0",
-        f"CPUQuota={int(profile['cpu_percent'])}%",
+        f"CPUQuota={effective['cpu_percent']}%",
         "CPUWeight=10",
         "IOWeight=10",
         "Nice=10",
@@ -936,7 +982,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_policy:
         print(json.dumps({"enabled": policy.enabled,
                           "root": str(policy.root),
-                          "socket": str(policy.socket_path)}))
+                          "socket": str(policy.socket_path),
+                          "resources": {
+                              "cpu_percent": policy.cpu_percent,
+                              "memory_mb": policy.memory_mb}}))
         return 0
     if args.self_test:
         if os.geteuid() != 0:

@@ -1987,7 +1987,7 @@ def moory_capabilities() -> dict:
             "validate and review the diff",
             "commit, push, and inspect CI",
         ],
-        "test_execution": "run_tests/test_job_status/cancel_test_job require the separate moory:execute scope and an operator-enabled profile (see list_projects test_profiles); the agent sends only profile_id and Python test-file selectors, execution is offline on a read-only snapshot in a systemd sandbox (1GB, 1 core, 5 minutes, one job server-wide), results parse unittest output with up to 3 root causes at summary/evidence/full detail, and full CI remains the final gate. Disabled by default.",
+        "test_execution": "run_tests/test_job_status/cancel_test_job require the separate moory:execute scope and an operator-enabled profile (see list_projects test_profiles); the agent sends only profile_id and Python test-file selectors, execution is offline on a read-only snapshot in a systemd sandbox (operator-allocated CPU/RAM, default 1 core/1024MB, minimum 0.25 core/256MB, maximum server capacity; 5 minutes, one job server-wide), results parse unittest output with up to 3 root causes at summary/evidence/full detail, and full CI remains the final gate. Disabled by default.",
         "heavy_work": "Use GitHub Actions for APKs, binaries, emulators, matrices, and long tests; sandboxed run_tests is only for the enabled python-unit profile.",
     }
 
@@ -4483,8 +4483,9 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
     Python test files (e.g. tests/test_foo.py, typically from
     affected_tests); empty means the profile default (whole tests/
     tree).  No command, argv, env or resource choice is accepted.
-    Execution is offline on a read-only snapshot with hard caps
-    (1GB, 1 core, 5 minutes, one job server-wide).  Returns a job_id;
+    Execution is offline on a read-only snapshot with the operator's
+    CPU/RAM allocation (default 1 core/1024MB; menu option 18),
+    5 minutes, one job server-wide.  Returns a job_id;
     poll test_job_status.  Full CI remains the final gate."""
     config = PROJECTS.get(project)
     if config is None:

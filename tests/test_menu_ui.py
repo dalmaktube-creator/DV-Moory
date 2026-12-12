@@ -40,7 +40,8 @@ class MenuUITests(unittest.TestCase):
                   7:'Restart MCP service', 8:'View service logs', 9:'Backup & restore',
                   10:'Rotate Bearer token', 11:'Update Moory', 12:'Domain, port & HTTPS',
                   13:'Full uninstall', 14:'Safe repository fetch', 15:'Install isolated lab',
-                  16:'Enable lab HTTPS (reload)', 17:'Transfer to new server', 0:'Exit'}
+                  16:'Enable lab HTTPS (reload)', 17:'Transfer to new server',
+                  18:'Test execution resources', 0:'Exit'}
         for width in (80,40):
             with self.subTest(width=width):
                 result = self.run_shell('\nheader; render_menu; footer\n', width)

@@ -99,6 +99,12 @@ install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.service" /etc/system
 install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.timer" /etc/systemd/system/moory-fetch.timer
 install -o root -g root -m 644 "$SOURCE/systemd/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service
 install -o root -g root -m 644 "$SOURCE/systemd/moory-tests.slice" /etc/systemd/system/moory-tests.slice
+# Re-apply the operator's test-resource allocation to the slice caps
+# (the allocation file itself is never overwritten here).
+if [[ -f /etc/moory/test-resources.json ]]; then
+  python3 /usr/local/lib/moory/test_activation.py apply-resources >/dev/null \
+    || echo "Warning: stored test-resource allocation could not be applied to the slice" >&2
+fi
 "$ROOT/venv/bin/python" -m py_compile "$ROOT"/app/*.py
 # The broker unit is installed but never enabled by an update; if the
 # operator had enabled it, restart it on the new code, else leave it off.

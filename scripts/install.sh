@@ -374,6 +374,12 @@ install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.service" /etc/sy
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.timer" /etc/systemd/system/moory-fetch.timer
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-tests.slice" /etc/systemd/system/moory-tests.slice
+# Re-apply the operator's test-resource allocation to the slice caps
+# (the allocation file itself is never overwritten here).
+if [[ -f /etc/moory/test-resources.json ]]; then
+  python3 /usr/local/lib/moory/test_activation.py apply-resources >/dev/null \
+    || echo "Warning: stored test-resource allocation could not be applied to the slice" >&2
+fi
 systemctl daemon-reload
 # Deliberately not enabled: test execution stays off until the operator
 # runs the escape self-test and enables it explicitly (phase 2b).
