@@ -43,17 +43,15 @@ terminal_width() {
 }
 line() {
   local width rule
-  width=$(terminal_width); (( width > 66 )) && width=66
+  width=$(terminal_width); (( width > 52 )) && width=52
   (( width < 12 )) && width=12
-  printf -v rule '%*s' "$((width - 4))" ''
+  printf -v rule '%*s' "$width" ''
   rule=${rule// /─}
-  printf "${C_BLUE}  %s${C_RESET}\\n" "$rule"
+  printf "${C_BLUE}%s${C_RESET}\\n" "$rule"
 }
 header() {
   clear 2>/dev/null || true
-  printf "\n  ${C_BOLD}${C_CYAN}MOORY${C_RESET}  ${C_DIM}/  CONTROL CENTER${C_RESET}\n"
-  printf "  ${C_DIM}Repos · connections · laptop lab${C_RESET}\n\n"
-  line
+  printf "${C_BOLD}${C_CYAN}MOORY${C_RESET}  ${C_DIM}/  CONTROL CENTER${C_RESET}\n"
 }
 footer() { line; }
 ok() { printf "${C_GREEN}✔ %s${C_RESET}\n" "$*"; }
@@ -467,12 +465,16 @@ PYEOF
 }
 
 # Model D: vertical boxed sections, one table per section.
-MENU_BOX_WIDTH=66
+# Compact single column: boxes are capped at 52 columns (sized to the
+# longest title, not the terminal), each section title sits in the top
+# border and there are no blank lines, so the whole menu fits one
+# window without scrolling.
+MENU_BOX_WIDTH=52
 menu_box_width() {
   local width
   width=$(terminal_width)
-  (( width > 76 )) && width=76
-  (( width < 32 )) && width=32
+  (( width > MENU_BOX_WIDTH )) && width=$MENU_BOX_WIDTH
+  (( width < 24 )) && width=24
   printf '%s' "$width"
 }
 menu_rule() {
@@ -481,17 +483,19 @@ menu_rule() {
   printf '%s' "${rule// /─}"
 }
 menu_box_top() {
-  local title=$1 color=${2:-$C_BLUE} width inner pad
-  width=$(menu_box_width); inner=$((width - 2))
-  printf "\n${C_BLUE}╭%s╮${C_RESET}\n" "$(menu_rule "$inner")"
-  pad=$((inner - ${#title} - 2)); (( pad < 0 )) && pad=0
-  printf "${C_BLUE}│${C_RESET} ${C_BOLD}${color}%s${C_RESET}%*s${C_BLUE}│${C_RESET}\n" \
-    "$title" "$pad" ''
-  printf "${C_BLUE}├%s┤${C_RESET}\n" "$(menu_rule "$inner")"
+  local title=$1 color=${2:-$C_BLUE} width fill
+  width=$(menu_box_width)
+  # ╭─ TITLE ───╮ : the title plus six border/space columns.
+  if (( ${#title} > width - 6 )); then title=${title:0:$((width - 6))}; fi
+  fill=$((width - ${#title} - 5)); (( fill < 1 )) && fill=1
+  printf "${C_BLUE}╭─${C_RESET} ${C_BOLD}${color}%s${C_RESET} ${C_BLUE}%s╮${C_RESET}\n" \
+    "$title" "$(menu_rule "$fill")"
 }
 menu_box_item() {
-  local number=$1 label=$2 color=${3:-$C_CYAN} width inner text pad
+  local number=$1 label=$2 color=${3:-$C_CYAN} width inner text pad room
   width=$(menu_box_width); inner=$((width - 2))
+  room=$((inner - 6)); (( room < 0 )) && room=0
+  if (( ${#label} > room )); then label=${label:0:$room}; fi
   printf -v text '%2s  %s' "$number" "$label"
   pad=$((inner - ${#text} - 2)); (( pad < 0 )) && pad=0
   printf "${C_BLUE}│${C_RESET} ${color}%2s${C_RESET}  %s%*s${C_BLUE}│${C_RESET}\n" \
@@ -520,9 +524,9 @@ render_menu() {
   menu_box_item 9 'Remove repository'
   menu_box_item 10 'Safe repository fetch'
   menu_box_bottom
-  title="TEST EXECUTION  ● $state   CPU $cpu core · RAM $ram MB"
-  if (( $(menu_box_width) < 58 )); then
-    title="TEST EXECUTION  ● $state"
+  title="TEST EXECUTION ● $state · CPU $cpu · RAM ${ram}MB"
+  if (( $(menu_box_width) < 48 )); then
+    title="TEST EXECUTION ● $state"
   fi
   menu_box_top "$title" "$C_ORANGE"
   menu_box_item 11 'Turn on / off'
@@ -542,7 +546,6 @@ render_menu() {
   menu_box_item 21 'Full uninstall' "$C_RED"
   menu_box_item 0 'Exit'
   menu_box_bottom
-  printf '\n'
 }
 
 main_menu() {
@@ -550,7 +553,6 @@ main_menu() {
   while true; do
     header
     render_menu
-    footer
     local choice; choice=$(ask "Choose an option")
     case "$choice" in
       1) system_status; pause;; 2) restart_service; pause;;
