@@ -842,6 +842,19 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
     if state.get("state") == "fenced":
         raise TransferError("this server is fenced (already transferred away); "
                             "roll back first if that was a mistake")
+    # IP-pinned endpoint: the bootstrap connects to this server's IP
+    # (SNI + hostname verification for the domain, certificate pinned
+    # in the command), so moving DNS early cannot break the transfer;
+    # only MCP/AI access drops until cutover.  Detection is skipped
+    # under a test prefix unless values are injected.
+    if source_ip is None:
+        source_ip = detect_public_ip(layout)
+    if source_ip and (spki_pin is None or cert_pin is None):
+        pins = cert_pins(report["domain"], report["https_port"])
+        spki_pin = pins.get("spki_pin", "") if spki_pin is None else spki_pin
+        cert_pin = pins.get("cert_pin", "") if cert_pin is None else cert_pin
+    spki_pin = spki_pin or ""
+    cert_pin = cert_pin or ""
     token = _secrets.token_urlsafe(32)
     session = {
         "token_hash": _token_hash(token),
