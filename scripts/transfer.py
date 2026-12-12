@@ -1486,7 +1486,61 @@ def _with_new_domain(plaintext: bytes, new_domain: str) -> bytes:
     return buf.getvalue()
 
 
-def _post(server: str, path: str, obj: dict, timeout: int = 900) -> bytes:
+def _post(server: str, path: str, obj: dict, timeout: int = 900,
+          source_ip: str = "", cert_pin: str = "") -> bytes:
+    if source_ip:
+        # Pinned-IP transport: connect to the source IP, verify TLS
+        # for the domain (SNI + hostname) and the certificate
+        # fingerprint from the bootstrap command before sending the
+        # token.  DNS is never consulted, so an early DNS move only
+        # drops MCP/AI access, never the transfer itself.
+        import http.client
+        import socket
+        import ssl
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(server)
+        host = parsed.hostname or ""
+        port = parsed.port or 443
+        ctx = ssl.create_default_context()
+        try:
+            raw = socket.create_connection((source_ip, port),
+                                           timeout=timeout)
+            try:
+                tls = ctx.wrap_socket(raw, server_hostname=host)
+            except Exception:
+                raw.close(); raise
+            der = tls.getpeercert(binary_form=True) or b""
+            if cert_pin and _hashlib.sha256(der).hexdigest() != cert_pin:
+                tls.close()
+                raise TransferError(
+                    "source certificate pin mismatch; the server at "
+                    f"{source_ip} is not the one that created the link. "
+                    "Create a fresh transfer link from the menu.")
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                               context=ctx)
+            conn.sock = tls
+            try:
+                conn.request(
+                    "POST", "/moory-transfer" + path,
+                    body=json.dumps(obj).encode(),
+                    headers={"Content-Type": "application/json",
+                             "Host": host if port == 443
+                             else f"{host}:{port}"})
+                resp = conn.getresponse()
+                data = resp.read()
+            finally:
+                conn.close()
+        except TransferError:
+            raise
+        except Exception as exc:
+            raise TransferError(
+                f"could not reach the old server at its IP {source_ip}: "
+                f"{type(exc).__name__}: {exc}") from exc
+        if resp.status != 200:
+            raise TransferError(
+                f"old server refused {path}: "
+                f"{data.decode(errors='replace')[:400]}")
+        return data
     req = _urlreq.Request(server.rstrip("/") + "/moory-transfer" + path,
                           data=json.dumps(obj).encode(),
                           headers={"Content-Type": "application/json"},
@@ -1577,14 +1631,17 @@ def staged_install(layout: Layout, manifest: dict) -> None:
 
 def receive(layout: Layout, server: str, token: str, *,
             skip_install: bool = False, skip_clone: bool = False,
-            staged_only: bool = False, wait_dns: bool = True) -> dict:
+            staged_only: bool = False, wait_dns: bool = True,
+            source_ip: str = "", cert_pin: str = "") -> dict:
     """New-server side, staged phase: bundle -> trial decrypt -> install
     pinned -> clones -> loopback health.  The old server is still the
     live primary throughout; nothing here is reachable from outside."""
     identity = layout.p("etc/moory/transfer-age.key")
     recipient = age_keygen(identity)
     print("Contacting the old server and downloading the encrypted bundle...")
-    ciphertext = _post(server, "/hello", {"token": token, "recipient": recipient})
+    ciphertext = _post(server, "/hello",
+                       {"token": token, "recipient": recipient},
+                       source_ip=source_ip, cert_pin=cert_pin)
     bundle_path = layout.p("run/moory-transfer/bundle.age")
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
     bundle_path.write_bytes(ciphertext)
@@ -1611,7 +1668,9 @@ def receive(layout: Layout, server: str, token: str, *,
     # delta; only then does this server become active.  Never two live
     # primaries: activation happens strictly after the fence.
     print("Staged and verified. Asking the old server to freeze...")
-    final = _post(server, "/ready", {"token": token, "recipient": recipient})
+    final = _post(server, "/ready",
+                  {"token": token, "recipient": recipient},
+                  source_ip=source_ip, cert_pin=cert_pin)
     bundle_path.write_bytes(final)
     manifest, payload = verify_bundle(identity, bundle_path)
     if manifest.get("kind") != "final":
@@ -1621,7 +1680,9 @@ def receive(layout: Layout, server: str, token: str, *,
     activate_new(layout, manifest)
     result["manifest"] = manifest
     result["active"] = True
-    print(dns_instructions(manifest))
+    new_ip = detect_public_ip(layout)
+    result["new_ip"] = new_ip
+    print(dns_instructions(manifest, new_ip=new_ip))
     if wait_dns:
         result["public_live"] = wait_for_public(layout, manifest)
     return result
@@ -1769,15 +1830,21 @@ def activate_new(layout: Layout, manifest: dict) -> None:
     })
 
 
-def dns_instructions(manifest: dict) -> str:
+def dns_instructions(manifest: dict, new_ip: str = "") -> str:
     domain = manifest.get("new_domain") or manifest.get("domain", "")
     lab = manifest.get("lab") or {}
     lines = [
         "",
         "============================================================",
         "  ONE MANUAL STEP LEFT: change DNS",
+        f"  حالا IP دامنه را عوض کن: رکورد A دامنه‌ی {domain}",
+        (f"  را به این IP تغییر بده: {new_ip}" if new_ip else
+         "  را به IP همین سرور جدید تغییر بده."),
+        "  (اگر رکورد AAAA هم هست، آن را هم به همین سرور اشاره بده",
+        "  یا حذفش کن.)",
         f"  Point A (and AAAA, if present) for {domain}",
-        "  to THIS new server's IP address.",
+        (f"  to this new server's IP: {new_ip}" if new_ip else
+         "  to THIS new server's IP address."),
     ]
     if manifest.get("new_domain"):
         lines += [
@@ -1809,19 +1876,21 @@ def wait_for_public(layout: Layout, manifest: dict, *,
     authority = domain if port == 443 else f"{domain}:{port}"
     url = f"https://{authority}/.well-known/oauth-protected-resource"
     deadline = time.time() + timeout
+    print(f"منتظر اعمال DNS و صدور گواهی هستیم ({url}) ...")
+    print("اگر هنوز IP دامنه را عوض نکرده‌ای، همین حالا عوضش کن. "
+          "Ctrl-C امن است؛ بعدش بزن: sudo moory transfer finish")
     print(f"Waiting for DNS + certificate ({url}) ...")
-    print("Change the DNS record now if you have not yet; Ctrl-C is safe, "
-          "then run: sudo moory transfer finish")
     while time.time() < deadline:
         try:
             with _urlreq.urlopen(url, timeout=10) as resp:
                 if resp.status == 200:
+                    print("✓ DNS اعمال شد و موری روی سرور جدید زنده است.")
                     print("Public endpoint is live on the new server.")
                     return True
         except Exception:
             pass
         time.sleep(interval)
-    print("DNS has not landed yet. After it does, run: sudo moory transfer finish")
+    print("DNS هنوز اعمال نشده. وقتی اعمال شد بزن: sudo moory transfer finish")
     return False
 
 
