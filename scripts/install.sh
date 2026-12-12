@@ -8,12 +8,112 @@ set -Eeuo pipefail
 
 SOURCE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 INSTALL_CONFIG=/etc/moory/install.env
+INSTALL_MANIFEST=/etc/moory/install-manifest.json
+
+die() { echo "$*" >&2; exit 1; }
+
+# --- Arguments -------------------------------------------------------------
+# Interactive (default): prompts on /dev/tty, exactly as before.
+# Unattended: --unattended [--config FILE]. Values come from the answer
+# file first, then the environment, then an existing install.env, then
+# built-in defaults. No prompt is ever shown; anything missing or invalid
+# fails before the system is touched. Secrets are never accepted as
+# values: only paths to root-only secret files (mode 600 or stricter),
+# so no secret can land in argv, the environment, or a log line.
+UNATTENDED=0
+ANSWER_FILE=${MOORY_INSTALL_CONFIG_FILE:-}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --unattended) UNATTENDED=1; shift ;;
+    --config)
+      [[ $# -ge 2 ]] || die "--config requires a file path"
+      ANSWER_FILE=$2; UNATTENDED=1; shift 2 ;;
+    --config=*) ANSWER_FILE=${1#--config=}; UNATTENDED=1; shift ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: sudo ./scripts/install.sh [--unattended [--config FILE]]
+
+Without flags the installer is interactive. With --unattended it never
+prompts: settings come from the answer file (KEY=VALUE lines, root-owned,
+mode 600 or stricter), the environment, an existing install.env, or
+defaults. Recognised keys: MOORY_ROOT, MOORY_PORT, MOORY_DOMAIN,
+MOORY_HTTPS_PORT, MOORY_CONFIGURE_CADDY, MOORY_TOOL_PROFILE,
+MOORY_READ_ONLY, MOORY_LEGACY_TOKEN_DISABLED, MOORY_SOURCE_REF,
+MOORY_GITHUB_AUTH_MODE (fine_grained_pat|github_app|existing|none),
+MOORY_GITHUB_TOKEN_FILE, MOORY_GITHUB_APP_ID,
+MOORY_GITHUB_INSTALLATION_ID, MOORY_GITHUB_OWNER,
+MOORY_GITHUB_PRIVATE_KEY_FILE. Secret values themselves are never
+accepted; only paths to root-only secret files.
+EOF
+      exit 0 ;;
+    *) die "Unknown installer argument: $1" ;;
+  esac
+done
+case "${MOORY_UNATTENDED:-}" in
+  1|true) UNATTENDED=1 ;;
+  ''|0|false) ;;
+  *) die "MOORY_UNATTENDED must be 0, 1, true or false" ;;
+esac
+[[ -z $ANSWER_FILE ]] || UNATTENDED=1
 
 config_value() {
   local key=$1
   [[ -r $INSTALL_CONFIG ]] || return 0
   sed -n "s/^${key}=//p" "$INSTALL_CONFIG" | tail -n 1
 }
+
+# A file that carries settings or secrets must be a regular file owned by
+# the invoking user (root in production), not a symlink, and unreadable
+# by group/other.
+require_secure_file() {
+  local path=$1 label=$2 owner mode
+  [[ -f $path && ! -L $path ]] || die "$label is not a regular file: $path"
+  owner=$(stat -c '%u' "$path")
+  [[ $owner -eq $EUID ]] || die "$label must be owned by root: $path"
+  mode=$(stat -c '%a' "$path")
+  (( (8#$mode & 8#077) == 0 )) || die "$label must have mode 600 or stricter: $path"
+}
+
+declare -A ANSWER=()
+if [[ -n $ANSWER_FILE ]]; then
+  require_secure_file "$ANSWER_FILE" "Install answer file"
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*$ || $line =~ ^[[:space:]]*# ]] && continue
+    [[ $line =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "Invalid line in install answer file (expected KEY=VALUE)"
+    key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
+    case "$key" in
+      MOORY_ROOT|MOORY_PORT|MOORY_DOMAIN|MOORY_HTTPS_PORT|\
+      MOORY_CONFIGURE_CADDY|MOORY_TOOL_PROFILE|MOORY_READ_ONLY|\
+      MOORY_LEGACY_TOKEN_DISABLED|MOORY_SOURCE_REF|\
+      MOORY_GITHUB_AUTH_MODE|MOORY_GITHUB_TOKEN_FILE|MOORY_GITHUB_APP_ID|\
+      MOORY_GITHUB_INSTALLATION_ID|MOORY_GITHUB_OWNER|\
+      MOORY_GITHUB_PRIVATE_KEY_FILE) ;;
+      *) die "Unknown key in install answer file: $key" ;;
+    esac
+    [[ -z ${ANSWER[$key]+set} ]] || die "Duplicate key in install answer file: $key"
+    # No recognised value needs whitespace, quotes or shell metacharacters;
+    # rejecting them keeps the answer file from ever becoming code.
+    [[ $value != *[[:space:]\"\'\\\$\`\;\<\>\|\&]* ]] || die "Invalid value for $key in install answer file"
+    ANSWER[$key]=$value
+  done < "$ANSWER_FILE"
+fi
+
+# setting KEY DEFAULT: answer file, then environment (unattended only),
+# then existing install.env, then DEFAULT. Empty counts as unset except
+# where the caller handles it explicitly.
+setting() {
+  local key=$1 default=${2:-} value=
+  if [[ -n ${ANSWER[$key]:-} ]]; then value=${ANSWER[$key]}
+  elif [[ $UNATTENDED -eq 1 && -n ${!key:-} ]]; then value=${!key}
+  else value=$(config_value "$key"); fi
+  printf '%s' "${value:-$default}"
+}
+setting_provided() {
+  local key=$1
+  [[ -n ${ANSWER[$key]:-} ]] || { [[ $UNATTENDED -eq 1 && -n ${!key:-} ]]; }
+}
+
 ask_default() {
   local prompt=$1 default=$2 value
   printf '\033[38;5;45m%s\033[0m [%s]: ' "$prompt" "$default" > /dev/tty
@@ -21,30 +121,169 @@ ask_default() {
   printf '%s' "${value:-$default}"
 }
 
-DEFAULT_ROOT=$(config_value MOORY_ROOT); DEFAULT_ROOT=${DEFAULT_ROOT:-/srv/moory}
-DEFAULT_PORT=$(config_value MOORY_PORT); DEFAULT_PORT=${DEFAULT_PORT:-8787}
-DEFAULT_DOMAIN=$(config_value MOORY_DOMAIN)
-DEFAULT_HTTPS_PORT=$(config_value MOORY_HTTPS_PORT)
+DEFAULT_ROOT=$(setting MOORY_ROOT /srv/moory)
+DEFAULT_PORT=$(setting MOORY_PORT 8787)
+DEFAULT_DOMAIN=$(setting MOORY_DOMAIN)
+DEFAULT_HTTPS_PORT=$(setting MOORY_HTTPS_PORT)
 if [[ -z $DEFAULT_HTTPS_PORT ]]; then
   if [[ -n $DEFAULT_DOMAIN ]]; then DEFAULT_HTTPS_PORT=443; else DEFAULT_HTTPS_PORT=8443; fi
 fi
 
-printf '\033[38;5;39m╔══════════════════════════════════════════════════════════════╗\033[0m\n'
-printf '\033[38;5;39m║\033[0m  \033[1;38;5;45mMOORY INSTALLER\033[0m  Secure GitHub ↔ MCP bridge                  \033[38;5;39m║\033[0m\n'
-printf '\033[38;5;39m╚══════════════════════════════════════════════════════════════╝\033[0m\n\n'
-printf 'Choose the local runtime settings. Press Enter to use each default.\n\n'
-ROOT=$(ask_default "Data path" "$DEFAULT_ROOT")
-PORT=$(ask_default "Local MCP port" "$DEFAULT_PORT")
-DOMAIN=$(ask_default "Public MCP domain (or type skip)" "${DEFAULT_DOMAIN:-skip}")
+if [[ $UNATTENDED -eq 1 ]]; then
+  ROOT=$DEFAULT_ROOT
+  PORT=$DEFAULT_PORT
+  DOMAIN=$DEFAULT_DOMAIN
+  HTTPS_PORT=$DEFAULT_HTTPS_PORT
+else
+  printf '\033[38;5;39m╔══════════════════════════════════════════════════════════════╗\033[0m\n'
+  printf '\033[38;5;39m║\033[0m  \033[1;38;5;45mMOORY INSTALLER\033[0m  Secure GitHub ↔ MCP bridge                  \033[38;5;39m║\033[0m\n'
+  printf '\033[38;5;39m╚══════════════════════════════════════════════════════════════╝\033[0m\n\n'
+  printf 'Choose the local runtime settings. Press Enter to use each default.\n\n'
+  ROOT=$(ask_default "Data path" "$DEFAULT_ROOT")
+  PORT=$(ask_default "Local MCP port" "$DEFAULT_PORT")
+  DOMAIN=$(ask_default "Public MCP domain (or type skip)" "${DEFAULT_DOMAIN:-skip}")
+  HTTPS_PORT=$(ask_default "Public HTTPS port (8443 recommended; 9443 alternative)" "$DEFAULT_HTTPS_PORT")
+fi
 [[ $DOMAIN == skip ]] && DOMAIN=
-HTTPS_PORT=$(ask_default "Public HTTPS port (8443 recommended; 9443 alternative)" "$DEFAULT_HTTPS_PORT")
 
-[[ $ROOT =~ ^/srv/[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ ]] || { echo "Data path must be a simple directory directly under /srv" >&2; exit 1; }
-[[ ! -L $ROOT ]] || { echo "Data path must not be a symbolic link" >&2; exit 1; }
-[[ $PORT =~ ^[0-9]+$ && $PORT -ge 1024 && $PORT -le 65535 ]] || { echo "Port must be between 1024 and 65535" >&2; exit 1; }
-[[ $HTTPS_PORT =~ ^[1-9][0-9]{1,4}$ && ( $HTTPS_PORT -eq 443 || $HTTPS_PORT -ge 1024 ) && $HTTPS_PORT -le 65535 && $HTTPS_PORT -ne $PORT ]] || { echo "Invalid public HTTPS port or collision with local MCP port" >&2; exit 1; }
+[[ $ROOT =~ ^/srv/[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ ]] || die "Data path must be a simple directory directly under /srv"
+[[ ! -L $ROOT ]] || die "Data path must not be a symbolic link"
+[[ $PORT =~ ^[1-9][0-9]*$ && $PORT -ge 1024 && $PORT -le 65535 ]] || die "Port must be between 1024 and 65535"
+[[ $HTTPS_PORT =~ ^[1-9][0-9]{1,4}$ && ( $HTTPS_PORT -eq 443 || $HTTPS_PORT -ge 1024 ) && $HTTPS_PORT -le 65535 && $HTTPS_PORT -ne $PORT ]] || die "Invalid public HTTPS port or collision with local MCP port"
 if [[ -n $DOMAIN ]]; then
-  [[ $DOMAIN =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $DOMAIN == *.* && $DOMAIN != *..* ]] || { echo "Invalid domain name" >&2; exit 1; }
+  [[ $DOMAIN =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $DOMAIN == *.* && $DOMAIN != *..* ]] || die "Invalid domain name"
+fi
+
+# --- Optional profile flags (written only when explicitly provided; an
+# existing value is otherwise preserved verbatim below) -------------------
+TOOL_PROFILE=; READ_ONLY=; LEGACY_DISABLED=
+if setting_provided MOORY_TOOL_PROFILE; then
+  TOOL_PROFILE=$(setting MOORY_TOOL_PROFILE)
+  case "$TOOL_PROFILE" in
+    all|core|research|github) ;;
+    *) die "MOORY_TOOL_PROFILE must be all, core, research or github" ;;
+  esac
+fi
+normalize_bool() {
+  case "$1" in
+    1|true) printf '1' ;;
+    0|false) printf '0' ;;
+    *) return 1 ;;
+  esac
+}
+if setting_provided MOORY_READ_ONLY; then
+  READ_ONLY=$(normalize_bool "$(setting MOORY_READ_ONLY)") || die "MOORY_READ_ONLY must be 0, 1, true or false"
+fi
+if setting_provided MOORY_LEGACY_TOKEN_DISABLED; then
+  LEGACY_DISABLED=$(normalize_bool "$(setting MOORY_LEGACY_TOKEN_DISABLED)") || die "MOORY_LEGACY_TOKEN_DISABLED must be 0, 1, true or false"
+fi
+
+# --- Source pin -------------------------------------------------------------
+# MOORY_SOURCE_REF names the exact ref/commit this install must be (the
+# bootstrap checks it out; a direct run verifies it). The resolved commit
+# is recorded in install.env and the install manifest so a later transfer
+# can reproduce this exact version instead of whatever main is then.
+# Deliberately not read back from an existing install.env: reinstalling
+# from a newer checkout must not be blocked by the previous install's pin.
+SOURCE_REF=${ANSWER[MOORY_SOURCE_REF]:-}
+[[ -n $SOURCE_REF ]] || SOURCE_REF=${MOORY_SOURCE_REF:-}
+[[ -n $SOURCE_REF ]] || SOURCE_REF=${MOORY_INSTALL_REF:-}
+SOURCE_COMMIT=
+if [[ -n $SOURCE_REF ]]; then
+  [[ $SOURCE_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && $SOURCE_REF != *..* && $SOURCE_REF != *//* && $SOURCE_REF != */ ]] \
+    || die "Invalid MOORY_SOURCE_REF"
+fi
+if [[ -d $SOURCE_DIR/.git ]] && command -v git >/dev/null; then
+  SOURCE_COMMIT=$(git -C "$SOURCE_DIR" rev-parse --verify HEAD 2>/dev/null || true)
+  [[ $SOURCE_COMMIT =~ ^[0-9a-f]{40}$ ]] || SOURCE_COMMIT=
+fi
+if [[ -n $SOURCE_REF ]]; then
+  [[ -n $SOURCE_COMMIT ]] || die "MOORY_SOURCE_REF is set but the source checkout commit cannot be verified"
+  if [[ $SOURCE_REF =~ ^[0-9a-f]{40}$ && $SOURCE_REF != "$SOURCE_COMMIT" ]]; then
+    die "Source checkout is at $SOURCE_COMMIT, not the pinned commit $SOURCE_REF"
+  fi
+fi
+
+# --- Unattended GitHub auth + Caddy choices (validated before any change) --
+AUTH_MODE=; TOKEN_FILE=; APP_ID=; INSTALLATION_ID=; GH_OWNER=; KEY_FILE=
+CONFIGURE_CADDY=
+if [[ $UNATTENDED -eq 1 ]]; then
+  [[ -z ${MOORY_GITHUB_TOKEN:-} && -z ${GITHUB_TOKEN:-} ]] \
+    || die "Refusing a GitHub token from the environment; use MOORY_GITHUB_TOKEN_FILE"
+  AUTH_MODE=$(setting MOORY_GITHUB_AUTH_MODE)
+  if [[ -z $AUTH_MODE ]]; then
+    if [[ -r $ROOT/config/github-auth.env ]]; then
+      AUTH_MODE=existing
+    else
+      die "MOORY_GITHUB_AUTH_MODE is required for unattended install (fine_grained_pat, github_app, existing or none)"
+    fi
+  fi
+  case "$AUTH_MODE" in
+    fine_grained_pat)
+      TOKEN_FILE=$(setting MOORY_GITHUB_TOKEN_FILE)
+      [[ -n $TOKEN_FILE ]] || die "MOORY_GITHUB_TOKEN_FILE is required for fine_grained_pat mode"
+      require_secure_file "$TOKEN_FILE" "GitHub token file"
+      token_value=$(cat "$TOKEN_FILE")
+      [[ ${#token_value} -ge 20 && $token_value != *[[:space:]]* ]] || die "The GitHub token file content format is invalid"
+      unset token_value
+      ;;
+    github_app)
+      APP_ID=$(setting MOORY_GITHUB_APP_ID)
+      INSTALLATION_ID=$(setting MOORY_GITHUB_INSTALLATION_ID)
+      GH_OWNER=$(setting MOORY_GITHUB_OWNER)
+      KEY_FILE=$(setting MOORY_GITHUB_PRIVATE_KEY_FILE)
+      [[ $APP_ID =~ ^[0-9]+$ ]] || die "Invalid MOORY_GITHUB_APP_ID"
+      [[ $INSTALLATION_ID =~ ^[0-9]+$ ]] || die "Invalid MOORY_GITHUB_INSTALLATION_ID"
+      [[ $GH_OWNER =~ ^[A-Za-z0-9-]+$ ]] || die "Invalid MOORY_GITHUB_OWNER"
+      [[ -n $KEY_FILE ]] || die "MOORY_GITHUB_PRIVATE_KEY_FILE is required for github_app mode"
+      require_secure_file "$KEY_FILE" "GitHub App private key file"
+      openssl pkey -in "$KEY_FILE" -check -noout >/dev/null 2>&1 || die "GitHub App private key validation failed"
+      ;;
+    existing)
+      [[ -r $ROOT/config/github-auth.env ]] || die "MOORY_GITHUB_AUTH_MODE=existing but no GitHub authentication is configured yet"
+      ;;
+    none) ;;
+    *) die "MOORY_GITHUB_AUTH_MODE must be fine_grained_pat, github_app, existing or none" ;;
+  esac
+  if setting_provided MOORY_CONFIGURE_CADDY; then
+    CONFIGURE_CADDY=$(normalize_bool "$(setting MOORY_CONFIGURE_CADDY)") || die "MOORY_CONFIGURE_CADDY must be 0, 1, true or false"
+  elif [[ -n $DOMAIN ]]; then
+    CONFIGURE_CADDY=1
+  else
+    CONFIGURE_CADDY=0
+  fi
+  [[ $CONFIGURE_CADDY -eq 0 || -n $DOMAIN ]] || die "MOORY_CONFIGURE_CADDY=1 requires MOORY_DOMAIN"
+  printf 'Unattended install: root=%s port=%s domain=%s https_port=%s github_auth=%s configure_caddy=%s source_ref=%s source_commit=%s\n' \
+    "$ROOT" "$PORT" "${DOMAIN:-none}" "$HTTPS_PORT" "$AUTH_MODE" "$CONFIGURE_CADDY" \
+    "${SOURCE_REF:-none}" "${SOURCE_COMMIT:-unknown}"
+fi
+
+# Extra keys already in install.env (tool profile, legacy-token flag,
+# operator additions, future keys) survive a reinstall. Only the keys
+# this installer manages are replaced; everything else is carried over
+# verbatim, last occurrence winning. Losing MOORY_LEGACY_TOKEN_DISABLED
+# here would silently resurrect the legacy token.
+MANAGED_KEYS=" MOORY_ROOT MOORY_PORT MOORY_DOMAIN MOORY_HTTPS_PORT MOORY_PUBLIC_URL MOORY_SOURCE_REF MOORY_SOURCE_COMMIT "
+[[ -z $TOOL_PROFILE ]] || MANAGED_KEYS+="MOORY_TOOL_PROFILE "
+[[ -z $READ_ONLY ]] || MANAGED_KEYS+="MOORY_READ_ONLY "
+[[ -z $LEGACY_DISABLED ]] || MANAGED_KEYS+="MOORY_LEGACY_TOKEN_DISABLED "
+CADDY_CONFIGURED=
+if [[ $UNATTENDED -eq 1 ]]; then
+  CADDY_CONFIGURED=$CONFIGURE_CADDY
+elif [[ -n $DOMAIN ]]; then
+  CADDY_CONFIGURED=1
+fi
+[[ -z $CADDY_CONFIGURED ]] || MANAGED_KEYS+="MOORY_CADDY_CONFIGURED "
+declare -A PRESERVED=()
+PRESERVED_ORDER=()
+if [[ -r $INSTALL_CONFIG ]]; then
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^([A-Z][A-Z0-9_]*)= ]] || continue
+    key=${BASH_REMATCH[1]}
+    [[ $MANAGED_KEYS == *" $key "* ]] && continue
+    [[ -n ${PRESERVED[$key]+set} ]] || PRESERVED_ORDER+=("$key")
+    PRESERVED[$key]=$line
+  done < "$INSTALL_CONFIG"
 fi
 
 export DEBIAN_FRONTEND=noninteractive
@@ -60,13 +299,28 @@ if ! id moory >/dev/null 2>&1; then
   useradd --system --home-dir "$ROOT" --create-home --shell /usr/sbin/nologin moory
 fi
 install -d -o root -g moory -m 750 /etc/moory
-cat > "$INSTALL_CONFIG" <<EOF
-MOORY_ROOT=$ROOT
-MOORY_PORT=$PORT
-MOORY_DOMAIN=$DOMAIN
-MOORY_HTTPS_PORT=$HTTPS_PORT
-EOF
-chown root:moory "$INSTALL_CONFIG"; chmod 640 "$INSTALL_CONFIG"
+PUBLIC_URL=
+if [[ -n $DOMAIN ]]; then
+  PUBLIC_URL="https://${DOMAIN}"
+  [[ $HTTPS_PORT == 443 ]] || PUBLIC_URL+=":${HTTPS_PORT}"
+fi
+TMP_CONFIG=$(mktemp /etc/moory/.install.env.XXXXXX)
+{
+  printf 'MOORY_ROOT=%s\n' "$ROOT"
+  printf 'MOORY_PORT=%s\n' "$PORT"
+  printf 'MOORY_DOMAIN=%s\n' "$DOMAIN"
+  printf 'MOORY_HTTPS_PORT=%s\n' "$HTTPS_PORT"
+  [[ -z $PUBLIC_URL ]] || printf 'MOORY_PUBLIC_URL=%s\n' "$PUBLIC_URL"
+  [[ -z $CADDY_CONFIGURED ]] || printf 'MOORY_CADDY_CONFIGURED=%s\n' "$CADDY_CONFIGURED"
+  [[ -z $TOOL_PROFILE ]] || printf 'MOORY_TOOL_PROFILE=%s\n' "$TOOL_PROFILE"
+  [[ -z $READ_ONLY ]] || printf 'MOORY_READ_ONLY=%s\n' "$READ_ONLY"
+  [[ -z $LEGACY_DISABLED ]] || printf 'MOORY_LEGACY_TOKEN_DISABLED=%s\n' "$LEGACY_DISABLED"
+  [[ -z $SOURCE_REF ]] || printf 'MOORY_SOURCE_REF=%s\n' "$SOURCE_REF"
+  [[ -z $SOURCE_COMMIT ]] || printf 'MOORY_SOURCE_COMMIT=%s\n' "$SOURCE_COMMIT"
+  for key in "${PRESERVED_ORDER[@]}"; do printf '%s\n' "${PRESERVED[$key]}"; done
+} > "$TMP_CONFIG"
+chown root:moory "$TMP_CONFIG"; chmod 640 "$TMP_CONFIG"
+mv "$TMP_CONFIG" "$INSTALL_CONFIG"
 
 install -d -o moory -g moory -m 750 "$ROOT" "$ROOT/app" "$ROOT/repos" "$ROOT/logs"
 install -d -o moory -g moory -m 750 "$ROOT/state"
@@ -105,4 +359,34 @@ install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.service" /etc/sy
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.timer" /etc/systemd/system/moory-fetch.timer
 systemctl daemon-reload
 
-MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" /usr/local/bin/moory-setup
+if [[ $UNATTENDED -eq 1 ]]; then
+  MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" \
+  MOORY_UNATTENDED=1 MOORY_GITHUB_AUTH_MODE="$AUTH_MODE" \
+  MOORY_GITHUB_TOKEN_FILE="$TOKEN_FILE" MOORY_GITHUB_APP_ID="$APP_ID" \
+  MOORY_GITHUB_INSTALLATION_ID="$INSTALLATION_ID" MOORY_GITHUB_OWNER="$GH_OWNER" \
+  MOORY_GITHUB_PRIVATE_KEY_FILE="$KEY_FILE" MOORY_CONFIGURE_CADDY="$CONFIGURE_CADDY" \
+    /usr/local/bin/moory-setup
+else
+  MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" /usr/local/bin/moory-setup
+fi
+
+# Install manifest: the exact source this server runs, recorded after a
+# successful setup. A transfer pins the new server to source_commit
+# instead of whatever the default branch contains on that day. All values
+# were validated above to a JSON-safe charset; no secret is recorded.
+TMP_MANIFEST=$(mktemp /etc/moory/.install-manifest.XXXXXX)
+{
+  printf '{\n'
+  printf '  "schema": 1,\n'
+  if [[ -n $SOURCE_REF ]]; then printf '  "source_ref": "%s",\n' "$SOURCE_REF"; else printf '  "source_ref": null,\n'; fi
+  if [[ -n $SOURCE_COMMIT ]]; then printf '  "source_commit": "%s",\n' "$SOURCE_COMMIT"; else printf '  "source_commit": null,\n'; fi
+  printf '  "root": "%s",\n' "$ROOT"
+  printf '  "port": %s,\n' "$PORT"
+  printf '  "domain": "%s",\n' "$DOMAIN"
+  printf '  "https_port": %s,\n' "$HTTPS_PORT"
+  if [[ $UNATTENDED -eq 1 ]]; then printf '  "unattended": true,\n'; else printf '  "unattended": false,\n'; fi
+  printf '  "installed_at": "%s"\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf '}\n'
+} > "$TMP_MANIFEST"
+chown root:moory "$TMP_MANIFEST"; chmod 640 "$TMP_MANIFEST"
+mv "$TMP_MANIFEST" "$INSTALL_MANIFEST"

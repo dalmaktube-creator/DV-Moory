@@ -15,23 +15,61 @@ box() {
 ok(){ printf "${GREEN}✔ %s${RESET}\n" "$*"; }; warn(){ printf "${YELLOW}⚠ %s${RESET}\n" "$*"; }; fail(){ printf "${RED}✘ %s${RESET}\n" "$*" >&2; exit 1; }
 ask(){ local p=$1 v; printf "${CYAN}%s${RESET}: " "$p" >&2; read -r v < /dev/tty; printf '%s' "$v"; }
 
-box
-printf "${BOLD}Choose GitHub authentication mode${RESET}\n\n"
-printf "  ${GREEN}1) Quick Mode${RESET}\n"
-printf "     Fastest setup with a fine-grained GitHub token.\n"
-printf "     Best for personal use and first-time users. About 5 minutes.\n\n"
-printf "  ${CYAN}2) Hardened Mode${RESET}\n"
-printf "     GitHub App with short-lived installation tokens.\n"
-printf "     Best for production, teams and permanent servers. About 15 minutes.\n\n"
-MODE=$(ask "Select mode [1/2]")
+# Unattended mode (MOORY_UNATTENDED=1, set by the installer): every choice
+# comes from the environment and no prompt is shown. Secret values are
+# never accepted from the environment or argv, only paths to root-only
+# secret files (mode 600 or stricter), so nothing secret can be logged.
+UNATTENDED=0
+case "${MOORY_UNATTENDED:-}" in
+  1|true) UNATTENDED=1 ;;
+  ''|0|false) ;;
+  *) fail "MOORY_UNATTENDED must be 0, 1, true or false" ;;
+esac
+require_secure_file() {
+  local path=$1 label=$2 owner mode
+  [[ -f $path && ! -L $path ]] || fail "$label is not a regular file: $path"
+  owner=$(stat -c '%u' "$path")
+  [[ $owner -eq $EUID ]] || fail "$label must be owned by root: $path"
+  mode=$(stat -c '%a' "$path")
+  (( (8#$mode & 8#077) == 0 )) || fail "$label must have mode 600 or stricter: $path"
+}
+
+if [[ $UNATTENDED -eq 1 ]]; then
+  [[ -z ${MOORY_GITHUB_TOKEN:-} && -z ${GITHUB_TOKEN:-} ]] \
+    || fail "Refusing a GitHub token from the environment; use MOORY_GITHUB_TOKEN_FILE"
+  case "${MOORY_GITHUB_AUTH_MODE:-}" in
+    fine_grained_pat) MODE=1 ;;
+    github_app) MODE=2 ;;
+    existing) MODE=existing ;;
+    none) MODE=none ;;
+    '') fail "MOORY_GITHUB_AUTH_MODE is required for unattended setup (fine_grained_pat, github_app, existing or none)" ;;
+    *) fail "MOORY_GITHUB_AUTH_MODE must be fine_grained_pat, github_app, existing or none" ;;
+  esac
+else
+  box
+  printf "${BOLD}Choose GitHub authentication mode${RESET}\n\n"
+  printf "  ${GREEN}1) Quick Mode${RESET}\n"
+  printf "     Fastest setup with a fine-grained GitHub token.\n"
+  printf "     Best for personal use and first-time users. About 5 minutes.\n\n"
+  printf "  ${CYAN}2) Hardened Mode${RESET}\n"
+  printf "     GitHub App with short-lived installation tokens.\n"
+  printf "     Best for production, teams and permanent servers. About 15 minutes.\n\n"
+  MODE=$(ask "Select mode [1/2]")
+fi
 install -d -o root -g moory -m 750 "$CONFIG"
 
 case "$MODE" in
   1)
-    printf "\n${BOLD}QUICK MODE${RESET}\n"
-    printf "Create a fine-grained token with access only to selected repositories.\n"
-    printf "Required permissions: Contents, Issues, Pull requests, Actions.\n\n"
-    read -rsp "Paste GitHub token (hidden): " TOKEN < /dev/tty; echo
+    if [[ $UNATTENDED -eq 1 ]]; then
+      [[ -n ${MOORY_GITHUB_TOKEN_FILE:-} ]] || fail "MOORY_GITHUB_TOKEN_FILE is required for fine_grained_pat mode"
+      require_secure_file "$MOORY_GITHUB_TOKEN_FILE" "GitHub token file"
+      TOKEN=$(cat "$MOORY_GITHUB_TOKEN_FILE")
+    else
+      printf "\n${BOLD}QUICK MODE${RESET}\n"
+      printf "Create a fine-grained token with access only to selected repositories.\n"
+      printf "Required permissions: Contents, Issues, Pull requests, Actions.\n\n"
+      read -rsp "Paste GitHub token (hidden): " TOKEN < /dev/tty; echo
+    fi
     [[ ${#TOKEN} -ge 20 && $TOKEN != *[[:space:]]* ]] || fail "The token format is invalid"
     printf '%s' "$TOKEN" > "$CONFIG/github-token"
     chown root:moory "$CONFIG/github-token"; chmod 640 "$CONFIG/github-token"
@@ -43,11 +81,20 @@ EOF
     ok "Quick GitHub authentication saved securely"
     ;;
   2)
-    printf "\n${BOLD}HARDENED MODE${RESET}\n"
-    APP_ID=$(ask "GitHub App ID")
-    INSTALLATION_ID=$(ask "GitHub Installation ID")
-    OWNER=$(ask "GitHub owner/account")
-    KEY_PATH=$(ask "Private key path on this server")
+    if [[ $UNATTENDED -eq 1 ]]; then
+      APP_ID=${MOORY_GITHUB_APP_ID:-}
+      INSTALLATION_ID=${MOORY_GITHUB_INSTALLATION_ID:-}
+      OWNER=${MOORY_GITHUB_OWNER:-}
+      KEY_PATH=${MOORY_GITHUB_PRIVATE_KEY_FILE:-}
+      [[ -n $KEY_PATH ]] || fail "MOORY_GITHUB_PRIVATE_KEY_FILE is required for github_app mode"
+      require_secure_file "$KEY_PATH" "GitHub App private key file"
+    else
+      printf "\n${BOLD}HARDENED MODE${RESET}\n"
+      APP_ID=$(ask "GitHub App ID")
+      INSTALLATION_ID=$(ask "GitHub Installation ID")
+      OWNER=$(ask "GitHub owner/account")
+      KEY_PATH=$(ask "Private key path on this server")
+    fi
     [[ $APP_ID =~ ^[0-9]+$ ]] || fail "Invalid App ID"
     [[ $INSTALLATION_ID =~ ^[0-9]+$ ]] || fail "Invalid Installation ID"
     [[ $OWNER =~ ^[A-Za-z0-9-]+$ ]] || fail "Invalid GitHub owner"
@@ -63,11 +110,35 @@ GITHUB_OWNER=$OWNER
 EOF
     ok "Hardened GitHub App authentication saved securely"
     ;;
+  existing)
+    [[ -r $CONFIG/github-auth.env ]] || fail "MOORY_GITHUB_AUTH_MODE=existing but no GitHub authentication is configured yet"
+    ok "Keeping existing GitHub authentication"
+    ;;
+  none)
+    warn "GitHub authentication skipped; configure it before using GitHub tools."
+    ;;
   *) fail "Invalid mode";;
 esac
-chown root:moory "$CONFIG/github-auth.env"; chmod 640 "$CONFIG/github-auth.env"
+if [[ $MODE != none ]]; then
+  chown root:moory "$CONFIG/github-auth.env"; chmod 640 "$CONFIG/github-auth.env"
+fi
 
-if [[ -n ${MOORY_DOMAIN:-} ]]; then
+if [[ $UNATTENDED -eq 1 ]]; then
+  CONFIGURE_CADDY=${MOORY_CONFIGURE_CADDY:-}
+  if [[ -z $CONFIGURE_CADDY ]]; then
+    if [[ -n ${MOORY_DOMAIN:-} ]]; then CONFIGURE_CADDY=1; else CONFIGURE_CADDY=0; fi
+  fi
+  case "$CONFIGURE_CADDY" in
+    1|true)
+      [[ -n ${MOORY_DOMAIN:-} ]] || fail "MOORY_CONFIGURE_CADDY=1 requires MOORY_DOMAIN"
+      /usr/local/bin/moory-configure-caddy "$MOORY_DOMAIN" "${MOORY_PORT:-8787}" "${MOORY_HTTPS_PORT:-8443}"
+      ;;
+    0|false)
+      warn "HTTPS endpoint configuration skipped."
+      ;;
+    *) fail "MOORY_CONFIGURE_CADDY must be 0, 1, true or false" ;;
+  esac
+elif [[ -n ${MOORY_DOMAIN:-} ]]; then
   printf "\n${BOLD}PUBLIC HTTPS ENDPOINT${RESET}\n"
   /usr/local/bin/moory-configure-caddy "$MOORY_DOMAIN" "${MOORY_PORT:-8787}" "${MOORY_HTTPS_PORT:-8443}"
 else
@@ -86,10 +157,12 @@ fi
 systemctl enable --now moory.service
 ok "Moory service started"
 
-printf "\n${BOLD}FIRST REPOSITORY${RESET}\n"
-ANSWER=$(ask "Add a repository now? [Y/n]")
-if [[ ${ANSWER,,} != n && ${ANSWER,,} != no ]]; then
-  /usr/local/bin/moory add
+if [[ $UNATTENDED -eq 0 ]]; then
+  printf "\n${BOLD}FIRST REPOSITORY${RESET}\n"
+  ANSWER=$(ask "Add a repository now? [Y/n]")
+  if [[ ${ANSWER,,} != n && ${ANSWER,,} != no ]]; then
+    /usr/local/bin/moory add
+  fi
 fi
 
 printf "\n${GREEN}${BOLD}Installation completed.${RESET}\n"

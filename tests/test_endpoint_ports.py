@@ -152,13 +152,15 @@ class EndpointPorts(unittest.TestCase):
                 script.write_text((ROOT/'scripts/healthcheck.sh').read_text().replace('/etc/',f'{root}/etc/'))
                 (root/'commands.jsonl').write_text('')
                 env={**os.environ,'PATH':f'{root}/bin:'+os.environ['PATH'],'ENDPOINT_TEST_ROOT':str(root)}
-                result=subprocess.run(['bash',str(script)],env=env,capture_output=True,text=True)
+                result=subprocess.run(['bash',str(script),'--public'],env=env,capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 calls=[json.loads(x) for x in (root/'commands.jsonl').read_text().splitlines()]
                 expected='https://mcp.example.test'+('' if port=='443' else ':'+port)+'/mcp'
                 urls=[c[-1] for c in calls if c[0]=='curl']
                 metadata='https://mcp.example.test'+('' if port=='443' else ':'+port)+'/.well-known/oauth-protected-resource/mcp'
-                self.assertEqual(urls,[expected,metadata,expected,expected,expected])
+                local='http://127.0.0.1:8787/mcp'
+                local_metadata='http://127.0.0.1:8787/.well-known/oauth-protected-resource/mcp'
+                self.assertEqual(urls,[local,local_metadata,expected,metadata,expected,expected,expected])
 
     def test_legacy_config_retains_443(self):
         root,_,_,result,_=self.run_endpoint(None,legacy=True)

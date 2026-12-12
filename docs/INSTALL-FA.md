@@ -86,3 +86,28 @@ Moory برای این مراحل توضیح، مقدار لازم و توقف ب
 ```bash
 sudo moory-configure-caddy YOUR_DOMAIN 8787 8443
 ```
+
+## نصب غیرتعاملی و pin نسخه
+
+برای نصب خودکار (پیش‌نیاز انتقال به سرور جدید) نصاب حالت unattended دارد و هیچ سؤالی نمی‌پرسد؛ هر مقدار نامعتبر یا ناقص پیش از هر تغییری روی سیستم با خطای روشن متوقف می‌شود:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dalmaktube-creator/DV-Moory/main/install.sh \
+  | sudo bash -s -- --ref <کامیت-یا-برنچ-یا-تگ> --unattended --config /root/moory-answer.env
+```
+
+- `--ref` نسخه دقیق سورس را pin می‌کند؛ کامیت حل‌شده در `/etc/moory/install-manifest.json` و کلیدهای `MOORY_SOURCE_REF`/`MOORY_SOURCE_COMMIT` در `install.env` ثبت می‌شود تا سرور جدید دقیقاً همان نسخه سرور مبدأ را بگیرد، نه هرچه آن روز روی main است. آپدیت بعدی این مقادیر را به‌روز می‌کند.
+- فایل پاسخ `KEY=VALUE` است، باید مالک root و مجوز `600` یا سخت‌گیرانه‌تر داشته باشد و فقط کلیدهای شناخته‌شده را می‌پذیرد: `MOORY_ROOT`، `MOORY_PORT`، `MOORY_DOMAIN` (یا `skip`)، `MOORY_HTTPS_PORT`، `MOORY_CONFIGURE_CADDY`، `MOORY_TOOL_PROFILE`، `MOORY_READ_ONLY`، `MOORY_LEGACY_TOKEN_DISABLED`، `MOORY_SOURCE_REF` و کلیدهای احراز هویت گیت‌هاب. اولویت مقادیر: فایل پاسخ، محیط، `install.env` موجود، پیش‌فرض.
+- مقدار secret هرگز در فایل پاسخ، محیط یا خط فرمان پذیرفته نمی‌شود؛ فقط مسیر فایل secret با مجوز `600` داده می‌شود: `MOORY_GITHUB_AUTH_MODE=fine_grained_pat` با `MOORY_GITHUB_TOKEN_FILE`، یا `github_app` با `MOORY_GITHUB_APP_ID`، `MOORY_GITHUB_INSTALLATION_ID`، `MOORY_GITHUB_OWNER` و `MOORY_GITHUB_PRIVATE_KEY_FILE`. حالت `existing` احراز هویت فعلی را نگه می‌دارد (پیش‌فرض هنگام نصب مجدد) و `none` آن را رد می‌کند تا بعداً تنظیم شود.
+- `MOORY_CONFIGURE_CADDY=0` تنظیم endpoint عمومی را رد می‌کند (مثلاً سرور مرحله‌ای پیش از تغییر DNS)؛ پیش‌فرض با دامنه روشن و بدون دامنه خاموش است.
+- کلیدهای اضافه `install.env` (از جمله `MOORY_LEGACY_TOKEN_DISABLED` و پروفایل ابزار) هنگام نصب مجدد و تنظیم Caddy حفظ می‌شوند؛ خاموش‌کردن توکن legacy با بازنویسی تنظیمات برنمی‌گردد.
+
+## بررسی سلامت محلی و عمومی
+
+`healthcheck.sh` به‌صورت پیش‌فرض فقط محلی بررسی می‌کند: سرویس، شنونده و متادیتای OAuth روی `127.0.0.1`، رجیستری و audit؛ به توکن legacy، دامنه یا DNS نیاز ندارد و پیش از cutover یا بعد از خاموش‌کردن legacy هم کار می‌کند. حالت عمومی اختیاری است:
+
+```bash
+sudo /usr/local/lib/moory/healthcheck.sh --public
+```
+
+در حالت عمومی، رد درخواست بدون احراز و متادیتای OAuth همیشه بررسی می‌شوند؛ بررسی احرازشده MCP فقط تا وقتی توکن legacy فعال و موجود است اجرا می‌شود و بعد از خاموش‌کردنش رد می‌شود، نه اینکه خطا بدهد. آپدیت، سلامت محلی را همیشه و سلامت عمومی را وقتی endpoint تنظیم شده باشد گیت می‌کند (`MOORY_HEALTHCHECK_PUBLIC=0` برای سرور مرحله‌ای که DNS هنوز به آن اشاره نمی‌کند).
