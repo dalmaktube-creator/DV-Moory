@@ -184,7 +184,9 @@ class DiscardLocalChanges(unittest.TestCase):
         self.git("checkout", "-q", "main")
         (self.repo / "a.txt").write_text("changed\n")
         preview = self.discard()
-        (self.root / "logs/audit.jsonl").mkdir()
+        audit_log = self.root / "logs/audit.jsonl"
+        audit_log.unlink(missing_ok=True)
+        audit_log.mkdir()
         result = self.execute(preview)
         self.assertEqual(result["error_code"], "audit_unavailable")
         self.assertEqual((self.repo / "a.txt").read_text(), "changed\n")
