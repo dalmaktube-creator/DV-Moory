@@ -198,6 +198,93 @@ class ToolLayerTests(unittest.TestCase):
             bad = server.affected_tests("nope", changed_paths=["pkg/a.py"])
             self.assertFalse(bad["ok"])
 
+class ShadowTests(unittest.TestCase):
+    def selection(self, changed="pkg/a.py"):
+        return select(BASE, BASE, [{"status": "M", "path": changed}])
+
+    def test_no_escape_and_caught(self):
+        report = server._affected_shadow_report(
+            self.selection(), ["tests/test_a.py"], "failure")
+        self.assertEqual(report["verdict"], "no_escape")
+        self.assertEqual(report["caught_failures"], ["tests/test_a.py"])
+        self.assertEqual(report["escape_count"], 0)
+        self.assertTrue(report["shadow"])
+        self.assertFalse(report["affects_behavior"])
+
+    def test_escape_detected_with_suggested_rule(self):
+        report = server._affected_shadow_report(
+            self.selection(), ["tests/test_other.py"], "failure")
+        self.assertEqual(report["verdict"], "escape_detected")
+        self.assertEqual(report["escapes"], ["tests/test_other.py"])
+        self.assertEqual(report["escape_rate"], 1.0)
+        self.assertEqual(report["suggested_rules"][0]["test"],
+                         "tests/test_other.py")
+        self.assertIn("pkg/a.py", report["suggested_rules"][0]["changed_paths"])
+
+    def test_inconclusive_never_passes(self):
+        report = server._affected_shadow_report(
+            self.selection(), [], "unknown")
+        self.assertTrue(report["verdict"].startswith("inconclusive"))
+        report = server._affected_shadow_report(
+            self.selection(), [], "failure")
+        self.assertEqual(report["verdict"],
+                         "inconclusive_no_failed_tests_reported")
+        truncated = {**self.selection(), "truncated": True,
+                     "omitted_selected": 2}
+        report = server._affected_shadow_report(truncated, [], "success")
+        self.assertEqual(report["verdict"],
+                         "inconclusive_selection_truncated")
+
+    def test_all_selected_cannot_escape_and_invalid_entries(self):
+        selection = select(BASE, BASE, [{"status": "M", "path": "pyproject.toml"}])
+        report = server._affected_shadow_report(
+            selection, ["tests/test_other.py", "not-a-test"], "failure")
+        self.assertEqual(report["escape_count"], 0)
+        self.assertEqual(report["invalid_failed_entries"], ["not-a-test"])
+
+    def test_period_summary_escape_rate(self):
+        good = server._affected_shadow_report(
+            self.selection(), ["tests/test_a.py"], "failure")
+        bad = server._affected_shadow_report(
+            self.selection(), ["tests/test_other.py"], "failure")
+        summary = server._affected_shadow_summary([good, bad])
+        self.assertEqual(summary["reports"], 2)
+        self.assertEqual(summary["escape_count"], 1)
+        self.assertEqual(summary["escape_rate"], 0.5)
+        self.assertFalse(summary["zero_unexplained_escapes"])
+        self.assertTrue(server._affected_shadow_summary([good])
+                        ["zero_unexplained_escapes"])
+
+    def test_tool_records_audit_and_changes_nothing(self):
+        index, _ = server._index_from_texts(BASE)
+        built = {"index": index, "meta": {"skipped": {"too_large": 0}}}
+        projects = {"demo": {"path": server.Path("/nonexistent"),
+                             "repo": "x/y", "branch": "main"}}
+        recorded = []
+        with mock.patch.object(server, "PROJECTS", projects), \
+                mock.patch.object(server, "_get_symbol_index",
+                                  lambda p, r: built), \
+                mock.patch.object(server, "_all_tracked_files",
+                                  lambda p, r: (set(BASE), 0)), \
+                mock.patch.object(server, "audit",
+                                  lambda *a: recorded.append(a) or True):
+            result = server.affected_tests_shadow(
+                "demo", changed_paths=["pkg/a.py"],
+                ci_failed_tests=["tests/test_other.py"],
+                ci_outcome="failure", ci_run_id=123)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["verdict"], "escape_detected")
+        self.assertTrue(result["recorded"])
+        self.assertEqual(recorded[0][0], "affected_tests_shadow")
+        self.assertIn("escapes=1", recorded[0][3])
+        self.assertIn("affected_tests_shadow", server.LOCAL_READ_TOOLS)
+        self.assertIn("affected_tests_shadow", server.CORE_TOOLS)
+        self.assertEqual(server._required_scope("affected_tests_shadow"),
+                         "moory:read")
+        bad = server.affected_tests_shadow(
+            "demo", changed_paths=["pkg/a.py"], ci_failed_tests=["../x.py"])
+        self.assertFalse(bad["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
