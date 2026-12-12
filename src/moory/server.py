@@ -30,7 +30,10 @@ from typing import Any, Literal
 import jwt
 from mcp.server import MCPServer
 
-_SIBLING_MODULES = ("identity.py", "oauth.py", "test_profiles.py")
+# identity/oauth are required siblings; test_profiles is optional at
+# import time (execution stays disabled without it), so an old-updater
+# layout whose source checkout predates it must still start.
+_SIBLING_MODULES = ("identity.py", "oauth.py")
 
 
 def _auth_modules_present(directory: Path) -> bool:
@@ -68,7 +71,7 @@ def _trusted_source_dir(directory: Path) -> bool:
 # Load the auth modules from that checkout when they are missing here.
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
-if not _auth_modules_present(_HERE):
+if not _auth_modules_present(_HERE) or not (_HERE / "test_profiles.py").is_file():
     for _candidate in (os.environ.get("MOORY_SOURCE_DIR", ""),
                        "/opt/moory/src/moory"):
         if _candidate and _trusted_source_dir(Path(_candidate)):
