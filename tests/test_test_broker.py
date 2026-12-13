@@ -323,6 +323,8 @@ class BrokerBehaviourTests(BrokerFixture):
         plain = source / "tests/test_a.py"
         plain.write_text("import unittest\n")
         plain.chmod(0o640)
+        (source / "app.db").write_text("secret\n")
+        (source / "api.token").write_text("secret\n")
         tool = source / "run.sh"
         tool.write_text("#!/bin/sh\n")
         tool.chmod(0o750)
@@ -341,6 +343,8 @@ class BrokerBehaviourTests(BrokerFixture):
             self.assertEqual(
                 (dest / "tests").stat().st_mode & 0o777, 0o555)
             self.assertEqual(dest.stat().st_mode & 0o777, 0o555)
+            self.assertFalse((dest / "app.db").exists())
+            self.assertFalse((dest / "api.token").exists())
         finally:
             broker_mod._rmtree_force(dest)
 
