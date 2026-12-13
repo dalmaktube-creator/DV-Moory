@@ -330,6 +330,11 @@ install -d -o moory -g moory -m 700 "$ROOT/.ssh"
 python3 -m venv "$ROOT/venv"
 "$ROOT/venv/bin/pip" install --upgrade pip
 "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock"
+# Stamp which dependency lock built this venv, so a later update can
+# safely reuse it when the lock is unchanged.
+printf '%s %s\n' "$(sha256sum "$SOURCE_DIR/requirements.lock" | cut -d' ' -f1)" \
+  "$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" \
+  > "$ROOT/venv/.moory-deps"
 # Generic app-module copy (phase 2b): every src/moory/*.py ships, so a
 # new module can never be silently left behind by the installer.
 for module in "$SOURCE_DIR"/src/moory/*.py; do

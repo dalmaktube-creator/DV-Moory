@@ -1,0 +1,149 @@
+"""Fast update: reuse the venv when dependencies are unchanged.
+
+The owner approved: if requirements.lock did not change, keep the
+current Python environment and copy only the new code; remove the
+second pip install and the duplicate download; keep rollback, the
+health gate and honest progress bars; a changed lock takes the full
+path. Installs from before the deps stamp existed (the currently
+installed version) must still be recognised safely.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+UPDATE = (ROOT / "scripts/update.sh").read_text(encoding="utf-8")
+INSTALL = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
+
+
+def helpers():
+    start = UPDATE.index("# --- fast-update helpers ---")
+    end = UPDATE.index("# --- end fast-update helpers ---")
+    return UPDATE[start:end]
+
+
+class FastUpdateScriptTests(unittest.TestCase):
+    def test_no_second_pip_install_or_duplicate_download(self):
+        self.assertNotIn("--force-reinstall", UPDATE)
+        self.assertEqual(UPDATE.count('bin/pip" install'), 1)
+        # fetch once, then fast-forward locally; pull would fetch again.
+        self.assertIn('git -C "$SOURCE" fetch --prune origin', UPDATE)
+        self.assertIn('git -C "$SOURCE" merge --ff-only origin/main', UPDATE)
+        self.assertNotIn("pull --ff-only", UPDATE)
+
+    def test_fast_and_full_paths_with_honest_bars(self):
+        self.assertIn("can_reuse_venv", UPDATE)
+        self.assertIn("FAST_UPDATE=1", UPDATE)
+        self.assertIn("INSTALL_TOTAL=5", UPDATE)
+        self.assertIn("INSTALL_TOTAL=8", UPDATE)
+        self.assertIn("Dependencies unchanged; reusing", UPDATE)
+        # Full path still builds a fresh venv and swaps it in.
+        self.assertIn('python3 -m venv "$NEXT_VENV"', UPDATE)
+        self.assertIn('mv "$NEXT_VENV" "$ROOT/venv"', UPDATE)
+        self.assertIn("relocate_venv", UPDATE)
+
+    def test_rollback_and_health_gate_kept(self):
+        self.assertIn("rollback() {", UPDATE)
+        self.assertIn("VENV_SWAPPED", UPDATE)
+        self.assertIn("/usr/local/lib/moory/healthcheck.sh --public", UPDATE)
+        self.assertIn(
+            'fail_update "Updated runtime failed end-to-end health checks',
+            UPDATE)
+
+    def test_install_and_update_stamp_the_venv(self):
+        self.assertIn('> "$ROOT/venv/.moory-deps"', INSTALL)
+        self.assertIn('> "$NEXT_VENV/.moory-deps"', UPDATE)
+        self.assertIn('> "$ROOT/venv/.moory-deps"', UPDATE)
+
+
+class ReuseDecisionTests(unittest.TestCase):
+    """Run the real shell helpers against a fake venv."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.venv = base / "venv"
+        (self.venv / "bin").mkdir(parents=True)
+        wrapper = self.venv / "bin" / "python"
+        wrapper.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        # Fake installed distribution: demo-pkg 1.2.3.
+        site = base / "site"
+        dist = site / "demo_pkg-1.2.3.dist-info"
+        dist.mkdir(parents=True)
+        (dist / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: demo-pkg\nVersion: 1.2.3\n",
+            encoding="utf-8")
+        self.env = dict(os.environ, PYTHONPATH=str(site))
+        self.lock = base / "requirements.lock"
+        self.lock.write_text("demo-pkg==1.2.3\n", encoding="utf-8")
+        self.pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def can_reuse(self, old_hash, new_hash, pyver=None):
+        script = helpers() + (
+            f'\ncan_reuse_venv "{self.venv}" "{self.lock}" '
+            f'"{old_hash}" "{new_hash}" "{pyver or self.pyver}"\n')
+        result = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True,
+            env=self.env, timeout=30)
+        return result.returncode == 0
+
+    def test_current_install_without_stamp_reuses_when_lock_same(self):
+        # The currently installed version has no stamp; identical lock
+        # before/after download plus matching versions means reuse.
+        self.assertTrue(self.can_reuse("abc", "abc"))
+
+    def test_changed_lock_takes_full_path(self):
+        self.assertFalse(self.can_reuse("abc", "def"))
+
+    def test_stamp_match_reuses_even_without_old_hash(self):
+        (self.venv / ".moory-deps").write_text(
+            f"def {self.pyver}\n", encoding="utf-8")
+        self.assertTrue(self.can_reuse("", "def"))
+
+    def test_rolled_back_venv_with_wrong_versions_not_reused(self):
+        # Lock in the checkout already matches the new one, but the
+        # venv still holds older versions after a rollback.
+        self.lock.write_text("demo-pkg==9.9.9\n", encoding="utf-8")
+        self.assertFalse(self.can_reuse("abc", "abc"))
+
+    def test_python_version_change_takes_full_path(self):
+        self.assertFalse(self.can_reuse("abc", "abc", pyver="0.0"))
+
+    def test_missing_venv_takes_full_path(self):
+        (self.venv / "bin" / "python").unlink()
+        self.assertFalse(self.can_reuse("abc", "abc"))
+
+
+class RelocateVenvTests(unittest.TestCase):
+    def test_shebangs_rewritten_without_reinstall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            (venv / "bin").mkdir(parents=True)
+            pip = venv / "bin" / "pip"
+            pip.write_text("#!/old/staging/bin/python\nprint('pip')\n",
+                           encoding="utf-8")
+            pip.chmod(0o755)
+            activate = venv / "bin" / "activate"
+            activate.write_text("VIRTUAL_ENV=/old/staging\n",
+                                encoding="utf-8")
+            script = helpers() + f'\nrelocate_venv /old/staging "{venv}"\n'
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True,
+                timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"#!{venv}/bin/python",
+                          pip.read_text(encoding="utf-8"))
+            self.assertIn(f"VIRTUAL_ENV={venv}",
+                          activate.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
