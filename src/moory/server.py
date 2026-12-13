@@ -6,7 +6,7 @@ import codecs
 import contextlib
 import signal
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import importlib.metadata
 import hashlib
 import io
@@ -3805,9 +3805,15 @@ def _affected_graph(indexes: list[dict[str, Any]],
     # A path present on both sides keeps both records' edges (below), so
     # collect every record, not just the first.
     records: dict[str, list[dict[str, Any]]] = {}
+    seen_records: set[int] = set()
     for index in indexes:
         for path, file in index["files"].items():
-            if file.get("language") == "python":
+            # explicit_paths passes one index twice; identical record
+            # objects must not be reprocessed (Bazel-style dedupe by
+            # identity of the input, union semantics unchanged).
+            if file.get("language") == "python" \
+                    and id(file) not in seen_records:
+                seen_records.add(id(file))
                 records.setdefault(path, []).append(file)
     module_paths: dict[str, set[str]] = {}
     for index in indexes:
@@ -3816,6 +3822,16 @@ def _affected_graph(indexes: list[dict[str, Any]],
                 module_paths.setdefault(file["module"], set()).add(path)
     nodes = set(all_files) | set(files)
     edges: dict[str, dict[str, dict[str, str]]] = {}
+    # Reverse indexes for path literals: suffix -> nodes and
+    # basename -> nodes.  Matching a literal is then O(path parts),
+    # not O(literals x files) with a Path() built per node.
+    by_suffix: dict[str, list[str]] = {}
+    by_basename: dict[str, list[str]] = {}
+    for node in nodes:
+        parts = node.split("/")
+        for cut in range(len(parts)):
+            by_suffix.setdefault("/".join(parts[cut:]), []).append(node)
+        by_basename.setdefault(parts[-1], []).append(node)
 
     def add_edge(dependent: str, dependency: str, rule: str, confidence: str) -> None:
         if dependent == dependency or not dependency:
@@ -3875,12 +3891,19 @@ def _affected_graph(indexes: list[dict[str, Any]],
                 if not value or len(value) > 300:
                     continue
                 if "/" in value:
-                    for node in nodes:
-                        if value == node or value.endswith("/" + node) \
-                                or node.endswith("/" + value.lstrip("/")):
-                            add_edge(path, node, "path_literal", "medium")
+                    clean = value.lstrip("/")
+                    matches = set(by_suffix.get(clean, ()))
+                    # value may carry a prefix the node lacks
+                    # ("repo/pkg/a.py" for node "pkg/a.py").
+                    vparts = clean.split("/")
+                    for cut in range(1, len(vparts)):
+                        suffix = "/".join(vparts[cut:])
+                        if suffix in nodes:
+                            matches.add(suffix)
+                    for node in matches:
+                        add_edge(path, node, "path_literal", "medium")
                 elif "." in value:
-                    matches = [n for n in nodes if Path(n).name == value]
+                    matches = by_basename.get(value, [])
                     for node in matches:
                         add_edge(path, node, "path_literal",
                                  "medium" if len(matches) == 1 else "low")
@@ -3904,8 +3927,18 @@ def _affected_graph(indexes: list[dict[str, Any]],
         stem = stem[5:] if stem.startswith("test_") else \
             stem[:-5] if stem.endswith("_test") else stem[:-6]
         candidates = by_stem.get(stem, [])
-        mirrored = [c for c in candidates
-                    if c.endswith("/" + stem + ".py") or c == stem + ".py"]
+        # Mirrored = same relative location with the tests/ prefix
+        # removed (tests/pkg/test_a.py -> pkg/a.py, tests/test_a.py
+        # -> a.py).  Any other same-stem file is a homonym: low.
+        test_dir = node.rsplit("/", 1)[0] if "/" in node else ""
+        if test_dir == "tests":
+            mirror_dir = ""
+        elif test_dir.startswith("tests/"):
+            mirror_dir = test_dir[len("tests/"):]
+        else:
+            mirror_dir = test_dir
+        mirror = f"{mirror_dir}/{stem}.py" if mirror_dir else f"{stem}.py"
+        mirrored = [c for c in candidates if c == mirror]
         for candidate in candidates:
             add_edge(node, candidate, "name_mapping",
                      "medium" if candidate in mirrored or len(candidates) == 1
@@ -3970,18 +4003,25 @@ def _affected_tests_in_indexes(
     def closure(start: str, changed_path: str) -> None:
         """Reverse transitive dependents of start, shortest path as reason."""
         seen = {start}
-        queue: list[tuple[str, list[str], str, str]] = [(start, [start], "", "high")]
+        queue: deque[tuple[str, list[str], str]] = deque(
+            [(start, [start], "high")])
         while queue:
-            node, via, _rule, _conf = queue.pop(0)
+            node, via, path_conf = queue.popleft()
             for dependent, meta in sorted(reverse.get(node, {}).items()):
                 if dependent in seen:
                     continue
                 seen.add(dependent)
                 path = [*via, dependent]
+                # Confidence is the weakest edge on the path, not
+                # just the last one (testmon/Bazel blast-radius
+                # honesty: a low edge anywhere taints the reason).
+                conf = meta["confidence"] if \
+                    _AFFECTED_CONFIDENCE_RANK[meta["confidence"]] < \
+                    _AFFECTED_CONFIDENCE_RANK[path_conf] else path_conf
                 if dependent in test_set:
                     select(dependent, changed_path, meta["rule"],
-                           meta["confidence"], path)
-                queue.append((dependent, path, meta["rule"], meta["confidence"]))
+                           conf, path)
+                queue.append((dependent, path, conf))
 
     parse_error_paths = {e["path"] for index in (base_index, head_index)
                          for e in index.get("parse_errors", [])}
@@ -4074,6 +4114,15 @@ def _affected_tests_in_indexes(
     if index_incomplete and any(_affected_classify(p) in {"python", "test"}
                                 for p in changed_paths):
         select_all("[index]", "index_incomplete_expands")
+    # A parse error in any non-test Python file means its import
+    # edges are missing from the graph, so a Python change could
+    # reach tests through it invisibly: expand, never narrow.
+    if parse_error_paths - test_set and any(
+            _affected_classify(p) in {"python", "test"}
+            for p in changed_paths):
+        select_all("[index]", "parse_error_index_expands")
+        uncertainties.append({"path": "[index]",
+                              "kind": ["parse_error"]})
     if parse_error_paths & test_set:
         for test in sorted(parse_error_paths & test_set):
             select(test, test, "test_parse_error", "low", [test])
@@ -4111,6 +4160,21 @@ def _affected_tests_in_indexes(
         "note": "Static selection only; full CI remains the final gate. "
                 "Uncertainty expands the selection, never narrows it.",
     }
+    # Runnable selector chunks for run_tests (max 64 per job):
+    # selection and execution must speak the same test definition.
+    def _chunks(items: list[dict[str, Any]]) -> tuple[list, list]:
+        runnable, other = [], []
+        for item in items:
+            name = item["path"].rsplit("/", 1)[-1]
+            if name.startswith("test_") or name.endswith("_test.py"):
+                runnable.append(item["path"])
+            else:
+                other.append(item["path"])
+        return ([runnable[i:i + 64]
+                 for i in range(0, len(runnable), 64)], other)
+
+    result["selector_chunks"], result["non_runnable_selected"] = \
+        _chunks(rendered)
     budget = max(1_000, min(maximum_chars or 20_000, 60_000))
     result["maximum_chars"] = budget
     while len(json.dumps(result, ensure_ascii=False)) + 40 > budget:
@@ -4132,6 +4196,8 @@ def _affected_tests_in_indexes(
             result["budget_truncated"] = True
             continue
         break
+    result["selector_chunks"], result["non_runnable_selected"] = \
+        _chunks(rendered)
     result["returned_chars"] = len(json.dumps(result, ensure_ascii=False))
     return result
 
