@@ -164,13 +164,13 @@ class NarrowTerminalBarTests(unittest.TestCase):
         )]
 
     def test_line_never_wraps_on_narrow_terminal(self):
-        for snippet, call in self.bars():
+        for index, (snippet, call) in enumerate(self.bars()):
             for width in (40, 45, 50, 60, 80):
                 visible = self.run_bar(snippet, call, width)
                 # Leading blank line + two-space indent included:
                 # the bar line itself must still fit width-1.
                 self.assertTrue(visible.startswith("\n  Install"),
-                                repr(visible))
+                                f"bar {index}: {visible!r}")
                 self.assertLessEqual(
                     len(visible.splitlines()[-1]), width - 1,
                     f"width={width}: {visible!r}")
@@ -208,7 +208,8 @@ class NarrowTerminalBarTests(unittest.TestCase):
             self.assertTrue(visible.startswith("Install"), repr(visible))
 
     def test_blank_line_after_bar_block(self):
-        for text in (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP):
+        for index, text in enumerate(
+                (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP)):
             snippet = _extract(text, "mq_term_width() {", "mq_fail() {")
             visible = self.run_bar(
                 snippet,
@@ -216,7 +217,7 @@ class NarrowTerminalBarTests(unittest.TestCase):
                 "mq_bar Install 5 5 'install complete'; mq_finish_line",
                 80)
             self.assertTrue(visible.startswith("\n  Install"),
-                            repr(visible))
+                            f"bar {index}: {visible!r}")
             self.assertTrue(visible.endswith("\n\n"), repr(visible))
         update = (ROOT / "scripts/update.sh").read_text(
             encoding="utf-8")
@@ -230,6 +231,47 @@ class NarrowTerminalBarTests(unittest.TestCase):
             80)
         self.assertTrue(visible.startswith("\n  Install"), repr(visible))
         self.assertTrue(visible.endswith("\n\n"), repr(visible))
+
+    def test_no_blank_line_between_download_and_install_bars(self):
+        # Regression: finish after Download printed a blank line and
+        # the Install bar printed its leading blank line too, leaving
+        # a wide gap between the two bars. The block keeps one blank
+        # line above and below, none between the bars.
+        for index, text in enumerate(
+                (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP)):
+            snippet = _extract(text, "mq_term_width() {", "mq_fail() {")
+            visible = self.run_bar(
+                snippet,
+                "MQ_TTY=1; MQ_SPINNER='|/-\\\\'; MQ_SPIN=0; "
+                "mq_bar Download 2 2 'download complete'; mq_next_line; "
+                "mq_bar Install 0 5 'checking new code'; mq_finish_line",
+                80)
+            self.assertTrue(visible.startswith("\n  Download"),
+                            f"bar {index}: {visible!r}")
+            self.assertNotIn("\n\n", visible[:-1], repr(visible))
+            self.assertTrue(visible.endswith("\n\n"), repr(visible))
+            lines = visible.splitlines()
+            self.assertEqual(len(lines), 3, repr(visible))
+            self.assertIn("Install", lines[2])
+        update = (ROOT / "scripts/update.sh").read_text(
+            encoding="utf-8")
+        self.assertIn("next_bar_line\n# Fast path", update)
+        snippet = _extract(update, "bar_term_width() {",
+                           "close_update_log() {")
+        visible = self.run_bar(
+            snippet,
+            "exec 3>&1; UPDATE_TTY=1; SPINNER_FRAMES='|/-\\\\'; "
+            "SPINNER_INDEX=0; "
+            "render_bar Download 2 2 'download complete' >/dev/null; "
+            "next_bar_line; "
+            "render_bar Install 0 5 'checking new code' >/dev/null; "
+            "finish_bar_line",
+            80)
+        self.assertTrue(visible.startswith("\n  Download"),
+                        repr(visible))
+        self.assertNotIn("\n\n", visible[:-1], repr(visible))
+        self.assertTrue(visible.endswith("\n\n"), repr(visible))
+        self.assertEqual(len(visible.splitlines()), 3, repr(visible))
 
     def test_width_read_from_terminal_not_assumed(self):
         update = (ROOT / "scripts/update.sh").read_text(

@@ -1605,6 +1605,15 @@ mq_bar() {
       "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$current"
   fi
 }
+mq_next_line() {
+  # Move to the next bar (Download -> Install) inside the same
+  # block: end this line only, no blank line between the bars.
+  # The block keeps its blank line above and below.
+  if (( MQ_TTY )) && [[ ${MQ_BAR_ACTIVE:-0} == 1 ]]; then
+    printf '\n'
+  fi
+  return 0
+}
 mq_finish_line() {
   # End the bar line plus one blank line after the block.
   if (( MQ_TTY )) && [[ ${MQ_BAR_ACTIVE:-0} == 1 ]]; then
