@@ -519,6 +519,7 @@ install -o root -g root -m 755 "$SOURCE_DIR/scripts/update-log.py" /usr/local/li
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/import-quick-repos.py" /usr/local/lib/moory/import-quick-repos.py
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/uninstall.sh" /usr/local/lib/moory/uninstall.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/healthcheck.sh" /usr/local/lib/moory/healthcheck.sh
+install -o root -g root -m 755 "$SOURCE_DIR/scripts/lab-health.sh" /usr/local/lib/moory/lab-health.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/migrate-caddy-auth.sh" /usr/local/lib/moory/migrate-caddy-auth.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/fetch.sh" /usr/local/lib/moory/fetch.sh
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/restore.sh" /usr/local/lib/moory/restore.sh

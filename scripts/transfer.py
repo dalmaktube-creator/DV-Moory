@@ -619,7 +619,8 @@ def apply_bundle(layout: Layout, manifest: dict, payload: dict[str, bytes],
     # .ssh 700.  Best-effort in sandboxes.
     for dest, mode in (("srv/moory/state", 0o750), ("srv/moory/config", 0o750),
                        ("srv/moory/.ssh", 0o700), ("etc/moory", 0o750),
-                       ("etc/moory-lab", 0o700)):
+                       ("etc/moory-lab", 0o700),
+                       ("var/lib/moory-lab", 0o2770)):
         path = layout.p(dest)
         if path.is_dir():
             os.chmod(path, mode)
@@ -639,6 +640,7 @@ def apply_bundle(layout: Layout, manifest: dict, payload: dict[str, bytes],
 
 
 def _restore_owners(layout: Layout, payload: dict[str, bytes]) -> None:
+    import grp
     import pwd
     def uid(name):
         try:
@@ -647,6 +649,15 @@ def _restore_owners(layout: Layout, payload: dict[str, bytes]) -> None:
             return None
     moory = uid("moory")
     lab_api = uid("moory-lab-api")
+    # The lab group may exist before its users do (or vice versa).
+    # If neither exists yet, install-lab.sh repairs the queue after
+    # creating them; never leave it root:root for the services.
+    lab_gid = lab_api[1] if lab_api else None
+    if lab_gid is None:
+        try:
+            lab_gid = grp.getgrnam("moory-lab").gr_gid
+        except KeyError:
+            lab_gid = None
     for dest in payload:
         target = layout.p(dest)
         try:
@@ -658,8 +669,8 @@ def _restore_owners(layout: Layout, payload: dict[str, bytes]) -> None:
                 if moory:
                     os.chown(target, 0, moory[1])
             elif dest.startswith("var/lib/moory-lab/"):
-                if lab_api:
-                    os.chown(target, 0, lab_api[1])
+                if lab_gid is not None:
+                    os.chown(target, 0, lab_gid)
         except OSError:
             pass
     # Restored (dirty) clones arrive as payload files, but their
@@ -671,6 +682,19 @@ def _restore_owners(layout: Layout, payload: dict[str, bytes]) -> None:
         for repos in {layout.p("srv/moory/repos"), layout.root / "repos"}:
             if repos.is_dir() and not repos.is_symlink():
                 _chown_tree(repos, moory[0], moory[1])
+    if lab_gid is not None:
+        lab_dir = layout.p("var/lib/moory-lab")
+        if lab_dir.is_dir() and not lab_dir.is_symlink():
+            try:
+                os.chown(lab_dir, 0, lab_gid)
+                os.chmod(lab_dir, 0o2770)
+                for suffix in ("", "-wal", "-shm"):
+                    queue = lab_dir / f"queue.sqlite{suffix}"
+                    if queue.is_file() and not queue.is_symlink():
+                        os.chown(queue, 0, lab_gid)
+                        os.chmod(queue, 0o660)
+            except OSError:
+                pass
 
 
 def _chown_tree(root: Path, uid: int, gid: int) -> None:
@@ -3050,6 +3074,19 @@ def finish_new(layout: Layout) -> dict:
         health = run(["/usr/local/lib/moory/healthcheck.sh"], check=False,
                      timeout=120)
         checks["local_healthcheck"] = health.returncode == 0
+    if (state.get("lab") or {}).get("enabled"):
+        # A transferred lab must prove its queue opens as the service
+        # users and both units stay up; a crash-looping lab is not a
+        # finished transfer.
+        if str(layout.prefix) != "/":
+            checks["lab_health"] = layout.p(
+                "var/lib/moory-lab/queue.sqlite").is_file()
+        else:
+            script = ("/opt/moory/scripts/lab-health.sh"
+                      if Path("/opt/moory/scripts/lab-health.sh").is_file()
+                      else "/usr/local/lib/moory/lab-health.sh")
+            lab_health = run([script, "check"], check=False, timeout=120)
+            checks["lab_health"] = lab_health.returncode == 0
     ok = all(checks.values())
     if ok:
         state["state"] = "finished"
