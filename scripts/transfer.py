@@ -2535,9 +2535,16 @@ def freeze_old(layout: Layout, session: dict) -> bytes:
     return ciphertext
 
 
-def rollback_old(layout: Layout, *, force: bool = False) -> dict:
+def rollback_old(layout: Layout, *, force: bool = False,
+                 runner=None) -> dict:
     """Unfence this server.  Only safe before the new server took writes;
-    after that, rollback means a reverse transfer, not DNS flip-back."""
+    after that, rollback means a reverse transfer, not DNS flip-back.
+
+    Every step is checked and the state stays "fenced" until all of
+    them succeed, so a failure is loud and the same rollback can be
+    retried.  (Before: a missing site backup, a failed Caddy reload
+    or a failed service start were swallowed and rollback reported
+    success while the site still answered 503.)"""
     state = layout.transfer_state()
     if state.get("state") != "fenced":
         raise TransferError("this server is not fenced; nothing to roll back")
@@ -2546,25 +2553,46 @@ def rollback_old(layout: Layout, *, force: bool = False) -> dict:
             "rollback is only safe if the new server has not accepted "
             "writes yet. Re-run with --force to confirm that, otherwise "
             "transfer back from the new server instead.")
-    for unit in FENCE_UNITS:
-        _systemctl(layout, "unmask", unit)
     backup = layout.p("etc/moory/moory.caddy.pre-transfer")
+    if not backup.is_file():
+        raise TransferError(
+            "rollback stopped: the pre-transfer Caddy site backup "
+            f"({backup}) is missing, so the site cannot be restored "
+            "automatically. This server is still fenced; restore "
+            "/etc/caddy/conf.d/moory.caddy by hand, then run "
+            "rollback --force again.")
     site = layout.p("etc/caddy/conf.d/moory.caddy")
-    if backup.is_file():
-        site.write_text(backup.read_text())
-        if str(layout.prefix) == "/":
-            run(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"], check=False)
-            run(["systemctl", "reload", "caddy"], check=False)
-    _systemctl(layout, "enable", "--now", "moory.service")
+    maintenance = site.read_text() if site.is_file() else ""
+    # The backup was taken while the temporary /t/ route was live;
+    # never resurrect that route on rollback.
+    restored, _ = _CADDY_ROUTE_RE.subn("", backup.read_text())
+
+    def sysctl(*args, check=True):
+        if runner is not None:
+            runner(["systemctl", *args], check=check)
+        elif str(layout.prefix) == "/" and shutil.which("systemctl"):
+            run(["systemctl", *args], check=check, timeout=120)
+
+    for unit in FENCE_UNITS:
+        sysctl("unmask", unit)
+    site.parent.mkdir(parents=True, exist_ok=True)
+    site.write_text(restored)
+    _caddy_validate_reload(layout, site, maintenance, runner=runner)
+    sysctl("enable", "--now", "moory.service")
     if fetch_timer_enabled(layout):
-        _systemctl(layout, "enable", "--now", "moory-fetch.timer")
+        sysctl("enable", "--now", "moory-fetch.timer")
+    epoch = int(state.get("epoch", 0)) + 1
     layout.write_transfer_state({
-        "epoch": int(state.get("epoch", 0)) + 1, "state": "active",
+        "epoch": epoch, "state": "active",
         "rolled_back_at": int(time.time()), "domain": state.get("domain", ""),
     })
     layout.session_file.unlink(missing_ok=True)
-    caddy_route(layout, add=False)
-    return {"state": "active", "epoch": int(state.get("epoch", 0)) + 1}
+    domain = state.get("domain", "")
+    return {"state": "active", "epoch": epoch,
+            "next": ("This server is active again. If you already "
+                     f"changed DNS for {domain or 'the domain'}, point "
+                     "it back to THIS server now; keep the new server "
+                     "off/unused. Then verify Moory answers here.")}
 
 
 
@@ -3164,7 +3192,10 @@ def main(argv: list[str] | None = None) -> int:
             print(dns_instructions(out["manifest"],
                                    new_ip=detect_public_ip(layout)))
         elif args.command == "rollback":
-            print(json.dumps(rollback_old(layout, force=args.force), indent=2))
+            out = rollback_old(layout, force=args.force)
+            print(_ok(f"✓ Rolled back: this server is active "
+                      f"(epoch {out['epoch']})."))
+            print(_info(out["next"]))
         elif args.command == "receive":
             result = receive(layout, args.server, args.token,
                              skip_install=args.skip_install,
