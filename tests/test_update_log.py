@@ -152,7 +152,8 @@ class UpdateScriptTests(unittest.TestCase):
         self.assertIn('"install complete"', UPDATE)
 
     def test_animation_only_on_terminal(self):
-        self.assertIn("[[ -t 1 ]] && UPDATE_TTY=1", UPDATE)
+        self.assertIn("[[ -t 1 && -z ${NO_COLOR:-} ]] && UPDATE_TTY=1",
+                      UPDATE)
         self.assertIn("if (( UPDATE_TTY ))", UPDATE)
 
     def test_failure_shows_main_error_and_log_path(self):
