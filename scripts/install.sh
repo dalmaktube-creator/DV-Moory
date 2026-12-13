@@ -126,7 +126,7 @@ mq_bar() {
 mq_next_line() {
   # Move to the next bar (Download -> Install) inside the same
   # block: end this line only, no blank line between the bars.
-  # The block keeps its blank line above and below (mq_finish_line).
+  # The block keeps its blank line above and below.
   if (( MQ_TTY )) && [[ ${MQ_BAR_ACTIVE:-0} == 1 ]]; then
     printf '\n'
   fi

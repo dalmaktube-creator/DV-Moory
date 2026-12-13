@@ -148,7 +148,7 @@ render_bar() {
 next_bar_line() {
   # Move to the next bar (Download -> Install) inside the same
   # block: end this line only, no blank line between the bars.
-  # The block keeps its blank line above and below (finish_bar_line).
+  # The block keeps its blank line above and below.
   if (( UPDATE_TTY )) && [[ ${UPDATE_BAR_ACTIVE:-0} == 1 ]]; then
     printf '\n' >&3
   fi
