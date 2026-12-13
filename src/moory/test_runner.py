@@ -137,8 +137,12 @@ class BrokerClient:
         except OSError as error:
             raise RunnerError(
                 "broker_unavailable",
-                "test broker is not reachable; execution is disabled or "
-                "the broker service is stopped") from error
+                # Keep the errno: "Permission denied" (socket directory
+                # not traversable by moory) and "No such file" (broker
+                # stopped) need different fixes, and hiding it made a
+                # live-but-unreachable broker look simply stopped.
+                f"test broker is not reachable ({error}); execution is "
+                "disabled or the broker service is stopped") from error
         try:
             response = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as error:
