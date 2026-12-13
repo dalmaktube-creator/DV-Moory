@@ -382,6 +382,10 @@ else
   run_step Install 1 "$INSTALL_TOTAL" "installing dependencies" \
     "$NEXT_VENV/bin/pip" install -r "$SOURCE/requirements.lock" \
     || fail_update "Install failed while installing dependencies." $?
+  # a+rX: the sandbox DynamicUser must read pyvenv.cfg and
+  # site-packages (strict root umask leaves them 640/750).  An
+  # existing reused venv is repaired by the broker preflight.
+  chmod -R a+rX "$NEXT_VENV"
   printf '%s %s\n' "$NEW_LOCK_HASH" "$SYSTEM_PYTHON_VERSION" \
     > "$NEXT_VENV/.moory-deps"
   run_step Install "$STEP_CHECK" "$INSTALL_TOTAL" "checking new code" \
