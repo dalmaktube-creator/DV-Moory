@@ -329,7 +329,7 @@ transfer_menu() {
     1) python3 /usr/local/lib/moory/transfer.py create-link --interactive;;
     2) python3 /usr/local/lib/moory/transfer.py status;;
     3) python3 /usr/local/lib/moory/transfer.py finish;;
-    4) python3 /usr/local/lib/moory/transfer.py rollback;;
+    4) if confirm "New server took NO writes; roll back to this server?"; then python3 /usr/local/lib/moory/transfer.py rollback --force; else warn "Rollback cancelled"; fi;;
     0) return;;
     *) warn "Invalid option";;
   esac
