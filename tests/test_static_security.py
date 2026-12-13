@@ -177,7 +177,9 @@ assert 'NEXT_VENV=' in update
 assert 'chmod 755 "$NEXT_VENV"' in update
 assert 'VENV_SWAPPED=1' in update
 assert 'mv "$PREVIOUS_VENV" "$ROOT/venv"' in update
-assert '"$ROOT/venv/bin/python" -m pip install --force-reinstall' in update
+assert 'relocate_venv "$NEXT_VENV" "$ROOT/venv"' in update
+assert '"$ROOT/venv/bin/pip" --version' in update
+assert '--force-reinstall' not in update
 assert '"$ROOT/venv/bin/pip" install' not in update
 assert 'tools/list' in health
 assert 'github_health' in health
