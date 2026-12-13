@@ -188,6 +188,14 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _error_tail(raw: bytes | str, limit: int = 400) -> str:
+    """Last part of a failed command's output: the real error is at the
+    END (e.g. Caddy's JSON info logs first, "bind: address already in
+    use" last), so showing the head hid the cause."""
+    text = raw.decode(errors="replace") if isinstance(raw, bytes) else raw
+    return text.strip()[-limit:]
+
+
 def run(cmd: list[str], *, check: bool = True, timeout: int = 120,
         input_bytes: bytes | None = None,
         env: dict | None = None) -> subprocess.CompletedProcess:
@@ -196,7 +204,7 @@ def run(cmd: list[str], *, check: bool = True, timeout: int = 120,
     if check and proc.returncode != 0:
         raise TransferError(
             f"command failed ({proc.returncode}): {cmd[0]} "
-            f"{proc.stderr.decode(errors='replace').strip()[:400]}")
+            f"{_error_tail(proc.stderr or proc.stdout)}")
     return proc
 
 
@@ -1890,7 +1898,7 @@ def clone_projects(layout: Layout, manifest: dict) -> list[str]:
             if proc.returncode != 0:
                 raise TransferError(
                     f"clone of {name} failed: "
-                    f"{proc.stderr.decode(errors='replace')[:300]}")
+                    f"{_error_tail(proc.stderr, 300)}")
         finally:
             if askpass:
                 os.unlink(askpass)
@@ -1961,6 +1969,83 @@ def _bar(label: str, done: int, total: int, current: str) -> None:
               f"({done}/{total}) {current}", flush=True)
 
 
+def port_listeners(port: int, *, runner=None) -> list[str]:
+    """Program names listening on a TCP port (via ss), [] when free."""
+    runner = runner or (lambda cmd: subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15))
+    try:
+        proc = runner(["ss", "-H", "-lntp", f"sport = :{port}"])
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = proc.stdout.decode(errors="replace") \
+        if isinstance(proc.stdout, bytes) else (proc.stdout or "")
+    return sorted(set(re.findall(r'users:\(\("([^"]+)"', out)))
+
+
+def check_activation_ready(layout: Layout, manifest: dict, *,
+                           listeners=None, validator=None) -> None:
+    """Re-check destination ports + Caddy config BEFORE the old server
+    freezes.  Regression: preflight saw 80/443 free, but by activation
+    time another program (Xray/psiphon host) had taken port 80, so
+    Caddy failed to bind AFTER the old server was already frozen.
+    Failing here keeps the old server live; fix and rerun the same
+    command (identity/recipient are reused)."""
+    real = str(layout.prefix) == "/"
+    if not real and listeners is None and validator is None:
+        return  # prefixed test layout: no host ports to check
+    https_port = int(manifest.get("https_port", 443))
+    for port in sorted({80, https_port}):
+        names = (listeners(port) if listeners is not None
+                 else port_listeners(port))
+        blockers = [n for n in names if n != "caddy"]
+        if blockers:
+            raise TransferError(
+                f"port {port} on this server is now used by "
+                f"{', '.join(blockers)}; Caddy needs it for Moory. "
+                "The old server was NOT frozen and is still live. "
+                f"Free port {port} (stop/move that program), then run "
+                "the same transfer command again.")
+    if validator is not None:
+        ok, detail = validator()
+    elif real and shutil.which("caddy") and \
+            layout.p("etc/caddy/Caddyfile").is_file():
+        proc = run(["caddy", "validate", "--config",
+                    "/etc/caddy/Caddyfile"], check=False, timeout=60)
+        ok = proc.returncode == 0
+        detail = _error_tail(proc.stderr or proc.stdout)
+    else:
+        ok, detail = True, ""
+    if not ok:
+        raise TransferError(
+            "existing Caddy config on this server does not validate: "
+            f"{detail}. The old server was NOT frozen and is still "
+            "live. Fix the Caddy config, then run the same transfer "
+            "command again.")
+
+
+def _manifest_file(layout: Layout) -> Path:
+    return layout.p("etc/moory/transfer-manifest.json")
+
+
+def resume_activation(layout: Layout) -> dict:
+    """Finish a cutover whose activation failed after the final delta
+    was applied (old server already frozen).  Idempotent: safe to run
+    again after fixing the cause (e.g. freeing port 80)."""
+    path = _manifest_file(layout)
+    if not path.is_file():
+        raise TransferError(
+            "no interrupted activation found on this server "
+            f"({path} missing); nothing to resume")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise TransferError(f"saved transfer manifest is unreadable: {exc}")
+    check_activation_ready(layout, manifest)
+    activate_new(layout, manifest)
+    return {"state": "active", "epoch": manifest.get("epoch"),
+            "manifest": manifest}
+
+
 def receive(layout: Layout, server: str, token: str, *,
             skip_install: bool = False, skip_clone: bool = False,
             staged_only: bool = False, wait_dns: bool = True,
@@ -1999,6 +2084,7 @@ def receive(layout: Layout, server: str, token: str, *,
     # Cutover: old server freezes/fences itself and returns the final
     # delta; only then does this server become active.  Never two live
     # primaries: activation happens strictly after the fence.
+    check_activation_ready(layout, manifest)
     print("✓ Staged and verified. Asking the old server to freeze...")
     final = _post(server, "/ready",
                   {"token": token, "recipient": recipient},
@@ -2008,8 +2094,28 @@ def receive(layout: Layout, server: str, token: str, *,
     if manifest.get("kind") != "final":
         raise TransferError("old server did not return a final delta bundle")
     apply_bundle(layout, manifest, payload, state="verified")
+    # Persist the manifest so a failed activation can be resumed on
+    # this server without re-running the whole transfer.
+    mfile = _manifest_file(layout)
+    mfile.parent.mkdir(parents=True, exist_ok=True)
+    mfile.write_text(json.dumps(manifest, sort_keys=True) + "\n",
+                     encoding="utf-8")
+    os.chmod(mfile, 0o600)
     print("✓ Final delta applied. Activating this server...")
-    activate_new(layout, manifest)
+    try:
+        activate_new(layout, manifest)
+    except TransferError as exc:
+        raise TransferError(
+            f"{exc}\nActivation did not finish. The old server is "
+            "frozen and the final data is on this server; do NOT "
+            "change DNS yet. Fix the cause above (for a busy port: "
+            "ss -tlnp | grep -E ':80|:443'), then resume here with:\n"
+            "  sudo python3 /usr/local/lib/moory/transfer.py "
+            "resume-activation\n"
+            "Or, only if this server accepted no writes, roll back "
+            "on the OLD server with:\n"
+            "  sudo python3 /usr/local/lib/moory/transfer.py "
+            "rollback --force") from exc
     result["manifest"] = manifest
     result["active"] = True
     new_ip = detect_public_ip(layout)
@@ -2150,7 +2256,7 @@ def activate_new(layout: Layout, manifest: dict) -> None:
             timeout=900)
         if proc.returncode != 0:
             raise TransferError("lab activation failed: "
-                                + proc.stderr.decode(errors="replace")[:300])
+                                + _error_tail(proc.stderr, 300))
         run(["/opt/moory/scripts/configure-lab-caddy.sh", lab["domain"]],
             check=False, timeout=300)
     layout.write_transfer_state({
@@ -2284,6 +2390,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="run the loopback transfer daemon (session)")
     sub.add_parser("status", help="show transfer session/state")
     sub.add_parser("finish", help="proof checklist on the new server")
+    sub.add_parser("resume-activation",
+                   help="finish an interrupted activation (new server)")
     rb = sub.add_parser("rollback", help="unfence the old server")
     rb.add_argument("--force", action="store_true",
                     help="confirm the new server took no writes")
@@ -2392,6 +2500,12 @@ def main(argv: list[str] | None = None) -> int:
                                           else None)}, indent=2, default=str))
         elif args.command == "finish":
             print(json.dumps(finish_new(layout), indent=2))
+        elif args.command == "resume-activation":
+            out = resume_activation(layout)
+            print(json.dumps({k: out[k] for k in ("state", "epoch")},
+                             indent=2))
+            print(dns_instructions(out["manifest"],
+                                   new_ip=detect_public_ip(layout)))
         elif args.command == "rollback":
             print(json.dumps(rollback_old(layout, force=args.force), indent=2))
         elif args.command == "receive":
