@@ -52,6 +52,11 @@ class BrokerFixture(unittest.TestCase):
         (root / "repos" / "demo").mkdir(parents=True)
         self.staging = root / "state/test-staging"
         self.staging.mkdir(parents=True)
+        # Model the real install: <root>/venv/bin/python exists.
+        venv_python = root / "venv/bin/python"
+        venv_python.parent.mkdir(parents=True)
+        venv_python.write_text("#!/bin/sh\n")
+        venv_python.chmod(0o755)
         self.policy = broker_mod.Policy(
             enabled=True, root=root,
             jobs_dir=root / "jobs", state_dir=root / "broker-state",
@@ -161,7 +166,7 @@ class SandboxPropertyTests(BrokerFixture):
                 key = prop.split("=", 2)[1]
                 self.assertNotIn(key, {"MOORY_TOKEN", "GITHUB_TOKEN",
                                        "SSH_AUTH_SOCK", "LD_PRELOAD"})
-        self.assertEqual(python, "/usr/bin/python3")  # no venv in fixture
+        self.assertEqual(python, str(self.root / "venv/bin/python"))
 
     def test_venv_is_bound_readonly_at_real_path(self):
         # Regression: the sandbox executed the invented path
