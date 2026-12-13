@@ -47,12 +47,13 @@ class LinkTests(unittest.TestCase):
 
     def test_link_hello_receive_end_to_end_staged(self):
         info = transfer.create_session(self.old)
-        self.assertIn("/moory-transfer/bootstrap/", info["link"])
+        self.assertIn("/t/", info["link"])
+        self.assertEqual(len(info["link"].rsplit("/", 1)[1]), 24)
         self.assertTrue(info["command"].startswith("curl -fsSL https://"))
         token = info["link"].rsplit("/", 1)[1]
         # Bootstrap script pins the exact commit and carries the token once.
         with urllib.request.urlopen(
-                f"http://127.0.0.1:{self.port}/moory-transfer/bootstrap/{token}") as resp:
+                f"http://127.0.0.1:{self.port}/t/{token}") as resp:
             script = resp.read().decode()
         self.assertIn("a" * 40, script)
         self.assertIn("transfer.py receive", script)
@@ -92,15 +93,15 @@ class LinkTests(unittest.TestCase):
     def test_caddy_route_add_and_remove(self):
         transfer.caddy_route(self.old, add=True)
         text = self.old.p("etc/caddy/conf.d/moory.caddy").read_text()
-        self.assertIn("handle_path /moory-transfer/*", text)
-        self.assertLess(text.index("/moory-transfer/"),
+        self.assertIn("handle_path /t/*", text)
+        self.assertLess(text.index("/t/"),
                         text.index("reverse_proxy 127.0.0.1:8787"))
         transfer.caddy_route(self.old, add=True)  # idempotent
-        self.assertEqual(text.count("/moory-transfer/"),
+        self.assertEqual(text.count("/t/"),
                          self.old.p("etc/caddy/conf.d/moory.caddy")
-                         .read_text().count("/moory-transfer/"))
+                         .read_text().count("/t/"))
         transfer.caddy_route(self.old, add=False)
-        self.assertNotIn("/moory-transfer/",
+        self.assertNotIn("handle_path /t/",
                          self.old.p("etc/caddy/conf.d/moory.caddy").read_text())
 
     def test_caddy_route_caddy_fmt_tab_shape(self):
@@ -115,8 +116,8 @@ class LinkTests(unittest.TestCase):
         site.write_text(original)
         transfer.caddy_route(self.old, add=True)
         text = site.read_text()
-        self.assertIn("\thandle_path /moory-transfer/* {", text)
-        self.assertLess(text.index("/moory-transfer/"),
+        self.assertIn("\thandle_path /t/* {", text)
+        self.assertLess(text.index("/t/"),
                         text.index("reverse_proxy 127.0.0.1:8787"))
         transfer.caddy_route(self.old, add=False)
         self.assertEqual(site.read_text(), original)

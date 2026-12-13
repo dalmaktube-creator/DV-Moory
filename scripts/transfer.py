@@ -47,6 +47,37 @@ SCHEMA = 1
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{58}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+TRANSFER_ROUTE = "/t"  # short public path; keeps the one-liner short
+
+
+def _paint(text: str, code: str, stream=None) -> str:
+    """Color only on a real terminal; pipes/NO_COLOR stay plain."""
+    stream = sys.stdout if stream is None else stream
+    if (not getattr(stream, "isatty", lambda: False)()
+            or "NO_COLOR" in os.environ
+            or os.environ.get("TERM") == "dumb"):
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _ok(text: str) -> str:
+    return _paint(text, "38;5;114")  # green: confirmed / OK
+
+
+def _warn(text: str) -> str:
+    return _paint(text, "38;5;221")  # amber: warning
+
+
+def _info(text: str) -> str:
+    return _paint(text, "38;5;80")  # cyan: guidance
+
+
+def _heading(text: str) -> str:
+    return _paint(text, "1;38;5;81")
+
+
+def _command(text: str) -> str:
+    return _paint(text, "1;38;5;255")
 
 # Never transferred, by design (rebuilt on the new server or ephemeral).
 EXCLUDES = [
@@ -600,7 +631,7 @@ def verify_bundle(identity: Path, bundle: Path) -> tuple[dict, dict[str, bytes]]
 # Owner flow: menu "Transfer" -> short one-time bootstrap link -> one
 # command on the new server.  The old server serves the link through its
 # existing Caddy site (no new firewall port): a temporary handle_path
-# route proxies /moory-transfer/* to a loopback daemon that only lives
+# route proxies /t/* to a loopback daemon that only lives
 # for the session.  The token is stored hashed, expires in 30 minutes,
 # binds to the first age recipient that says hello, and dies after use.
 import hashlib as _hashlib
@@ -704,17 +735,32 @@ def cert_pins(domain: str, https_port: int) -> dict:
 
 def bootstrap_command(domain: str, https_port: int, token: str,
                       source_ip: str = "", spki_pin: str = "") -> str:
+    """Shortest safe one-liner: short /t/ path, no needless quotes, and
+    a $d variable when the domain is long enough to repeat profitably.
+    Security is unchanged: direct source IP (--resolve, DNS bypassed),
+    SPKI pin when available, one-time token in the path."""
     authority = domain if https_port == 443 else f"{domain}:{https_port}"
-    link = f"https://{authority}/moory-transfer/bootstrap/{token}"
+    link = f"https://{authority}{TRANSFER_ROUTE}/{token}"
     if not source_ip:
-        return f"curl -fsSL {link} | sudo bash"
+        return f"curl -fsSL {link}|sudo bash"
     addr = f"[{source_ip}]" if ":" in source_ip else source_ip
-    parts = ["curl", "-fsSL", "--resolve",
-             f"'{domain}:{https_port}:{addr}'"]
+    pin = ""
     if spki_pin:
-        parts += ["--pinnedpubkey", f"'sha256//{spki_pin}'"]
-    parts += [link, "|", "sudo", "bash"]
-    return " ".join(parts)
+        value = f"sha256//{spki_pin}"
+        if not re.fullmatch(r"[A-Za-z0-9+/=]+", value):
+            value = "'" + value.replace("'", "'\\''") + "'"
+        pin = f" --pinnedpubkey {value}"
+    resolve = f"{domain}:{https_port}:{addr}"
+    if ":" in source_ip:  # brackets are shell globs; quote them
+        resolve = f"'{resolve}'"
+    direct = f"curl -fsSL --resolve {resolve}{pin} {link}|sudo bash"
+    suffix = "" if https_port == 443 else f":{https_port}"
+    short_resolve = f"$d:{https_port}:{addr}"
+    if ":" in source_ip:
+        short_resolve = f'"{short_resolve}"'
+    short = (f"d={domain};curl -fsSL --resolve {short_resolve}{pin} "
+             f"https://$d{suffix}{TRANSFER_ROUTE}/{token}|sudo bash")
+    return min(direct, short, key=len)
 
 
 def parse_dns_ttls(data: bytes) -> list[int]:
@@ -795,23 +841,24 @@ def ttl_gate(domain: str, *, interactive: bool = False,
     """
     ttl = dns_ttl(domain) if ttl_value is None else ttl_value
     if ttl is None:
-        print_fn("TTL check failed (no DNS answer); continuing.")
-        print_fn("If you can, set the domain TTL to 60s.")
-        print_fn("Do not change the IP yet; the new server will say when.")
+        print_fn(_warn("⚠ TTL unknown; continuing. "
+                       "Set TTL to 60s if you can."))
+        print_fn(_info("Do not change the IP yet; "
+                       "the new server will say when."))
         return True
     if ttl <= TTL_MAX_OK:
-        print_fn(f"OK: domain TTL is {ttl}s; good for transfer.")
-        print_fn("Do not change the IP yet; the new server will say when.")
+        print_fn(_ok(f"✓ TTL {ttl}s — good for transfer."))
+        print_fn(_info("Do not change the IP yet; "
+                       "the new server will say when."))
         return True
-    print_fn(f"WARNING: domain TTL is {ttl}s; the final DNS change "
-             "may take that long.\n"
-             "  In your DNS panel (e.g. Cloudflare), set only the TTL"
-             " of the Moory domain record to 60s.\n"
-             "  Do not change the IP yet; the new server will say"
-             " exactly when, and give the exact IP.\n"
-             "  Then choose the transfer option again.")
+    print_fn(_warn(f"⚠ TTL is {ttl}s; the final DNS change may take "
+                   "that long.\n"
+                   "  Set only the TTL to 60s in your DNS panel.\n"
+                   "  Do not change the IP yet; the new server will "
+                   "say exactly when.\n"
+                   "  Then choose the transfer option again."))
     if accept_high_ttl:
-        print_fn("Continuing with --accept-high-ttl.")
+        print_fn(_info("Continuing with --accept-high-ttl."))
         return True
     if interactive:
         choice = input_fn("Continue with this high TTL? [y/N]: ").strip().lower()
@@ -857,7 +904,8 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
         cert_pin = pins.get("cert_pin", "") if cert_pin is None else cert_pin
     spki_pin = spki_pin or ""
     cert_pin = cert_pin or ""
-    token = _secrets.token_urlsafe(32)
+    # 144 bits: still far beyond guessing in 30 minutes, 19 chars shorter.
+    token = _secrets.token_urlsafe(18)
     session = {
         "token_hash": _token_hash(token),
         "epoch": int(state.get("epoch", 0)) + 1,
@@ -878,7 +926,7 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
     authority = report["domain"]
     if report["https_port"] != 443:
         authority += f":{report['https_port']}"
-    link = f"https://{authority}/moory-transfer/bootstrap/{token}"
+    link = f"https://{authority}{TRANSFER_ROUTE}/{token}"
     command = bootstrap_command(report["domain"], report["https_port"],
                                 token, source_ip, spki_pin)
     return {"link": link, "command": command,
@@ -1091,13 +1139,13 @@ def external_port_probe(server, token, port, timeout=25):
         body = json.dumps({"token": token, "port": port,
                            "nonce": nonce}).encode()
         if os.environ.get("MOORY_SOURCE_IP"):
-            _, _, data = pinned_request(server, "/moory-transfer/port-check",
+            _, _, data = pinned_request(server, "/t/port-check",
                                         method="POST", body=body,
                                         timeout=timeout)
             result = json.loads(data or b"{}")
         else:
             req = urllib.request.Request(
-                server.rstrip("/") + "/moory-transfer/port-check", data=body,
+                server.rstrip("/") + "/t/port-check", data=body,
                 headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 result = json.loads(resp.read() or b"{}")
@@ -1290,16 +1338,27 @@ exec python3 /opt/moory/scripts/transfer.py receive \\
 _CADDY_PROXY_RE = re.compile(
     r"^([ \t]*)reverse_proxy[ \t]+127\.0\.0\.1:\d+\b", re.M)
 _CADDY_ROUTE_RE = re.compile(
-    r"^[ \t]*handle_path /moory-transfer/\* \{[ \t]*\n"
+    r"^[ \t]*handle_path (?:/t|/moory-transfer)/\* \{[ \t]*\n"
     r"[ \t]*reverse_proxy[ \t]+127\.0\.0\.1:\d+[ \t]*\n"
     r"[ \t]*\}[ \t]*\n", re.M)
 
 
 def _caddy_route_text(indent: str) -> str:
     inner = indent + ("\t" if "\t" in indent else "    ")
-    return (f"{indent}handle_path /moory-transfer/* {{\n"
+    return (f"{indent}handle_path {TRANSFER_ROUTE}/* {{\n"
             f"{inner}reverse_proxy 127.0.0.1:{TRANSFER_PORT}\n"
             f"{indent}}}\n")
+
+
+def _daemon_path(path: str) -> str:
+    """Map the short public route (and the legacy long one) to daemon paths."""
+    if path.startswith("/moory-transfer/bootstrap/"):
+        return "/" + path[len("/moory-transfer/bootstrap/"):]
+    if path.startswith("/moory-transfer/"):
+        return path[len("/moory-transfer"):]
+    if path.startswith(TRANSFER_ROUTE + "/"):
+        return path[len(TRANSFER_ROUTE):]
+    return path
 
 
 def caddy_route(layout: Layout, *, add: bool) -> None:
@@ -1310,7 +1369,11 @@ def caddy_route(layout: Layout, *, add: bool) -> None:
             raise TransferError("Caddy site /etc/caddy/conf.d/moory.caddy not found")
         return
     text = site.read_text()
-    if add and "/moory-transfer/" not in text:
+    has_route = ("handle_path /t/*" in text
+                 or "handle_path /moory-transfer/*" in text)
+    if add and "handle_path /t/*" not in text:
+        # Replace any legacy long route with the short one.
+        text, _ = _CADDY_ROUTE_RE.subn("", text)
         match = _CADDY_PROXY_RE.search(text)
         if match is None:
             raise TransferError("managed Caddy site has an unexpected shape; "
@@ -1318,8 +1381,8 @@ def caddy_route(layout: Layout, *, add: bool) -> None:
         route = _caddy_route_text(match.group(1))
         text = text[:match.start()] + route + text[match.start():]
         site.write_text(text)
-    elif not add and "/moory-transfer/" in text:
-        cleaned, removed = _CADDY_ROUTE_RE.subn("", text, count=1)
+    elif not add and has_route:
+        cleaned, removed = _CADDY_ROUTE_RE.subn("", text)
         if not removed:
             raise TransferError("managed Caddy site has an unexpected shape; "
                                 "refusing to edit it")
@@ -1397,10 +1460,10 @@ class TransferDaemon:
                 return json.loads(self.rfile.read(length) or b"{}")
 
             def do_GET(self):
-                self.path = self.path.removeprefix("/moory-transfer")
+                self.path = _daemon_path(self.path)
                 try:
-                    if self.path.startswith("/bootstrap/"):
-                        token = self.path[len("/bootstrap/"):]
+                    if self.path.startswith("/") and self.path != "/status":
+                        token = self.path[1:]
                         session = check_session(daemon.layout, token)
                         self._send(200, bootstrap_script(session, token).encode(),
                                    "text/x-shellscript")
@@ -1414,7 +1477,7 @@ class TransferDaemon:
                     self._json(403, {"error": str(exc)})
 
             def do_POST(self):
-                self.path = self.path.removeprefix("/moory-transfer")
+                self.path = _daemon_path(self.path)
                 try:
                     body = self._body()
                     token = body.get("token", "")
@@ -1539,7 +1602,7 @@ def _post(server: str, path: str, obj: dict, timeout: int = 900,
             conn.sock = tls
             try:
                 conn.request(
-                    "POST", "/moory-transfer" + path,
+                    "POST", TRANSFER_ROUTE + path,
                     body=json.dumps(obj).encode(),
                     headers={"Content-Type": "application/json",
                              "Host": host if port == 443
@@ -1559,7 +1622,7 @@ def _post(server: str, path: str, obj: dict, timeout: int = 900,
                 f"old server refused {path}: "
                 f"{data.decode(errors='replace')[:400]}")
         return data
-    req = _urlreq.Request(server.rstrip("/") + "/moory-transfer" + path,
+    req = _urlreq.Request(server.rstrip("/") + TRANSFER_ROUTE + path,
                           data=json.dumps(obj).encode(),
                           headers={"Content-Type": "application/json"},
                           method="POST")
@@ -2008,19 +2071,19 @@ def main(argv: list[str] | None = None) -> int:
             if domain and not ttl_gate(
                     domain, interactive=args.interactive,
                     accept_high_ttl=args.accept_high_ttl):
-                print("No link created. Set TTL to 60s first, "
-                      "then choose the transfer option again.")
+                print(_warn("No link created. Set TTL to 60s first, "
+                            "then choose transfer again."))
                 return 0
             if args.interactive and not allow:
                 report = preflight(layout)
                 if report["attention"]:
-                    print("Projects with uncommitted/unpushed work: "
-                          + ", ".join(report["attention"]))
-                    print("1) Stop (commit+push first)  "
-                          "2) Transfer the full dirty clone in the bundle")
+                    print(_warn("Uncommitted/unpushed work: "
+                                + ", ".join(report["attention"])))
+                    print(_info("1") + ") Stop (commit+push first)  "
+                          + _info("2") + ") Transfer the dirty clone too")
                     choice = input("Choose [1]: ").strip()
                     if choice != "2":
-                        print("Transfer cancelled; nothing changed.")
+                        print(_warn("Transfer cancelled; nothing changed."))
                         return 0
                     allow = True
             info = create_session(layout, allow_dirty=allow,
@@ -2037,27 +2100,21 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL,
                                  start_new_session=True)
-            print("\nRun this ONE command on the NEW server (link expires "
-                  "in 30 minutes, works once):\n")
-            print(f"  {info['command']}\n")
+            print("\n" + _heading("Run on the NEW server "
+                                  "(once, expires in 30 min):") + "\n")
+            print("  " + _command(info["command"]) + "\n")
             if info.get("ip_pinned"):
-                print(f"This command connects directly to the current "
-                      f"server IP ({info['source_ip']}) and verifies the "
-                      "certificate fingerprint. Changing DNS early "
-                      "cannot break the transfer (only MCP access drops).")
+                print(_ok(f"✓ Direct to source IP {info['source_ip']}, "
+                          "certificate pinned."))
             elif info.get("source_ip"):
-                print("WARNING: source IP found, but certificate pin "
-                      "could not be read; the command uses the IP and "
-                      "normal domain certificate checks, with no pin.")
+                print(_warn("⚠ Certificate pin unavailable; direct IP "
+                            "with normal domain checks, no pin."))
             else:
-                print("WARNING: public IP of this server not found; "
-                      "the command uses the domain, so do not change "
-                      "the domain IP until the new server says so. "
-                      "(Or set MOORY_PUBLIC_IP in install.env and retry.)")
-            print("Do not change the domain IP yet; the new server "
-                  "will say when, and give the exact IP.")
-            print("Everything else is automatic. Only the DNS change "
-                  "stays with you; the receiver will tell you when.")
+                print(_warn("⚠ Source IP not found; command uses the "
+                            "domain. Do not change DNS IP yet. "
+                            "(Or set MOORY_PUBLIC_IP and retry.)"))
+            print(_info("Do not change DNS IP yet; the new server "
+                        "will give the exact IP."))
         elif args.command == "serve":
             TransferDaemon(layout).serve()
         elif args.command == "status":
@@ -2084,7 +2141,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Imported epoch {manifest['epoch']} "
                   f"({len(payload)} files) as staging state")
     except TransferError as exc:
-        print(f"transfer: {exc}", file=sys.stderr)
+        print(_paint(f"transfer: {exc}", "38;5;203", sys.stderr),
+              file=sys.stderr)
         return 1
     return 0
 

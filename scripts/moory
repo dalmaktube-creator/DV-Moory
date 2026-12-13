@@ -320,10 +320,10 @@ backup_restore_menu() {
 
 transfer_menu() {
   need_root; header
-  printf "${C_BOLD}TRANSFER TO A NEW SERVER${C_RESET}\n\n"
-  info "Creates a short one-time link; run its single command on the new server."
-  info "Everything else is automatic; only the DNS change stays with you."
-  printf "\n  1) Create one-time transfer link\n  2) Transfer status\n  3) Finish transfer (on the new server)\n  4) Roll back (on the old server)\n  0) Back\n"
+  printf "${C_BOLD}${C_CYAN}TRANSFER TO A NEW SERVER${C_RESET}\n\n"
+  info "One-time link for the new server."
+  info "Automatic; only the DNS change stays with you."
+  printf "\n  ${C_CYAN}1)${C_RESET} Create link\n  ${C_CYAN}2)${C_RESET} Status\n  ${C_CYAN}3)${C_RESET} Finish (new server)\n  ${C_CYAN}4)${C_RESET} Roll back (old server)\n  ${C_DIM}0)${C_RESET} Back\n"
   local choice; choice=$(ask "Choose an option")
   case "$choice" in
     1) python3 /usr/local/lib/moory/transfer.py create-link --interactive;;

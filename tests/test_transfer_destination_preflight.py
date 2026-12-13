@@ -88,7 +88,7 @@ class PortCheckEndpointTests(unittest.TestCase):
 
     def _post(self, body):
         req = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/moory-transfer/port-check",
+            f"http://127.0.0.1:{self.port}/t/port-check",
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
