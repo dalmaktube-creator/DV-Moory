@@ -217,6 +217,27 @@ class ToolTests(unittest.TestCase):
         result = self.m.run_tests("nope", "python-unit", [])
         self.assertEqual(result["error_code"], "unknown_project")
 
+    def test_missing_selector_and_selectors_required_fail_fast(self):
+        original = self.m.run_git
+        self.m.run_git = lambda project, args, **kw: {
+            "ok": True, "output": "tests/test_a.py\x00", "error": ""}
+        try:
+            result = self.m.run_tests("demo", "python-unit",
+                                      ["tests/test_missing.py"])
+        finally:
+            self.m.run_git = original
+        self.assertEqual(result["error_code"], "invalid_selector")
+        self.assertIn("test_missing.py", result["error"])
+        self.assertEqual(self.fake.requests, [])
+        profile = self.m.PROJECTS["demo"]["test_profiles"]["python-unit"]
+        profile["selectors_required"] = True
+        try:
+            result = self.m.run_tests("demo", "python-unit", [])
+        finally:
+            profile["selectors_required"] = False
+        self.assertEqual(result["error_code"], "selectors_required")
+        self.assertEqual(self.fake.requests, [])
+
     def test_broker_unavailable_is_structured(self):
         def unavailable():
             raise runner.RunnerError("broker_unavailable", "broker is stopped")

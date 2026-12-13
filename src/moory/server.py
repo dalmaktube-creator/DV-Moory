@@ -4572,6 +4572,13 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
         clean_selectors = _validate_selectors(selectors or [])
     except Exception as error:
         return _err("invalid_selector", str(error)[:300], stage="execution")
+    if profile.get("selectors_required") and not clean_selectors:
+        return _err(
+            "selectors_required",
+            f"profile {profile_id} for {project} requires explicit "
+            "test selectors (full-suite discover is disabled for it); "
+            "use affected_tests selector_chunks",
+            stage="execution")
     staging_id = hashlib.sha256(
         f"{project}:{time.time_ns()}:{os.getpid()}".encode()).hexdigest()[:32]
     staging_dir = ROOT / "state/test-staging" / staging_id
@@ -4586,6 +4593,16 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
                             "could not list working-tree files",
                             stage="execution")
             files = [item for item in listing["output"].split("\x00") if item]
+            # Fail fast, before staging a whole snapshot: a selector
+            # that is not in the tree would otherwise be skipped
+            # silently and fail late inside the sandbox.
+            missing = [s for s in clean_selectors if s not in set(files)]
+            if missing:
+                return _err(
+                    "invalid_selector",
+                    f"selector(s) not in the working tree: "
+                    f"{', '.join(missing[:5])}",
+                    stage="execution")
             if stage_snapshot is None:
                 raise RunnerError("execution_unavailable",
                                   "test execution modules are missing")
