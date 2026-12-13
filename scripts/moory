@@ -555,6 +555,27 @@ render_menu() {
   menu_box_bottom
 }
 
+# The updater replaces /usr/local/bin/moory on disk, but this menu
+# process keeps running the code it started with (bash already read
+# it; install created a new inode).  Choosing option 11 right after
+# option 5 in the same session therefore ran the OLD activation
+# code -- single instant health check, no poll, no proven rollback
+# -- even though the update itself had installed the fix (real
+# server, 2026-12-13: new healthcheck.sh output, old menu logic).
+# Re-exec the freshly installed menu after every update so the next
+# choice always runs current code.
+run_update_and_reexec() {
+  local updater=${MOORY_UPDATER:-/usr/local/lib/moory/update.sh}
+  local menu_bin=${MOORY_MENU_BIN:-/usr/local/bin/moory}
+  "$updater" || true
+  pause
+  if [[ -x $menu_bin ]]; then
+    exec "$menu_bin"
+  fi
+  error "Updated menu is not executable: $menu_bin; exit and run sudo moory again"
+  return 1
+}
+
 main_menu() {
   need_root; ensure_layout
   while true; do
@@ -564,7 +585,7 @@ main_menu() {
     case "$choice" in
       1) system_status; pause;; 2) restart_service; pause;;
       3) show_logs; pause;; 4) backup_restore_menu; pause;;
-      5) /usr/local/lib/moory/update.sh; pause;;
+      5) run_update_and_reexec;;
       6) transfer_menu; pause;;
       7) add_project; pause;; 8) list_projects; pause;;
       9) remove_project; pause;; 10) safe_fetch_menu; pause;;
