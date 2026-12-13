@@ -104,6 +104,43 @@ class ActivationTests(unittest.TestCase):
                 registry[name]["test_profiles"]["python-unit"]["enabled"])
         self.assertFalse(json.loads(self.policy.read_text())["enabled"])
 
+    def test_dvbot_opt_in_needs_venv_and_keeps_shape(self):
+        registry = json.loads(self.registry.read_text())
+        registry["dv_bot"] = {"repo": "owner/dv_bot", "branch": "main",
+                              "path": "/srv/moory/repos/dv_bot"}
+        self.registry.write_text(json.dumps(registry))
+        self.write_marker()
+        # No operator venv yet: clear refusal, nothing changed.
+        with self.assertRaises(activation.ActivationError) as caught:
+            activation.enable(self.registry, self.policy, self.marker,
+                              projects=["dv_bot"],
+                              capacity=self.capacity)
+        self.assertIn("test-venvs/dv_bot", str(caught.exception))
+        self.assertNotIn(
+            "test_profiles",
+            json.loads(self.registry.read_text())["dv_bot"])
+        # Provision a minimal venv shape and enable.
+        venv = Path(self.tmp.name) / "test-venvs/dv_bot"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin/python").write_text("#!/bin/sh\n")
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        result = activation.enable(
+            self.registry, self.policy, self.marker,
+            projects=["dv_bot"], capacity=self.capacity)
+        self.assertEqual(result["projects"], ["dv_bot"])
+        profile = json.loads(self.registry.read_text())[
+            "dv_bot"]["test_profiles"]["python-unit"]
+        self.assertEqual(profile["venv"], "dv_bot")
+        self.assertTrue(profile["selectors_required"])
+        self.assertEqual(profile["default_args"], [])
+        # Disable flips enabled only; shape survives for re-enable.
+        activation.disable(self.registry, self.policy)
+        profile = json.loads(self.registry.read_text())[
+            "dv_bot"]["test_profiles"]["python-unit"]
+        self.assertFalse(profile["enabled"])
+        self.assertEqual(profile["venv"], "dv_bot")
+        self.assertTrue(profile["selectors_required"])
+
     def test_set_resources_persists_and_rewrites_profiles(self):
         self.write_marker()
         activation.enable(self.registry, self.policy, self.marker,
