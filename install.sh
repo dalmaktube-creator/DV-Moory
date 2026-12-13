@@ -46,12 +46,57 @@ mq_trim_log() {
       && mv "$MQ_LOG.tmp" "$MQ_LOG" && chmod 600 "$MQ_LOG"
   fi
 }
+mq_term_width() {
+  # Real terminal width: COLUMNS if exported, else ask the tty
+  # itself (stty/tput). A phone terminal (Termius) is only about
+  # 40-50 columns; the old fixed 28-char bar made the whole line
+  # wrap, so every animation frame landed on a fresh line instead
+  # of rewriting the same line.
+  local width=${COLUMNS:-}
+  if [[ ! $width =~ ^[0-9]+$ ]] || (( width < 10 )); then
+    width=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+  fi
+  if [[ ! $width =~ ^[0-9]+$ ]] || (( width < 10 )); then
+    width=$(tput cols 2>/dev/null || true)
+  fi
+  if [[ ! $width =~ ^[0-9]+$ ]] || (( width < 10 )); then
+    width=80
+  fi
+  printf '%s' "$width"
+}
 mq_bar() {
   local label=$1 done_steps=$2 total_steps=$3 current=$4
   local pct=$(( done_steps * 100 / total_steps ))
-  local filled=$(( done_steps * 28 / total_steps )) bar="" i
+  local bar_width=28
+  if (( MQ_TTY )); then
+    # Fit label + bar + percent + counts + spinner + status into
+    # width-1 columns so the line can never wrap. On a narrow
+    # terminal the bar shrinks and the status is shortened; the
+    # stage label, percentage and step count always stay.
+    local counts="($done_steps/$total_steps)"
+    local budget=$(( $(mq_term_width) - 1 ))
+    local avail=$(( budget - 18 - ${#counts} ))
+    if (( avail < 28 + ${#current} )); then
+      bar_width=$(( avail * 2 / 5 ))
+      if (( bar_width < 4 )); then bar_width=4; fi
+      if (( bar_width > 28 )); then bar_width=28; fi
+      if (( bar_width > avail )); then bar_width=$avail; fi
+      if (( bar_width < 0 )); then bar_width=0; fi
+      local room=$(( avail - bar_width ))
+      if (( ${#current} > room )); then
+        if (( room >= 2 )); then
+          current="${current:0:$((room - 1))}…"
+        elif (( room == 1 )); then
+          current='…'
+        else
+          current=''
+        fi
+      fi
+    fi
+  fi
+  local filled=$(( done_steps * bar_width / total_steps )) bar="" i
   local filled_bar="" empty_bar=""
-  for ((i = 0; i < 28; i++)); do
+  for ((i = 0; i < bar_width; i++)); do
     if (( i < filled )); then bar+='━'; filled_bar+='━';
     else bar+='─'; empty_bar+='─'; fi
   done

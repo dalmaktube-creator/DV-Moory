@@ -6,7 +6,9 @@ point shows Minimal Line Download/Install bars, sends the full
 output to a size-capped log, and on failure shows the main error
 plus the log path. Pipes stay plain; the ticked preflight stays.
 """
+import os
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -118,6 +120,94 @@ class QuietOutputTests(unittest.TestCase):
         self.assertNotIn(
             'mq_bar Install 2 4 "installing Moory files"; mq_finish_line',
             INSTALL)
+
+
+
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _extract(text, start, end):
+    return text[text.index(start):text.index(end)]
+
+
+class NarrowTerminalBarTests(unittest.TestCase):
+    """Regression: on a phone terminal (Termius, ~40-50 columns)
+    the fixed 28-char bar made the progress line wrap, so every
+    animation frame printed on a fresh line (dozens of stacked
+    Download/Install lines) instead of rewriting one line. The
+    rendered line must always fit width-1 columns, keeping the
+    stage label, percentage and step count."""
+
+    def run_bar(self, snippet, call, width):
+        env = {**os.environ, "COLUMNS": str(width),
+               "TERM": "xterm-256color"}
+        result = subprocess.run(
+            ["bash", "-c", snippet + "\n" + call],
+            capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return ANSI.sub("", result.stdout).replace("\r", "")
+
+    def bars(self):
+        mq_call = ("MQ_TTY=1; MQ_SPINNER='|/-\\\\'; MQ_SPIN=0; "
+                   "mq_bar Install 3 5 'health check (attempt 6)'")
+        update = (ROOT / "scripts/update.sh").read_text(
+            encoding="utf-8")
+        return [
+            (_extract(text, "mq_term_width() {", "mq_finish_line"),
+             mq_call)
+            for text in (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP)
+        ] + [(
+            _extract(update, "bar_term_width() {", "finish_bar_line"),
+            "exec 3>&1; UPDATE_TTY=1; SPINNER_FRAMES='|/-\\\\'; "
+            "SPINNER_INDEX=0; render_bar Install 3 5 "
+            "'health check (attempt 6)' >/dev/null",
+        )]
+
+    def test_line_never_wraps_on_narrow_terminal(self):
+        for snippet, call in self.bars():
+            for width in (40, 45, 50, 60, 80):
+                visible = self.run_bar(snippet, call, width)
+                self.assertLessEqual(
+                    len(visible), width - 1,
+                    f"width={width}: {visible!r}")
+                self.assertIn("Install", visible)
+                self.assertIn("60%", visible)
+                self.assertIn("(3/5)", visible)
+
+    def test_narrow_bar_shrinks_and_status_shortens(self):
+        for snippet, call in self.bars():
+            visible = self.run_bar(snippet, call, 40)
+            bar_chars = visible.count("━") + visible.count("─")
+            self.assertLess(bar_chars, 28)
+            self.assertGreaterEqual(bar_chars, 4)
+            self.assertIn("…", visible)
+
+    def test_wide_terminal_keeps_full_bar_and_status(self):
+        for snippet, call in self.bars():
+            visible = self.run_bar(snippet, call, 100)
+            self.assertEqual(
+                visible.count("━") + visible.count("─"), 28)
+            self.assertIn("health check (attempt 6)", visible)
+
+    def test_pipe_output_stays_plain_and_full(self):
+        for text in (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP):
+            snippet = _extract(text, "mq_term_width() {",
+                               "mq_finish_line")
+            visible = self.run_bar(
+                snippet,
+                "MQ_TTY=0; MQ_SPINNER='|/-\\\\'; MQ_SPIN=0; "
+                "mq_bar Install 3 5 'health check (attempt 6)'",
+                40)
+            self.assertIn("health check (attempt 6)", visible)
+            self.assertNotIn("\x1b", visible)
+
+    def test_width_read_from_terminal_not_assumed(self):
+        update = (ROOT / "scripts/update.sh").read_text(
+            encoding="utf-8")
+        for text in (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP, update):
+            self.assertIn("COLUMNS", text)
+            self.assertIn("stty size", text)
+            self.assertIn("tput cols", text)
 
 
 if __name__ == "__main__":
