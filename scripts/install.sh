@@ -491,7 +491,11 @@ TMP_CONFIG=$(mktemp /etc/moory/.install.env.XXXXXX)
 chown root:moory "$TMP_CONFIG"; chmod 640 "$TMP_CONFIG"
 mv "$TMP_CONFIG" "$INSTALL_CONFIG"
 
-install -d -o moory -g moory -m 750 "$ROOT" "$ROOT/app" "$ROOT/repos" "$ROOT/logs"
+# Root is traversal-only (711, no listing) so the sandbox
+# DynamicUser can reach $ROOT/venv/bin/python; every sensitive
+# subdirectory below keeps its own 750/700 mode.
+install -d -o moory -g moory -m 711 "$ROOT"
+install -d -o moory -g moory -m 750 "$ROOT/app" "$ROOT/repos" "$ROOT/logs"
 install -d -o moory -g moory -m 750 "$ROOT/state"
 install -d -o root -g moory -m 750 "$ROOT/config"
 install -d -o moory -g moory -m 700 "$ROOT/.ssh"
