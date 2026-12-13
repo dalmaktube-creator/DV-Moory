@@ -43,6 +43,47 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Tasteful terminal colors: green only for confirmed success, amber for
+# warnings, cyan for headings/info, bold for the one command to copy.
+# NO_COLOR, TERM=dumb and non-tty output stay plain.
+def _styled(code: str, text: str) -> str:
+    if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb" \
+            or not sys.stdout.isatty():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _heading(text: str) -> str:
+    return _styled("1;38;5;80", text)
+
+
+def _ok_line(text: str) -> str:
+    return _styled("38;5;114", text)
+
+
+def _warn_line(text: str) -> str:
+    return _styled("38;5;221", text)
+
+
+def _info_line(text: str) -> str:
+    return _styled("38;5;80", text)
+
+
+def _command_line(text: str) -> str:
+    return _styled("1;38;5;255", text)
+
+
+def _gate_print(text: str = "") -> None:
+    if text.startswith("OK:"):
+        print(_ok_line(text))
+    elif text.startswith("WARNING:") or "TTL check failed" in text:
+        print(_warn_line(text))
+    elif text.startswith("Do not change"):
+        print(_warn_line(text))
+    else:
+        print(text)
+
+
 SCHEMA = 1
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{58}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -785,7 +826,7 @@ def dns_ttl(domain: str) -> int | None:
 
 def ttl_gate(domain: str, *, interactive: bool = False,
              accept_high_ttl: bool = False, ttl_value: int | None = None,
-             input_fn=input, print_fn=print) -> bool:
+             input_fn=input, print_fn=None) -> bool:
     """Guide the owner through DNS order before a link is created.
 
     Returns True when link creation may proceed.  A high TTL needs a
@@ -793,6 +834,8 @@ def ttl_gate(domain: str, *, interactive: bool = False,
     unknown TTL only warns, because the IP-pinned bootstrap no longer
     depends on DNS at all -- TTL now only bounds final cutover time.
     """
+    if print_fn is None:
+        print_fn = _gate_print
     ttl = dns_ttl(domain) if ttl_value is None else ttl_value
     if ttl is None:
         print_fn("TTL check failed (no DNS answer); continuing.")
@@ -941,10 +984,14 @@ import shutil, socket, ssl, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 
 FAILURES = []
-def ok(msg): print("  ✓ " + msg, flush=True)
+def _c(code, text):
+    if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb" or not sys.stdout.isatty():
+        return text
+    return "\033[" + code + "m" + text + "\033[0m"
+def ok(msg): print(_c("38;5;114", "  ✓ " + msg), flush=True)
 def bad(msg):
-    FAILURES.append(msg); print("  ✗ " + msg, flush=True)
-def note(msg): print("  • " + msg, flush=True)
+    FAILURES.append(msg); print(_c("38;5;203", "  ✗ " + msg), flush=True)
+def note(msg): print(_c("38;5;221", "  • " + msg), flush=True)
 
 def parse_os_release(text):
     out = {}
@@ -1119,7 +1166,7 @@ def main(argv):
     server, https_port = argv[1], int(argv[2])
     token = os.environ.get("MOORY_TRANSFER_TOKEN", "")
     ports = sorted({80, 443, https_port})
-    print("Checking the new server (before install/transfer):", flush=True)
+    print(_c("1;38;5;80", "Checking the new server (before install/transfer):"), flush=True)
     if os.geteuid() == 0:
         ok("running as root")
     else:
@@ -1656,7 +1703,7 @@ def receive(layout: Layout, server: str, token: str, *,
     live primary throughout; nothing here is reachable from outside."""
     identity = layout.p("etc/moory/transfer-age.key")
     recipient = age_keygen(identity)
-    print("Contacting the old server and downloading the encrypted bundle...")
+    print(_info_line("Contacting the old server and downloading the encrypted bundle..."))
     ciphertext = _post(server, "/hello",
                        {"token": token, "recipient": recipient},
                        source_ip=source_ip, cert_pin=cert_pin)
@@ -1667,16 +1714,16 @@ def receive(layout: Layout, server: str, token: str, *,
     # Trial decryption + checksum verification BEFORE anything is applied
     # and long before the old server freezes.
     manifest, payload = verify_bundle(identity, bundle_path)
-    print(f"Bundle verified: epoch {manifest['epoch']}, "
-          f"{len(payload)} files, pinned commit {manifest['source_commit'][:8]}")
+    print(_ok_line(f"Bundle verified: epoch {manifest['epoch']}, "
+          f"{len(payload)} files, pinned commit {manifest['source_commit'][:8]}"))
     apply_bundle(layout, manifest, payload, state="staging")
     if not skip_install:
-        print("Installing the pinned Moory version (unattended, no Caddy yet)...")
+        print(_info_line("Installing the pinned Moory version (unattended, no Caddy yet)..."))
         staged_install(layout, manifest)
         # Installer rewrites install.env; re-apply state/registry exactly.
         apply_bundle(layout, manifest, payload, state="staging")
     if not skip_clone:
-        print("Cloning clean projects (dirty ones arrived in the bundle)...")
+        print(_info_line("Cloning clean projects (dirty ones arrived in the bundle)..."))
         clone_projects(layout, manifest)
     result = {"manifest": manifest, "recipient": recipient,
               "identity": str(identity), "bundle": str(bundle_path)}
@@ -1685,7 +1732,7 @@ def receive(layout: Layout, server: str, token: str, *,
     # Cutover: old server freezes/fences itself and returns the final
     # delta; only then does this server become active.  Never two live
     # primaries: activation happens strictly after the fence.
-    print("Staged and verified. Asking the old server to freeze...")
+    print(_ok_line("Staged and verified. Asking the old server to freeze..."))
     final = _post(server, "/ready",
                   {"token": token, "recipient": recipient},
                   source_ip=source_ip, cert_pin=cert_pin)
@@ -1694,7 +1741,7 @@ def receive(layout: Layout, server: str, token: str, *,
     if manifest.get("kind") != "final":
         raise TransferError("old server did not return a final delta bundle")
     apply_bundle(layout, manifest, payload, state="verified")
-    print("Final delta applied. Activating this server...")
+    print(_ok_line("Final delta applied. Activating this server..."))
     activate_new(layout, manifest)
     result["manifest"] = manifest
     result["active"] = True
@@ -1889,17 +1936,17 @@ def wait_for_public(layout: Layout, manifest: dict, *,
     authority = domain if port == 443 else f"{domain}:{port}"
     url = f"https://{authority}/.well-known/oauth-protected-resource"
     deadline = time.time() + timeout
-    print(f"Waiting for DNS + certificate ({url}) ...")
+    print(_info_line(f"Waiting for DNS + certificate ({url}) ..."))
     while time.time() < deadline:
         try:
             with _urlreq.urlopen(url, timeout=10) as resp:
                 if resp.status == 200:
-                    print("Public endpoint is live on the new server.")
+                    print(_ok_line("Public endpoint is live on the new server."))
                     return True
         except Exception:
             pass
         time.sleep(interval)
-    print("DNS not live yet. Later run: sudo moory transfer finish")
+    print(_warn_line("DNS not live yet. Later run: sudo moory transfer finish"))
     return False
 
 
@@ -1998,7 +2045,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest, _ = verify_bundle(args.identity, args.bundle)
             print(json.dumps({k: manifest[k] for k in
                               ("epoch", "kind", "source_commit", "domain")}, indent=2))
-            print(f"OK: {len(manifest['files'])} files, checksums verified")
+            print(_ok_line(f"OK: {len(manifest['files'])} files, checksums verified"))
         elif args.command == "create-link":
             allow = args.allow_dirty
             # DNS order is managed here, not left to the operator:
@@ -2008,16 +2055,16 @@ def main(argv: list[str] | None = None) -> int:
             if domain and not ttl_gate(
                     domain, interactive=args.interactive,
                     accept_high_ttl=args.accept_high_ttl):
-                print("No link created. Set TTL to 60s first, "
-                      "then choose the transfer option again.")
+                print(_warn_line("No link created. Set TTL to 60s first, "
+                      "then choose the transfer option again."))
                 return 0
             if args.interactive and not allow:
                 report = preflight(layout)
                 if report["attention"]:
-                    print("Projects with uncommitted/unpushed work: "
-                          + ", ".join(report["attention"]))
-                    print("1) Stop (commit+push first)  "
-                          "2) Transfer the full dirty clone in the bundle")
+                    print(_warn_line("Projects with uncommitted/unpushed work: "
+                          + ", ".join(report["attention"])))
+                    print(_info_line("1) Stop (commit+push first)  "
+                          "2) Transfer the full dirty clone in the bundle"))
                     choice = input("Choose [1]: ").strip()
                     if choice != "2":
                         print("Transfer cancelled; nothing changed.")
@@ -2037,27 +2084,27 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL,
                                  start_new_session=True)
-            print("\nRun this ONE command on the NEW server (link expires "
-                  "in 30 minutes, works once):\n")
-            print(f"  {info['command']}\n")
+            print(_heading("\nRun this ONE command on the NEW server (link expires "
+                  "in 30 minutes, works once):\n"))
+            print(_command_line(f"  {info['command']}\n"))
             if info.get("ip_pinned"):
                 print(f"This command connects directly to the current "
                       f"server IP ({info['source_ip']}) and verifies the "
                       "certificate fingerprint. Changing DNS early "
                       "cannot break the transfer (only MCP access drops).")
             elif info.get("source_ip"):
-                print("WARNING: source IP found, but certificate pin "
+                print(_warn_line("WARNING: source IP found, but certificate pin "
                       "could not be read; the command uses the IP and "
-                      "normal domain certificate checks, with no pin.")
+                      "normal domain certificate checks, with no pin."))
             else:
-                print("WARNING: public IP of this server not found; "
+                print(_warn_line("WARNING: public IP of this server not found; "
                       "the command uses the domain, so do not change "
                       "the domain IP until the new server says so. "
-                      "(Or set MOORY_PUBLIC_IP in install.env and retry.)")
-            print("Do not change the domain IP yet; the new server "
-                  "will say when, and give the exact IP.")
-            print("Everything else is automatic. Only the DNS change "
-                  "stays with you; the receiver will tell you when.")
+                      "(Or set MOORY_PUBLIC_IP in install.env and retry.)"))
+            print(_warn_line("Do not change the domain IP yet; the new server "
+                  "will say when, and give the exact IP."))
+            print(_info_line("Everything else is automatic. Only the DNS change "
+                  "stays with you; the receiver will tell you when."))
         elif args.command == "serve":
             TransferDaemon(layout).serve()
         elif args.command == "status":
@@ -2077,7 +2124,7 @@ def main(argv: list[str] | None = None) -> int:
                              source_ip=args.source_ip,
                              cert_pin=args.cert_pin)
             if args.staged_only:
-                print("Staged and verified. Old server is still primary.")
+                print(_ok_line("Staged and verified. Old server is still primary."))
         elif args.command == "import":
             manifest, payload = verify_bundle(args.identity, args.bundle)
             apply_bundle(layout, manifest, payload)

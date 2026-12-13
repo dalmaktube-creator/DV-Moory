@@ -51,13 +51,14 @@ line() {
 }
 header() {
   clear 2>/dev/null || true
-  printf "${C_BOLD}${C_CYAN}MOORY${C_RESET}  ${C_DIM}/  CONTROL CENTER${C_RESET}\n"
+  printf "${C_BOLD}${C_CYAN}${C_CYAN}MOORY${C_RESET}  ${C_DIM}/  CONTROL CENTER${C_RESET}\n"
 }
 footer() { line; }
 ok() { printf "${C_GREEN}✔ %s${C_RESET}\n" "$*"; }
 warn() { printf "${C_YELLOW}⚠ %s${C_RESET}\n" "$*"; }
 error() { printf "${C_RED}✘ %s${C_RESET}\n" "$*" >&2; }
 info() { printf "${C_CYAN}➜ %s${C_RESET}\n" "$*"; }
+option() { printf "  ${C_CYAN}%s${C_RESET}  %s\n" "$1" "$2"; }
 pause() { printf "\n${C_DIM}Press Enter to continue...${C_RESET}"; read -r _ < /dev/tty; }
 ask() { local prompt=$1; local value; printf "${C_WHITE}%s${C_RESET}: " "$prompt" >&2; read -r value < /dev/tty; printf '%s' "$value"; }
 confirm() { local prompt=$1 answer; printf "${C_YELLOW}%s [y/N]${C_RESET}: " "$prompt"; read -r answer < /dev/tty; [[ ${answer,,} == y || ${answer,,} == yes ]]; }
@@ -74,7 +75,7 @@ ensure_layout() {
 
 system_status() {
   header
-  printf "${C_BOLD}SYSTEM STATUS${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}SYSTEM STATUS${C_RESET}\n\n"
   if systemctl is-active --quiet "$SERVICE"; then ok "MCP service is active"; else error "MCP service is not active"; fi
   if ss -lnt 2>/dev/null | grep -q "127.0.0.1:${PORT}"; then ok "Local MCP port $PORT is listening"; else warn "Port $PORT is not listening"; fi
   if systemctl is-active --quiet caddy 2>/dev/null; then ok "Caddy is active"; else warn "Caddy is not active"; fi
@@ -87,7 +88,7 @@ system_status() {
 }
 
 list_projects() {
-  header; printf "${C_BOLD}REGISTERED PROJECTS${C_RESET}\n\n"
+  header; printf "${C_BOLD}${C_CYAN}REGISTERED PROJECTS${C_RESET}\n\n"
   python3 - "$PROJECTS_FILE" <<'PY'
 import json,sys
 from pathlib import Path
@@ -110,7 +111,7 @@ add_project() {
 
 add_project_hardened() {
   need_root; ensure_layout; header
-  printf "${C_BOLD}ADD A GITHUB PROJECT${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}ADD A GITHUB PROJECT${C_RESET}\n\n"
   info "Moory will generate a dedicated deploy key and prepare the clone."
   local name repo branch slug key clone alias
   name=$(ask "Short project name (example: website)")
@@ -248,7 +249,7 @@ show_connection() {
 
 configure_endpoint() {
   need_root; header
-  printf "${C_BOLD}DOMAIN, PORT & HTTPS${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}DOMAIN, PORT & HTTPS${C_RESET}\n\n"
   info "Current local port: $PORT"
   if [[ -n $DOMAIN ]]; then info "Current domain: $DOMAIN"; else warn "No public domain is configured"; fi
   info "Current public HTTPS port: $HTTPS_PORT"
@@ -277,9 +278,9 @@ rotate_token() {
 
 safe_fetch_menu() {
   need_root; header
-  printf "${C_BOLD}SAFE BACKGROUND FETCH${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}SAFE BACKGROUND FETCH${C_RESET}\n\n"
   if systemctl is-enabled --quiet moory-fetch.timer 2>/dev/null; then ok "Automatic fetch is enabled"; else info "Automatic fetch is disabled"; fi
-  printf "\n  1) Fetch all repositories now\n  2) Enable fetch every 15 minutes\n  3) Disable background fetch\n  0) Back\n"
+  printf "\n"; option 1 "Fetch all repositories now"; option 2 "Enable fetch every 15 minutes"; option 3 "Disable background fetch"; option 0 "Back"
   local choice
   choice=$(ask "Choose an option")
   case "$choice" in
@@ -307,9 +308,10 @@ restore_config() {
 
 backup_restore_menu() {
   need_root; header
-  printf "${C_BOLD}BACKUP & RESTORE${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}BACKUP & RESTORE${C_RESET}\n\n"
   local choice
-  choice=$(ask "1) Create backup  2) Restore backup  0) Back")
+  option 1 "Create backup"; option 2 "Restore backup"; option 0 "Back"
+  choice=$(ask "Choose an option")
   case "$choice" in
     1) backup_config;;
     2) restore_config;;
@@ -320,10 +322,10 @@ backup_restore_menu() {
 
 transfer_menu() {
   need_root; header
-  printf "${C_BOLD}TRANSFER TO A NEW SERVER${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}TRANSFER TO A NEW SERVER${C_RESET}\n\n"
   info "Creates a short one-time link; run its single command on the new server."
   info "Everything else is automatic; only the DNS change stays with you."
-  printf "\n  1) Create one-time transfer link\n  2) Transfer status\n  3) Finish transfer (on the new server)\n  4) Roll back (on the old server)\n  0) Back\n"
+  printf "\n"; option 1 "Create one-time transfer link"; option 2 "Transfer status"; option 3 "Finish transfer (on the new server)"; option 4 "Roll back (on the old server)"; option 0 "Back"
   local choice; choice=$(ask "Choose an option")
   case "$choice" in
     1) python3 /usr/local/lib/moory/transfer.py create-link --interactive;;
@@ -350,7 +352,7 @@ apply_test_slice() {
 
 test_resources_menu() {
   need_root; ensure_layout; header
-  printf "${C_BOLD}TEST EXECUTION RESOURCES${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}TEST EXECUTION RESOURCES${C_RESET}\n\n"
   info "CPU/RAM for sandboxed test jobs. One job at a time, low priority."
   python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" resources || return
   printf "\n"
@@ -395,7 +397,7 @@ test_execution_enabled() {
 
 test_execution_toggle() {
   need_root; ensure_layout; header
-  printf "${C_BOLD}TEST EXECUTION${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}TEST EXECUTION${C_RESET}\n\n"
   if test_execution_enabled; then
     info "Sandboxed test execution is ON."
     if confirm "Turn it off? Policy, profiles and the broker will be disabled"; then
@@ -420,7 +422,7 @@ test_execution_toggle() {
 
 test_execution_status_menu() {
   need_root; ensure_layout; header
-  printf "${C_BOLD}TEST EXECUTION STATUS${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}TEST EXECUTION STATUS${C_RESET}\n\n"
   test_execution_cli status
   printf '\n'
   info "Agents also need a token explicitly granted the moory:execute scope;"
@@ -429,7 +431,7 @@ test_execution_status_menu() {
 
 recent_test_jobs() {
   need_root; header
-  printf "${C_BOLD}RECENT TEST JOBS${C_RESET}\n\n"
+  printf "${C_BOLD}${C_CYAN}RECENT TEST JOBS${C_RESET}\n\n"
   python3 - "$TEST_JOBS_DIR" <<'PYEOF'
 import json
 import sys
