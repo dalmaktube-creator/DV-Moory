@@ -122,6 +122,30 @@ python3 -c 'import json,sys; from pathlib import Path; data=json.load(open(sys.a
 if [[ ${EUID} -eq 0 && -d $ROOT/logs && ! -L $ROOT/logs ]]; then
   install -d -o moory -g moory -m 750 "$ROOT/logs" || true
 fi
+# Same self-heal for repository ownership: a transfer before the
+# ownership fix cloned projects as root, and the running updater is
+# still the old copy, so only this healthcheck (installed from the
+# downloaded source before the update gate) can repair it on the
+# first fixed update. The cheap top-level check keeps the 1s health
+# poll fast; the full repair runs only when a repo is mis-owned.
+if [[ ${EUID} -eq 0 && -d $ROOT/repos && ! -L $ROOT/repos ]]; then
+  repos_misowned=0
+  [[ $(stat -c '%U:%G' "$ROOT/repos" 2>/dev/null) == moory:moory ]] \
+    || repos_misowned=1
+  if (( ! repos_misowned )); then
+    for repo_dir in "$ROOT"/repos/*/; do
+      [[ -d $repo_dir && ! -L ${repo_dir%/} ]] || continue
+      if [[ $(stat -c '%U:%G' "$repo_dir" 2>/dev/null) != moory:moory ]]; then
+        repos_misowned=1; break
+      fi
+    done
+  fi
+  if (( repos_misowned )); then
+    find "$ROOT/repos" \( ! -user moory -o ! -group moory \) \
+      -exec chown -h moory:moory {} + \
+      || fail "repository ownership could not be repaired"
+  fi
+fi
 if command -v runuser >/dev/null; then
   runuser -u moory -- test -w "$ROOT/logs/audit.jsonl" || fail "audit log is not writable by moory"
 else

@@ -654,6 +654,105 @@ def _restore_owners(layout: Layout, payload: dict[str, bytes]) -> None:
                     os.chown(target, 0, lab_api[1])
         except OSError:
             pass
+    # Restored (dirty) clones arrive as payload files, but their
+    # directories were created by root during apply, so file-only
+    # chown left root-owned directories behind and Git then refused
+    # to work as moory ("dubious ownership"). Repair the whole repos
+    # tree, directories included, whenever the moory user exists.
+    if moory:
+        for repos in {layout.p("srv/moory/repos"), layout.root / "repos"}:
+            if repos.is_dir() and not repos.is_symlink():
+                _chown_tree(repos, moory[0], moory[1])
+
+
+def _chown_tree(root: Path, uid: int, gid: int) -> None:
+    """Recursively chown a tree without following symlinks.
+
+    Only entries whose owner/group actually differ are touched, so a
+    healthy large clone costs one stat per entry, not a rewrite.
+    Symlinks are chowned themselves (lchown), never their target, so
+    a link inside a repo cannot redirect ownership outside it.
+    """
+    def fix(path: Path) -> None:
+        try:
+            st = path.lstat()
+        except OSError:
+            return
+        if st.st_uid != uid or st.st_gid != gid:
+            os.chown(path, uid, gid, follow_symlinks=False)
+    fix(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            fix(Path(dirpath) / name)
+
+
+def repair_and_verify_repos(layout: Layout) -> list[str]:
+    """Repair repos ownership, then prove Git works for every project.
+
+    Regression: transfer cloned clean projects as root, so every repo
+    under /srv/moory/repos stayed root-owned and Moory (running as
+    moory) could not use Git at all after a "successful" transfer.
+    Now ownership is repaired after clone/restore and each registered
+    project's Git health is checked as the moory user before success
+    is declared; any failure is a loud TransferError, never a false
+    success. In a prefixed sandbox (tests) chown/runuser are skipped
+    and Git is checked directly.
+    """
+    real = str(layout.prefix) == "/" and os.geteuid() == 0
+    repos = layout.root / "repos"
+    if real:
+        import pwd
+        try:
+            entry = pwd.getpwnam("moory")
+        except KeyError:
+            raise TransferError(
+                "the moory user does not exist, so repository "
+                "ownership cannot be repaired; transfer is not "
+                "complete") from None
+        if repos.is_symlink():
+            raise TransferError(f"unsafe repositories path: {repos}")
+        repos.mkdir(parents=True, exist_ok=True)
+        try:
+            _chown_tree(repos, entry.pw_uid, entry.pw_gid)
+        except OSError as exc:
+            raise TransferError(
+                f"could not repair repository ownership under "
+                f"{repos}: {exc}") from exc
+    projects = layout.projects()
+    failures = []
+    for name, cfg in sorted(projects.items()):
+        if not isinstance(cfg, dict):
+            failures.append(f"{name}: invalid registry entry")
+            continue
+        path = layout.p(cfg.get("path") or f"/srv/moory/repos/{name}")
+        if not (path / ".git").exists():
+            failures.append(f"{name}: no Git repository at {path}")
+            continue
+        env = dict(os.environ, HOME=str(layout.root),
+                   GIT_TERMINAL_PROMPT="0")
+        for args in (["rev-parse", "--verify", "HEAD"],
+                     ["status", "--porcelain=v1"]):
+            cmd = ["git", "-C", str(path), *args]
+            if real and shutil.which("runuser"):
+                cmd = ["runuser", "-u", "moory", "--", *cmd]
+            try:
+                proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, timeout=120)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                failures.append(f"{name}: git {args[0]} could not run: {exc}")
+                break
+            if proc.returncode != 0:
+                detail = proc.stderr.decode(
+                    errors="replace").strip()[-300:]
+                failures.append(
+                    f"{name}: git {args[0]} failed as moory"
+                    + (f": {detail}" if detail else ""))
+                break
+    if failures:
+        raise TransferError(
+            "repository Git health check failed; transfer is not "
+            "complete: " + "; ".join(failures))
+    return sorted(projects)
 
 
 def export_bundle(layout: Layout, recipient: str, out: Path, *, epoch: int,
@@ -1992,6 +2091,13 @@ def receive(layout: Layout, server: str, token: str, *,
     if not skip_clone:
         print("Cloning clean projects...")
         clone_projects(layout, manifest)
+    # Clones/restores run as root; repair ownership and prove Git
+    # works as moory for every registered project BEFORE the old
+    # server is asked to freeze, so a broken repo stops the transfer
+    # while the old server is still the live primary.
+    verified = repair_and_verify_repos(layout)
+    print(f"✓ Repository ownership repaired; Git verified for "
+          f"{len(verified)} project(s).")
     result = {"manifest": manifest, "recipient": recipient,
               "identity": str(identity), "bundle": str(bundle_path)}
     if staged_only:
@@ -2008,6 +2114,10 @@ def receive(layout: Layout, server: str, token: str, *,
     if manifest.get("kind") != "final":
         raise TransferError("old server did not return a final delta bundle")
     apply_bundle(layout, manifest, payload, state="verified")
+    # The final delta can rewrite repo files as root again; repair
+    # and re-verify before activation, never declare success on
+    # root-owned repositories.
+    repair_and_verify_repos(layout)
     print("✓ Final delta applied. Activating this server...")
     activate_new(layout, manifest)
     result["manifest"] = manifest
@@ -2223,6 +2333,11 @@ def finish_new(layout: Layout) -> dict:
     checks: dict[str, bool] = {}
     checks["state_active"] = state.get("state") in ("active", "finished")
     checks["registry"] = bool(layout.projects())
+    try:
+        repair_and_verify_repos(layout)
+        checks["repo_git_health"] = True
+    except TransferError:
+        checks["repo_git_health"] = False
     audit = layout.p("srv/moory/logs/audit.jsonl")
     checks["audit_present"] = audit.is_file()
     checks["identities"] = layout.p("srv/moory/state/identities.json").is_file()
