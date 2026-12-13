@@ -215,5 +215,111 @@ class ActivationRetryTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
 
 
+class CertificateDeferralTests(unittest.TestCase):
+    """Batch-2 regression: Caddy burned Let's Encrypt's failed-auth
+    limit by issuing before DNS moved, delaying the real cert ~10min.
+    No ACME attempt may happen until DNS points only at this server."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.layout = transfer.Layout(prefix=Path(self.tmp.name))
+        self.layout.write_transfer_state({
+            "epoch": 3, "state": "active", "domain": MANIFEST["domain"],
+            "cert_pending": {
+                "domain": MANIFEST["domain"], "port": 8787,
+                "https_port": 443, "lab_domain": "", "since": 1000}})
+
+    def _complete(self, resolved, runner=None, now=2000):
+        calls = []
+        out = transfer.maybe_complete_certificate(
+            self.layout, new_ip="203.0.113.7",
+            resolver=lambda domain: resolved,
+            runner=runner or (lambda cmd: calls.append(cmd) or 0),
+            print_fn=lambda m: None, now=now)
+        return out, calls
+
+    def test_no_acme_attempt_while_dns_elsewhere(self):
+        out, calls = self._complete({"198.51.100.9"})
+        self.assertEqual(out["state"], "elsewhere")
+        self.assertEqual(calls, [])
+        self.assertTrue(
+            self.layout.transfer_state()["cert_pending"]["domain"])
+
+    def test_no_acme_attempt_when_dns_mixed_stale_aaaa(self):
+        out, calls = self._complete({"203.0.113.7", "2001:db8::1"})
+        self.assertEqual(out["state"], "mixed")
+        self.assertEqual(calls, [])
+
+    def test_no_acme_attempt_when_dns_unknown(self):
+        out, calls = self._complete(set())
+        self.assertEqual(out["state"], "unknown")
+        self.assertEqual(calls, [])
+
+    def test_issuance_starts_once_dns_points_here(self):
+        out, calls = self._complete({"203.0.113.7"})
+        self.assertEqual(out["state"], "done")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("moory-configure-caddy", calls[0][0])
+        state = self.layout.transfer_state()
+        self.assertTrue(state["cert_done"])
+        self.assertNotIn("cert_pending", state)
+        # Idempotent: a second watch tick does nothing.
+        out2, calls2 = self._complete({"203.0.113.7"})
+        self.assertEqual(out2["state"], "not-pending")
+        self.assertEqual(calls2, [])
+
+    def test_failed_setup_stays_pending_for_retry(self):
+        out, _ = self._complete({"203.0.113.7"},
+                                runner=lambda cmd: 1)
+        self.assertEqual(out["state"], "retry")
+        self.assertTrue(
+            self.layout.transfer_state()["cert_pending"]["domain"])
+
+    def test_lab_cert_waits_for_lab_dns(self):
+        state = self.layout.transfer_state()
+        state["cert_pending"]["lab_domain"] = "lab.example.org"
+        self.layout.write_transfer_state(state)
+        calls = []
+        out = transfer.maybe_complete_certificate(
+            self.layout, new_ip="203.0.113.7",
+            resolver=lambda d: ({"203.0.113.7"} if d == MANIFEST["domain"]
+                                else {"198.51.100.9"}),
+            runner=lambda cmd: calls.append(cmd) or 0,
+            print_fn=lambda m: None, now=2000)
+        self.assertEqual(out["state"], "lab-waiting")
+        self.assertEqual(len(calls), 1)  # main only, no lab ACME yet
+        self.assertTrue(self.layout.transfer_state()
+                        ["cert_pending"]["main_done"])
+
+    def test_dns_status_classification(self):
+        f = transfer.dns_status
+        self.assertEqual(f("d", "1.2.3.4", {"1.2.3.4"})["state"], "here")
+        self.assertEqual(f("d", "1.2.3.4", {"5.6.7.8"})["state"],
+                         "elsewhere")
+        self.assertEqual(f("d", "1.2.3.4", {"1.2.3.4", "::1"})["state"],
+                         "mixed")
+        self.assertEqual(f("d", "", {"1.2.3.4"})["state"], "unknown")
+
+    def test_activation_records_cert_pending_and_placeholder(self):
+        transfer.activate_new(self.layout, MANIFEST)
+        pending = self.layout.transfer_state()["cert_pending"]
+        self.assertEqual(pending["domain"], MANIFEST["domain"])
+        script = (Path(__file__).resolve().parent.parent
+                  / "scripts" / "configure-caddy.sh").read_text()
+        self.assertIn("MOORY_CADDY_DEFER_CERT", script)
+        self.assertIn("tls internal", script)
+        units = transfer.cert_watch_units()
+        self.assertIn("cert-watch",
+                      units["moory-transfer-cert.service"])
+        self.assertIn("OnUnitActiveSec=60",
+                      units["moory-transfer-cert.timer"])
+
+    def test_dns_instructions_explain_deferred_certificate(self):
+        text = transfer.dns_instructions(MANIFEST, new_ip="203.0.113.7")
+        self.assertIn("NOT requested yet", text)
+        self.assertIn("rate limit", text)
+
+
 if __name__ == "__main__":
     unittest.main()
