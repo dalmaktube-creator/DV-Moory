@@ -360,7 +360,9 @@ if can_reuse_venv "$ROOT/venv" "$SOURCE/requirements.lock" \
   FAST_UPDATE=1
   INSTALL_TOTAL=5
   STEP_CHECK=0; STEP_FILES=1; STEP_RESTART=2; STEP_HEALTH=3; STEP_FINISH=4
-  say "Dependencies unchanged; reusing the current environment."
+  # Log only (stdout): a white line between the two bars looks broken
+  # on the terminal, and the bars already show the fast path (5 steps).
+  printf '%s\n' "Dependencies unchanged; reusing the current environment."
 else
   INSTALL_TOTAL=8
   STEP_CHECK=2; STEP_FILES=4; STEP_RESTART=5; STEP_HEALTH=6; STEP_FINISH=7
