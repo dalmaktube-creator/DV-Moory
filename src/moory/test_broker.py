@@ -679,6 +679,14 @@ class Broker:
             job_id = secrets.token_hex(16)
             job_dir = self.policy.jobs_dir / job_id
             job_dir.mkdir(parents=True, mode=0o711)
+            # mkdir's mode is masked by umask: under a strict root
+            # umask (027) the job dir landed 0o700 and the sandbox
+            # DynamicUser died in CHDIR (systemd exit 200, no output)
+            # before any test ran.  The self-test already chmods its
+            # probe dirs; real jobs must do the same for both parents.
+            # 0o711 is traversal only: no listing.
+            os.chmod(self.policy.jobs_dir, 0o711)
+            os.chmod(job_dir, 0o711)
             try:
                 snapshot_info = copy_snapshot(
                     Path(self.policy.staging_dir) / staging_id,

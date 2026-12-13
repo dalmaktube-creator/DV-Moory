@@ -293,6 +293,25 @@ class BrokerBehaviourTests(BrokerFixture):
         self.assertIn('"agent_id": "muse"', audit)
         self.assertIn('"event": "finished"', audit)
 
+    def test_job_dirs_traversable_under_strict_umask(self):
+        # Regression: submit mkdir(mode=0o711) under root umask 027
+        # produced a 0o700 job dir; the sandbox DynamicUser died in
+        # CHDIR (exit 200, empty output) on the first real job.
+        self.runner.delay = 5
+        old_umask = os.umask(0o027)
+        try:
+            job = self.submit()
+        finally:
+            os.umask(old_umask)
+        self.assertTrue(self.runner.started.wait(timeout=5))
+        job_dir = self.policy.jobs_dir / job["job_id"]
+        self.assertEqual(self.policy.jobs_dir.stat().st_mode & 0o777,
+                         0o711)
+        self.assertEqual(job_dir.stat().st_mode & 0o777, 0o711)
+        self.runner.release.set()
+        self.assertEqual(self.wait_terminal(job["job_id"])["status"],
+                         "passed")
+
     def test_fail_closed_disabled_and_unknown_and_disabled_profile(self):
         self.policy.enabled = False
         with self.assertRaises(broker_mod.BrokerError) as ctx:
