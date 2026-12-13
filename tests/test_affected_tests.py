@@ -86,7 +86,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(paths(result), ["tests/sub/test_sub.py"])
         result = select(BASE, BASE, [{"status": "M", "path": "tests/conftest.py"}])
         self.assertIn("tests/sub/test_sub.py", paths(result))
-        self.assertNotIn("tests/test_data.py", paths(result)[:0])
+        self.assertIn("tests/test_data.py", paths(result))
 
     def test_global_config_lockfile_workflow_expand_all(self):
         for path in ("pyproject.toml", "requirements.lock", "requirements.txt",
@@ -164,6 +164,38 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(result["budget_truncated"])
         self.assertGreater(result["omitted_selected"], 0)
         self.assertEqual(result["selected_count"], result["total_tests"])
+
+    def test_selector_chunks_and_non_runnable(self):
+        texts = {"a.py": "x = 1\n",
+                 **{f"tests/test_{i:02d}.py": "import a\n"
+                    for i in range(70)},
+                 "tests/helpers_tests.py": "import a\n"}
+        result = select(texts, texts, [{"status": "M", "path": "a.py"}])
+        chunks = result["selector_chunks"]
+        self.assertEqual([len(c) for c in chunks], [64, 6])
+        self.assertEqual(result["non_runnable_selected"],
+                         ["tests/helpers_tests.py"])
+
+    def test_parse_error_in_dependent_expands(self):
+        texts = dict(BASE)
+        base_index, _ = server._index_from_texts(texts)
+        base_index["parse_errors"] = [{"path": "pkg/b.py", "error": "x"}]
+        result = server._affected_tests_in_indexes(
+            base_index, base_index, [{"status": "M", "path": "other.py"}],
+            set(texts), set(texts))
+        self.assertTrue(result["all_tests_selected"])
+        self.assertIn("parse_error_index_expands",
+                      [e["rule"] for e in result["expansions"]])
+
+    def test_confidence_is_weakest_edge_on_path(self):
+        texts = {"x/foo.py": "x = 1\n", "y/foo.py": "y = 1\n",
+                 "tests/test_foo.py": "def test_f():\n    pass\n",
+                 "tests/test_z.py": "def test_z():\n    pass\n",
+                 "tests/test_w.py": "def test_w():\n    pass\n"}
+        result = select(texts, texts, [{"status": "M", "path": "y/foo.py"}])
+        item = next(i for i in result["selected_tests"]
+                    if i["path"] == "tests/test_foo.py")
+        self.assertEqual(item["confidence"], "low")
 
 
 class ToolLayerTests(unittest.TestCase):
