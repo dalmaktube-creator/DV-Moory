@@ -135,12 +135,82 @@ last_log_error() {
     | tail -n 1 | cut -c1-300 || true
 }
 
+
+# --- fast-update helpers ---
+# Reusing the current venv is safe only when the dependency lock is
+# unchanged and the venv provably matches it: same Python version and
+# every pinned distribution installed at the pinned version. The stamp
+# written by install/update proves which lock built the venv; installs
+# from before the stamp existed fall back to comparing the lock before
+# and after the download, plus the same distribution check (so a
+# rolled-back venv whose versions differ is never reused).
+deps_hash() { sha256sum "$1" | cut -d' ' -f1; }
+python_version() {
+  "$1" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")'
+}
+venv_matches_lock() {
+  "$1" - "$2" <<'PYEOF'
+import importlib.metadata
+import re
+import sys
+
+for raw in open(sys.argv[1], encoding="utf-8"):
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;]+)", line)
+    if not match:
+        sys.exit(1)
+    try:
+        if importlib.metadata.version(match.group(1)) != match.group(2):
+            sys.exit(1)
+    except importlib.metadata.PackageNotFoundError:
+        sys.exit(1)
+PYEOF
+}
+can_reuse_venv() {
+  local venv=$1 lock=$2 old_hash=$3 new_hash=$4 system_version=$5
+  [[ -x $venv/bin/python && -r $lock ]] || return 1
+  [[ $(python_version "$venv/bin/python" 2>/dev/null) == "$system_version" ]] || return 1
+  venv_matches_lock "$venv/bin/python" "$lock" || return 1
+  if [[ -r $venv/.moory-deps \
+      && $(cat "$venv/.moory-deps") == "$new_hash $system_version" ]]; then
+    return 0
+  fi
+  [[ -n $old_hash && $old_hash == "$new_hash" ]]
+}
+# A moved venv only has stale absolute paths in its console-script
+# shebangs and activate scripts; rewriting those is instant and
+# replaces the old second full pip install after the move.
+relocate_venv() {
+  python3 - "$1" "$2" <<'PYEOF'
+import os
+import sys
+
+old, new = sys.argv[1].encode(), sys.argv[2].encode()
+bin_dir = os.path.join(sys.argv[2], "bin")
+for name in os.listdir(bin_dir):
+    path = os.path.join(bin_dir, name)
+    if os.path.islink(path) or not os.path.isfile(path):
+        continue
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if old not in data:
+        continue
+    if not (data.startswith(b"#!") or name.startswith("activate")):
+        continue
+    with open(path, "wb") as handle:
+        handle.write(data.replace(old, new))
+PYEOF
+}
+# --- end fast-update helpers ---
+
 # The auth identity/OAuth stores live in state/ and the unit grants it
 # writable; create it before anything can restart the service, so an
 # upgrade from a pre-auth install cannot die on a missing directory.
 install -d -o moory -g moory -m 750 "$ROOT/state"
 BACKUP=$(mktemp -d /root/moory-update-backup.XXXXXX)
-NEXT_VENV=$(mktemp -d "$ROOT/.venv-next.XXXXXX")
+NEXT_VENV=""
 PREVIOUS_VENV="$ROOT/.venv-previous"
 VENV_SWAPPED=0
 rm -rf "$PREVIOUS_VENV"
@@ -153,7 +223,7 @@ cp -a /usr/local/bin/moory-configure-caddy "$BACKUP/moory-configure-caddy"
 cp -a /usr/local/lib/moory "$BACKUP/lib-moory"
 cp -a /etc/systemd/system/moory.service "$BACKUP/moory.service"
 rollback() {
-  rm -rf "$NEXT_VENV"
+  [[ -z $NEXT_VENV ]] || rm -rf "$NEXT_VENV"
   if (( VENV_SWAPPED )); then
     rm -rf "$ROOT/venv"
     mv "$PREVIOUS_VENV" "$ROOT/venv"
@@ -205,34 +275,66 @@ on_update_interrupt() {
 }
 trap on_update_error ERR
 trap on_update_interrupt INT TERM
+OLD_LOCK_HASH=""
+if [[ -r $SOURCE/requirements.lock ]]; then
+  OLD_LOCK_HASH=$(deps_hash "$SOURCE/requirements.lock")
+fi
 run_step Download 0 "$DOWNLOAD_TOTAL" "fetching latest Moory" \
   git -C "$SOURCE" fetch --prune origin \
   || fail_update "Download failed while fetching the latest Moory." $?
 run_step Download 1 "$DOWNLOAD_TOTAL" "applying download" \
-  git -C "$SOURCE" pull --ff-only origin main \
+  git -C "$SOURCE" merge --ff-only origin/main \
   || fail_update "Download failed while applying the latest Moory." $?
 render_bar Download "$DOWNLOAD_TOTAL" "$DOWNLOAD_TOTAL" "download complete"
 finish_bar_line
-run_step Install 0 "$INSTALL_TOTAL" "preparing environment" \
-  python3 -m venv "$NEXT_VENV" \
-  || fail_update "Install failed while preparing the environment." $?
-chmod 755 "$NEXT_VENV"
-run_step Install 1 "$INSTALL_TOTAL" "installing dependencies" \
-  "$NEXT_VENV/bin/pip" install -r "$SOURCE/requirements.lock" \
-  || fail_update "Install failed while installing dependencies." $?
-run_step Install 2 "$INSTALL_TOTAL" "checking new code" \
-  "$NEXT_VENV/bin/python" -m py_compile "$SOURCE"/src/moory/*.py \
-  || fail_update "Install failed: the new code does not compile." $?
-mv "$ROOT/venv" "$PREVIOUS_VENV"
-mv "$NEXT_VENV" "$ROOT/venv"
-VENV_SWAPPED=1
-# Virtualenv console scripts retain the absolute path used when they were
-# created. Invoke pip through the relocated interpreter and force-reinstall
-# packages so generated entry-point shebangs are rewritten for the final path.
-run_step Install 3 "$INSTALL_TOTAL" "finalising environment" \
-  "$ROOT/venv/bin/python" -m pip install --force-reinstall -r "$SOURCE/requirements.lock" \
-  || fail_update "Install failed while finalising the environment." $?
-render_bar Install 4 "$INSTALL_TOTAL" "installing Moory files"
+# Fast path: dependencies unchanged, keep the current venv and copy
+# only the new code. Otherwise the full path below rebuilds the venv.
+NEW_LOCK_HASH=$(deps_hash "$SOURCE/requirements.lock")
+SYSTEM_PYTHON_VERSION=$(python_version python3)
+FAST_UPDATE=0
+if can_reuse_venv "$ROOT/venv" "$SOURCE/requirements.lock" \
+    "$OLD_LOCK_HASH" "$NEW_LOCK_HASH" "$SYSTEM_PYTHON_VERSION"; then
+  FAST_UPDATE=1
+  INSTALL_TOTAL=5
+  STEP_CHECK=0; STEP_FILES=1; STEP_RESTART=2; STEP_HEALTH=3; STEP_FINISH=4
+  say "Dependencies unchanged; reusing the current environment."
+else
+  INSTALL_TOTAL=8
+  STEP_CHECK=2; STEP_FILES=4; STEP_RESTART=5; STEP_HEALTH=6; STEP_FINISH=7
+fi
+if (( FAST_UPDATE )); then
+  run_step Install "$STEP_CHECK" "$INSTALL_TOTAL" "checking new code" \
+    "$ROOT/venv/bin/python" -m py_compile "$SOURCE"/src/moory/*.py \
+    || fail_update "Install failed: the new code does not compile." $?
+  printf '%s %s\n' "$NEW_LOCK_HASH" "$SYSTEM_PYTHON_VERSION" \
+    > "$ROOT/venv/.moory-deps"
+else
+  NEXT_VENV=$(mktemp -d "$ROOT/.venv-next.XXXXXX")
+  run_step Install 0 "$INSTALL_TOTAL" "preparing environment" \
+    python3 -m venv "$NEXT_VENV" \
+    || fail_update "Install failed while preparing the environment." $?
+  chmod 755 "$NEXT_VENV"
+  run_step Install 1 "$INSTALL_TOTAL" "installing dependencies" \
+    "$NEXT_VENV/bin/pip" install -r "$SOURCE/requirements.lock" \
+    || fail_update "Install failed while installing dependencies." $?
+  printf '%s %s\n' "$NEW_LOCK_HASH" "$SYSTEM_PYTHON_VERSION" \
+    > "$NEXT_VENV/.moory-deps"
+  run_step Install "$STEP_CHECK" "$INSTALL_TOTAL" "checking new code" \
+    "$NEXT_VENV/bin/python" -m py_compile "$SOURCE"/src/moory/*.py \
+    || fail_update "Install failed: the new code does not compile." $?
+  mv "$ROOT/venv" "$PREVIOUS_VENV"
+  mv "$NEXT_VENV" "$ROOT/venv"
+  VENV_SWAPPED=1
+  # Console scripts keep the staging path in their shebangs; rewrite
+  # those paths and prove pip runs from the final location instead of
+  # reinstalling every package a second time.
+  run_step Install 3 "$INSTALL_TOTAL" "finalising environment" \
+    relocate_venv "$NEXT_VENV" "$ROOT/venv" \
+    || fail_update "Install failed while finalising the environment." $?
+  "$ROOT/venv/bin/pip" --version >/dev/null \
+    || fail_update "Install failed while finalising the environment." $?
+fi
+render_bar Install "$STEP_FILES" "$INSTALL_TOTAL" "installing Moory files"
 # Generic app-module copy (phase 2b): ship every src/moory/*.py and
 # drop stale modules, so the updater can never leave a module behind.
 for stale in "$ROOT"/app/*.py; do
@@ -282,7 +384,7 @@ fi
 if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
   systemctl restart moory-test-broker
 fi
-render_bar Install 5 "$INSTALL_TOTAL" "restarting Moory"
+render_bar Install "$STEP_RESTART" "$INSTALL_TOTAL" "restarting Moory"
 systemctl daemon-reload
 systemctl restart moory
 # Local health always gates the update. Public health additionally gates
@@ -303,7 +405,7 @@ HEALTHY=0
 for attempt in {1..10}; do
   SPINNER_INDEX=$((SPINNER_INDEX + 1))
   if (( UPDATE_TTY || attempt == 1 )); then
-    render_bar Install 6 "$INSTALL_TOTAL" "health check (attempt $attempt/10)"
+    render_bar Install "$STEP_HEALTH" "$INSTALL_TOTAL" "health check (attempt $attempt/10)"
   fi
   if /usr/local/lib/moory/healthcheck.sh && { [[ $PUBLIC_HEALTH -eq 0 ]] || /usr/local/lib/moory/healthcheck.sh --public; }; then
     HEALTHY=1
@@ -314,8 +416,8 @@ done
 if (( HEALTHY != 1 )); then
   fail_update "Updated runtime failed end-to-end health checks; restoring the previous runtime" 1
 fi
-render_bar Install 7 "$INSTALL_TOTAL" "finishing up"
-rm -rf "$PREVIOUS_VENV"
+render_bar Install "$STEP_FINISH" "$INSTALL_TOTAL" "finishing up"
+if (( VENV_SWAPPED )); then rm -rf "$PREVIOUS_VENV"; fi
 VENV_SWAPPED=0
 rm -rf "$BACKUP"; trap - ERR INT TERM
 # Record the exact source now running (update tracks main) in install.env
