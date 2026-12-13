@@ -6,6 +6,9 @@ BASE=/opt/moory-lab
 SOURCE=/opt/moory
 [[ -d $BASE/app/moory && ! -L $BASE/app/moory && -x $BASE/venv/bin/python ]] || { echo 'Lab installation is incomplete' >&2; exit 1; }
 [[ -f /etc/systemd/system/moory-lab-mcp.service && -f /etc/systemd/system/moory-lab-gateway.service ]] || { echo 'Lab services are missing' >&2; exit 1; }
+# Self-repair queue ownership (e.g. root:root 660 after a transfer)
+# before restarting, so the update itself fixes a crash-looping lab.
+"$SOURCE/scripts/lab-health.sh" repair --require-db
 VERSION=$($BASE/venv/bin/python -c 'import importlib.metadata; print(importlib.metadata.version("mcp"))')
 [[ $VERSION == 2.1.1 ]] || { echo 'Lab SDK version mismatch; manual update required' >&2; exit 1; }
 STAGE=$(mktemp -d "$BASE/.next.XXXXXXXX")
@@ -16,6 +19,8 @@ rollback() {
     if [[ -d $BASE/app/moory && ! -L $BASE/app/moory ]]; then mv "$BASE/app/moory" "$STAGE/failed-moory"; fi
     mv "$BACKUP/moory" "$BASE/app/moory"
     systemctl restart moory-lab-mcp.service moory-lab-gateway.service || true
+    "$SOURCE/scripts/lab-health.sh" check \
+      || echo 'Lab rollback code is also not healthy; see journalctl -u moory-lab-mcp -u moory-lab-gateway' >&2
   fi
   echo "Lab update failed. Previous code was restored when possible; backup: $BACKUP" >&2
 }
@@ -29,8 +34,9 @@ mv "$BASE/app/moory" "$BACKUP/moory"
 SWAPPED=1
 mv "$STAGE/moory" "$BASE/app/moory"
 systemctl restart moory-lab-mcp.service moory-lab-gateway.service
-systemctl is-active --quiet moory-lab-mcp.service
-systemctl is-active --quiet moory-lab-gateway.service
+# Prove the queue opens as each service user/group and both units
+# stay up (MainPID/NRestarts unchanged), not just is-active once.
+"$SOURCE/scripts/lab-health.sh" check
 SWAPPED=0
 trap - ERR
 printf 'Lab sidecar updated. Previous code saved in %s\n' "$BACKUP"

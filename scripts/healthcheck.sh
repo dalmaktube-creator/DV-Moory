@@ -86,6 +86,27 @@ if grep -q '"enabled": true' /etc/moory/test-execution.json 2>/dev/null; then
 else
   echo disabled
 fi
+printf 'Lab sidecar: '
+if [[ -f /etc/systemd/system/moory-lab-mcp.service ]]; then
+  # Self-heal queue ownership (root:root 660 after a transfer made
+  # the lab crash-loop) and prove the DB opens as the service
+  # users. Full stability gating lives in install-lab/update-lab,
+  # so a broken lab never rolls back the main Moory update; it is
+  # reported loudly here instead of staying silent.
+  if [[ ${EUID} -eq 0 && -x /usr/local/lib/moory/lab-health.sh ]]; then
+    if lab_out=$(/usr/local/lib/moory/lab-health.sh repair-and-check --quick --no-services 2>&1); then
+      echo 'queue opens as service users'
+    else
+      echo 'NOT healthy'
+      printf '%s\n' "$lab_out" >&2
+      echo 'WARNING: lab sidecar is not healthy; see journalctl -u moory-lab-mcp -u moory-lab-gateway' >&2
+    fi
+  else
+    echo 'installed (health not checked without root/lab-health.sh)'
+  fi
+else
+  echo 'not installed'
+fi
 printf 'GitHub authentication: '; test -r "$ROOT/config/github-auth.env" && echo configured || echo unavailable
 # Recompiling the whole server module on every poll attempt burns
 # the single core the service is starting on. The updater already

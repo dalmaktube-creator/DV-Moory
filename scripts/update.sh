@@ -436,6 +436,7 @@ install -o root -g root -m 755 "$SOURCE/scripts/update-log.py" /usr/local/lib/mo
 install -o root -g root -m 755 "$SOURCE/scripts/import-quick-repos.py" /usr/local/lib/moory/import-quick-repos.py
 install -o root -g root -m 755 "$SOURCE/scripts/uninstall.sh" /usr/local/lib/moory/uninstall.sh
 install -o root -g root -m 755 "$SOURCE/scripts/healthcheck.sh" /usr/local/lib/moory/healthcheck.sh
+install -o root -g root -m 755 "$SOURCE/scripts/lab-health.sh" /usr/local/lib/moory/lab-health.sh
 install -o root -g root -m 755 "$SOURCE/scripts/migrate-caddy-auth.sh" /usr/local/lib/moory/migrate-caddy-auth.sh
 install -o root -g root -m 755 "$SOURCE/scripts/fetch.sh" /usr/local/lib/moory/fetch.sh
 install -o root -g root -m 755 "$SOURCE/scripts/restore.sh" /usr/local/lib/moory/restore.sh
@@ -560,7 +561,7 @@ record_source_version() {
 record_source_version || warn_terminal "WARNING: Moory updated, but recording the source version in the install manifest failed."
 if [[ -f /etc/systemd/system/moory-lab-mcp.service ]]; then
   if ! "$SOURCE/scripts/update-lab.sh"; then
-    warn_terminal "WARNING: Moory updated, but the lab sidecar update failed. Check its logs and service status; rollback may have been attempted."
+    warn_terminal "WARNING: Moory updated, but the lab sidecar is NOT healthy (update/health check failed; rollback may have been attempted). Inspect: journalctl -u moory-lab-mcp -u moory-lab-gateway -n 50 --no-pager"
   fi
 fi
 render_bar Install "$INSTALL_TOTAL" "$INSTALL_TOTAL" "install complete"

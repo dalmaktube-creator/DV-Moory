@@ -43,6 +43,14 @@ getent group moory-lab >/dev/null || groupadd --system moory-lab
 id moory-lab-api >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --gid moory-lab moory-lab-api
 id moory-lab-gw >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --gid moory-lab moory-lab-gw
 install -d -o root -g moory-lab -m 2770 /var/lib/moory-lab
+# Preserved queue files were restored before the lab group existed,
+# so they can still be root:root 660 and unreadable by the services
+# (crash-loop). Repair ownership now that users/group exist.
+if [[ $PRESERVE == 1 ]]; then
+  "$SOURCE/scripts/lab-health.sh" repair --require-db
+else
+  "$SOURCE/scripts/lab-health.sh" repair
+fi
 install -d -o root -g root -m 700 /etc/moory-lab
 if [[ $PRESERVE != 1 ]]; then
 python3 - <<'PY'
@@ -59,8 +67,13 @@ install -m 644 "$SOURCE/systemd/lab/moory-lab-gateway.service" /etc/systemd/syst
 chmod 644 /etc/systemd/system/moory-lab-mcp.service
 systemctl daemon-reload
 systemctl enable --now moory-lab-mcp.service moory-lab-gateway.service
-systemctl is-active --quiet moory-lab-mcp.service
-systemctl is-active --quiet moory-lab-gateway.service
+# Real proof, not a momentary is-active: queue opens as each service
+# user/group and both units stay up (MainPID/NRestarts unchanged).
+if ! "$SOURCE/scripts/lab-health.sh" check; then
+  echo 'Lab services failed the health check; stopping them so they cannot crash-loop.' >&2
+  systemctl disable --now moory-lab-mcp.service moory-lab-gateway.service || true
+  exit 1
+fi
 printf '\nLab services are loopback-only. Existing Moory and Caddy were not changed.\n'
 printf 'TLS proxy setup and an isolated guest are still required; see docs/laptop-lab.\n'
 printf 'Credentials are stored privately in /etc/moory-lab and are NOT printed.\n'
