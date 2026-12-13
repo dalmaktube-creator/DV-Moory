@@ -3927,8 +3927,18 @@ def _affected_graph(indexes: list[dict[str, Any]],
         stem = stem[5:] if stem.startswith("test_") else \
             stem[:-5] if stem.endswith("_test") else stem[:-6]
         candidates = by_stem.get(stem, [])
-        mirrored = [c for c in candidates
-                    if c.endswith("/" + stem + ".py") or c == stem + ".py"]
+        # Mirrored = same relative location with the tests/ prefix
+        # removed (tests/pkg/test_a.py -> pkg/a.py, tests/test_a.py
+        # -> a.py).  Any other same-stem file is a homonym: low.
+        test_dir = node.rsplit("/", 1)[0] if "/" in node else ""
+        if test_dir == "tests":
+            mirror_dir = ""
+        elif test_dir.startswith("tests/"):
+            mirror_dir = test_dir[len("tests/"):]
+        else:
+            mirror_dir = test_dir
+        mirror = f"{mirror_dir}/{stem}.py" if mirror_dir else f"{stem}.py"
+        mirrored = [c for c in candidates if c == mirror]
         for candidate in candidates:
             add_edge(node, candidate, "name_mapping",
                      "medium" if candidate in mirrored or len(candidates) == 1
