@@ -34,7 +34,7 @@ check_port_free() {
   [[ -n ${blockers//[[:space:]]/} ]] || return 0
   names=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<<"$blockers" \
     | sort -u | paste -sd, -)
-  echo "Port $port/$protocol is occupied by ${names:-unknown program}; Caddy needs it. Free that port (stop/move that program), then retry." >&2
+  echo "$protocol port $port is occupied by ${names:-unknown program}; Caddy needs it. Free that port (stop/move that program), then retry." >&2
   exit 1
 }
 check_port_free tcp 80
