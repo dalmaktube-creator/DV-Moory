@@ -378,13 +378,14 @@ test_exec_log() {
 # Render one activation JSON document as a short human summary.
 # Kinds: self-test, enable, disable, status, set-resources.
 render_test_exec_json() {
-  local kind=$1
-  python3 - "$kind" <<'PYEOF'
+  local kind=$1 raw
+  raw=$(cat)
+  python3 - "$kind" "$raw" <<'PYEOF'
 import json
 import sys
 
 kind = sys.argv[1]
-raw = sys.stdin.read()
+raw = sys.argv[2]
 try:
     data = json.loads(raw)
 except ValueError:
