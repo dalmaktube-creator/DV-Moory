@@ -63,13 +63,20 @@ ask() { local prompt=$1; local value; printf "${C_WHITE}%s${C_RESET}: " "$prompt
 confirm() { local prompt=$1 answer; printf "${C_YELLOW}%s [y/N]${C_RESET}: " "$prompt"; read -r answer < /dev/tty; [[ ${answer,,} == y || ${answer,,} == yes ]]; }
 
 ensure_layout() {
-  install -d -o moory -g moory -m 750 "$ROOT" "$REPOS_DIR" "$ROOT/logs" "$ROOT/state"
+  # Root stays traversal-only 711 (sandbox DynamicUser must reach the
+  # real venv; sensitive subdirectories stay 750/700).  Resetting it
+  # to 750 here silently undid the install/update/broker provisioning.
+  install -d -o moory -g moory -m 711 "$ROOT"
+  install -d -o moory -g moory -m 750 "$REPOS_DIR" "$ROOT/logs" "$ROOT/state"
   install -d -o root -g moory -m 750 "$CONFIG_DIR"
   install -d -o moory -g moory -m 700 "$SSH_DIR"
   if [[ ! -f $PROJECTS_FILE ]]; then
     printf '{}\n' > "$PROJECTS_FILE"
-    chown root:moory "$PROJECTS_FILE"; chmod 640 "$PROJECTS_FILE"
   fi
+  # Always repair, not only on creation: a root rewrite that left the
+  # registry root:root 640 crash-looped the service (activation
+  # rollback, 2026-12-13); opening the menu must self-heal it.
+  chown root:moory "$PROJECTS_FILE"; chmod 640 "$PROJECTS_FILE"
 }
 
 system_status() {
@@ -591,9 +598,94 @@ auth_cli() {
   return "$status"
 }
 
+repair_test_config_ownership() {
+  install -d -o root -g moory -m 750 "$CONFIG_DIR" || return 1
+  local file
+  for file in "$PROJECTS_FILE" /etc/moory/test-execution.json \
+      /etc/moory/test-resources.json; do
+    if [[ -f $file && ! -L $file ]]; then
+      chown root:moory "$file" && chmod 640 "$file" || return 1
+    fi
+  done
+}
+
+# Poll the full health gate instead of running it once immediately
+# after a restart: on the real server the MCP listener and broker
+# socket need a few seconds (CPU-quota startup), and the single
+# instant check failed a healthy activation and rolled it back.
+# Same 60s deadline and 1s poll as the updater health gate, so the
+# timeouts are aligned; a unit in failed state, or Moory auto-
+# restarting repeatedly (crash loop), fails fast instead of burning
+# the whole deadline.  Only the last attempt's output is shown.
+wait_for_health() {
+  local timeout=${MOORY_ACTIVATION_HEALTH_TIMEOUT:-60}
+  [[ $timeout =~ ^[0-9]+$ ]] && (( timeout >= 1 && timeout <= 300 )) \
+    || timeout=60
+  local healthcheck=${MOORY_HEALTHCHECK:-/usr/local/lib/moory/healthcheck.sh}
+  local deadline=$((SECONDS + timeout)) out="" attempt=0
+  local restarts_start restarts_now
+  restarts_start=$(systemctl show -p NRestarts --value "$SERVICE" 2>/dev/null || echo 0)
+  [[ $restarts_start =~ ^[0-9]+$ ]] || restarts_start=0
+  while (( SECONDS < deadline )); do
+    attempt=$((attempt + 1))
+    if out=$("$healthcheck" 2>&1); then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if systemctl is-failed --quiet "$SERVICE" 2>/dev/null \
+        || systemctl is-failed --quiet moory-test-broker 2>/dev/null; then
+      break
+    fi
+    restarts_now=$(systemctl show -p NRestarts --value "$SERVICE" 2>/dev/null || echo 0)
+    if [[ $restarts_now =~ ^[0-9]+$ ]] \
+        && (( restarts_now >= restarts_start + 2 )); then
+      break
+    fi
+    sleep 1
+  done
+  printf '%s\n' "$out" >&2
+  error "Health check did not pass within ${timeout}s (attempts: $attempt)"
+  return 1
+}
+
+# Rollback must leave Moory provably healthy, not merely disabled:
+# repair ownership (the rollback rewrite itself broke it once),
+# restart, and prove the MCP health gate passes.  Any failure is
+# loud with the exact journal command.
+rollback_test_execution() {
+  systemctl disable --now moory-test-broker 2>/dev/null || true
+  python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" disable || true
+  repair_test_config_ownership || true
+  if ! systemctl restart "$SERVICE"; then
+    error "Rollback failed: Moory service did not restart. Inspect: journalctl -u moory -u moory-test-broker -n 50 --no-pager"
+    return 1
+  fi
+  if wait_for_health; then
+    ok "Rollback complete: test execution is OFF and Moory is healthy"
+    return 0
+  fi
+  error "Rollback could not prove Moory healthy. Inspect: journalctl -u moory -u moory-test-broker -n 50 --no-pager"
+  return 1
+}
+
 test_execution_cli() {
   need_root; ensure_layout
   local action=${1:-status}
+  # One mutating activation at a time: two menu sessions enabling /
+  # disabling / reallocating concurrently must not interleave policy,
+  # broker and restart steps.
+  case $action in
+    enable|disable|set-resources|apply-resources)
+      if [[ -z ${TEST_EXEC_LOCK_HELD:-} ]]; then
+        exec 9>/run/lock/moory-test-execution.lock
+        if ! flock -n 9; then
+          error "Another test-execution operation is already running"
+          return 1
+        fi
+        TEST_EXEC_LOCK_HELD=1
+      fi
+      ;;
+  esac
   case $action in
     status)
       python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" status
@@ -608,25 +700,27 @@ test_execution_cli() {
       ;;
     enable)
       # Order matters: prove the sandbox, then flip policy/profiles,
-      # then start the broker and gate on health.  Any failure rolls
-      # back to disabled.
+      # then start the broker, restart Moory and poll the health gate
+      # until broker + MCP really answer.  Any failure rolls back to
+      # disabled *and* proves Moory healthy again.
       python3 /usr/local/lib/moory/test-broker.py --self-test || { error "Escape self-test failed; test execution stays disabled"; return 1; }
       python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" enable || return 1
-      chown root:moory "$CONFIG_DIR/projects.json" /etc/moory/test-execution.json
-      chmod 640 "$CONFIG_DIR/projects.json" /etc/moory/test-execution.json
+      repair_test_config_ownership || { rollback_test_execution; return 1; }
       # Slice caps follow the stored allocation (e.g. after a transfer).
       python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" apply-resources >/dev/null || true
       apply_test_slice
       if ! systemctl enable --now moory-test-broker; then
-        python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" disable || true
+        rollback_test_execution || true
         error "Broker failed to start; test execution rolled back to disabled"
         return 1
       fi
-      systemctl restart "$SERVICE"
-      if ! /usr/local/lib/moory/healthcheck.sh; then
-        systemctl disable --now moory-test-broker || true
-        python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" disable || true
-        systemctl restart "$SERVICE" || true
+      if ! systemctl restart "$SERVICE"; then
+        rollback_test_execution || true
+        error "Moory failed to restart; test execution rolled back to disabled"
+        return 1
+      fi
+      if ! wait_for_health; then
+        rollback_test_execution || true
         error "Health check failed; test execution rolled back to disabled"
         return 1
       fi
@@ -636,10 +730,12 @@ test_execution_cli() {
       ;;
     disable)
       systemctl disable --now moory-test-broker 2>/dev/null || true
-      python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" disable
-      chown root:moory "$CONFIG_DIR/projects.json" /etc/moory/test-execution.json 2>/dev/null || true
-      chmod 640 "$CONFIG_DIR/projects.json" /etc/moory/test-execution.json 2>/dev/null || true
-      systemctl restart "$SERVICE" || true
+      python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" disable || return 1
+      repair_test_config_ownership || return 1
+      if ! systemctl restart "$SERVICE" || ! wait_for_health; then
+        error "Test execution is OFF, but Moory health could not be proven. Inspect: journalctl -u moory -u moory-test-broker -n 50 --no-pager"
+        return 1
+      fi
       ok "Sandboxed test execution disabled"
       ;;
     resources)
@@ -655,21 +751,26 @@ test_execution_cli() {
         return 2
       fi
       python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" set-resources "${resource_args[@]}" || return 1
-      chown root:moory "$CONFIG_DIR/projects.json" /etc/moory/test-resources.json 2>/dev/null || true
-      chmod 640 "$CONFIG_DIR/projects.json" /etc/moory/test-resources.json 2>/dev/null || true
+      repair_test_config_ownership || return 1
       apply_test_slice
-      # The broker loads the allocation at startup; restart it so the
-      # next job uses the new caps.  A running job is not interrupted
-      # silently: systemctl restart stops it, so warn first.
+      # The broker loads the allocation at startup and Moory loads
+      # profiles at startup; restart both so the next job and the
+      # reported caps use the new allocation.  A running job is not
+      # interrupted silently: systemctl restart stops it, so warn.
       if systemctl is-active --quiet moory-test-broker; then
-        warn "Restarting the test broker to apply the new allocation (a running test job would be stopped)"
-        systemctl restart moory-test-broker || { error "Broker restart failed"; return 1; }
+        warn "Restarting the test broker and Moory to apply the new allocation (a running test job would be stopped)"
+        if ! systemctl restart moory-test-broker \
+            || ! systemctl restart "$SERVICE" || ! wait_for_health; then
+          error "Allocation saved, but broker/Moory health could not be proven. Inspect: journalctl -u moory -u moory-test-broker -n 50 --no-pager"
+          return 1
+        fi
       fi
       ok "Test execution allocation updated"
       python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" resources
       ;;
     apply-resources)
       python3 /usr/local/lib/moory/test_activation.py --root "$ROOT" apply-resources || return 1
+      repair_test_config_ownership || return 1
       apply_test_slice
       ;;
     *) echo "Usage: moory test-execution [status|self-test|enable|disable|resources|set-resources CPU_CORES RAM_MB|apply-resources]"; return 2;;

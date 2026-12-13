@@ -546,8 +546,16 @@ install -o root -g root -m 644 "$SOURCE_DIR/src/moory/test_activation.py" /usr/l
 # Execution policy defaults to disabled and is never overwritten.
 if [[ ! -f /etc/moory/test-execution.json ]]; then
   printf '{\n  "enabled": false,\n  "root": "%s"\n}\n' "$ROOT" > /etc/moory/test-execution.json
-  chown root:moory /etc/moory/test-execution.json; chmod 640 /etc/moory/test-execution.json
 fi
+# Repair operator-file ownership even when the files already existed
+# (preserve/reinstall): root:root 640 projects.json crash-loops Moory.
+install -d -o root -g moory -m 750 "$ROOT/config"
+for operator_file in "$ROOT/config/projects.json" \
+    /etc/moory/test-execution.json /etc/moory/test-resources.json; do
+  if [[ -f $operator_file && ! -L $operator_file ]]; then
+    chown root:moory "$operator_file"; chmod 640 "$operator_file"
+  fi
+done
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/moory-setup" /usr/local/bin/moory-setup
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/configure-caddy.sh" /usr/local/bin/moory-configure-caddy
 sed "s|@MOORY_ROOT@|$ROOT|g" "$SOURCE_DIR/systemd/moory.service" > /etc/systemd/system/moory.service

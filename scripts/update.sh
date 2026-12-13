@@ -459,8 +459,17 @@ install -o root -g root -m 644 "$SOURCE/src/moory/test_profiles.py" /usr/local/l
 install -o root -g root -m 644 "$SOURCE/src/moory/test_activation.py" /usr/local/lib/moory/test_activation.py
 if [[ ! -f /etc/moory/test-execution.json ]]; then
   printf '{\n  "enabled": false,\n  "root": "%s"\n}\n' "$ROOT" > /etc/moory/test-execution.json
-  chown root:moory /etc/moory/test-execution.json; chmod 640 /etc/moory/test-execution.json
 fi
+# Repair operator-file ownership on every update, not only when the
+# file is newly created: a root rewrite once left projects.json
+# root:root 640 and the updated service would crash-loop on it.
+install -d -o root -g moory -m 750 "$ROOT/config"
+for operator_file in "$ROOT/config/projects.json" \
+    /etc/moory/test-execution.json /etc/moory/test-resources.json; do
+  if [[ -f $operator_file && ! -L $operator_file ]]; then
+    chown root:moory "$operator_file"; chmod 640 "$operator_file"
+  fi
+done
 sed "s|@MOORY_ROOT@|$ROOT|g" "$SOURCE/systemd/moory.service" > /etc/systemd/system/moory.service
 chmod 644 /etc/systemd/system/moory.service
 install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.service" /etc/systemd/system/moory-fetch.service
@@ -475,12 +484,13 @@ if [[ -f /etc/moory/test-resources.json ]]; then
 fi
 "$ROOT/venv/bin/python" -m py_compile "$ROOT"/app/*.py
 # The broker unit is installed but never enabled by an update; if the
-# operator had enabled it, restart it on the new code, else leave it off.
+# operator had enabled it, restart it on the new code, else leave it
+# off.  daemon-reload first, so a changed unit is what restarts.
+systemctl daemon-reload
 if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
   systemctl restart moory-test-broker
 fi
 render_bar Install "$STEP_RESTART" "$INSTALL_TOTAL" "restarting Moory"
-systemctl daemon-reload
 systemctl restart moory
 # Local health always gates the update. Public health additionally gates
 # it when a public endpoint is configured, so an upgrade that breaks the

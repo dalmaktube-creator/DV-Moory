@@ -1,10 +1,15 @@
 """Phase 2b PR-2B4: limited activation (dv-moory/dv-lab only)."""
 import contextlib
+import grp
 import io
+import os
+import re
+import subprocess
 import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -239,6 +244,151 @@ class ActivationTests(unittest.TestCase):
         self.assertIn("moory test-execution enable", doc)
         self.assertIn("set-resources 0.5 512", doc)
         self.assertIn("dv-moory", doc)
+
+    def test_atomic_rewrite_repairs_root_ownership(self):
+        # Regression (real server): activation rollback rewrote
+        # projects.json as root:root 640 and Moory crash-looped on
+        # PermissionError.  Root rewrites must land root:moory 640
+        # (and config/ root:moory 750) before the atomic replace.
+        self.write_marker()
+        chowns = []
+        fake_group = grp.struct_group(("moory", "x", 4242, []))
+        with unittest.mock.patch.object(
+                activation.os, "geteuid", return_value=0), \
+                unittest.mock.patch.object(
+                    activation.grp, "getgrnam", return_value=fake_group), \
+                unittest.mock.patch.object(
+                    activation.os, "chown",
+                    side_effect=lambda path, uid, gid:
+                        chowns.append((str(path), uid, gid))):
+            activation.enable(self.registry, self.policy, self.marker,
+                              capacity=self.capacity)
+            activation.disable(self.registry, self.policy)
+        registry_chowns = [c for c in chowns
+                           if c[0].endswith("projects.json")]
+        self.assertTrue(registry_chowns)
+        self.assertTrue(all(uid == 0 and gid == 4242
+                            for _, uid, gid in registry_chowns))
+        parent_chowns = [c for c in chowns
+                         if c[0].endswith("config")]
+        self.assertTrue(parent_chowns)
+        policy_chowns = [c for c in chowns
+                         if c[0].endswith("test-execution.json")]
+        self.assertTrue(policy_chowns)
+
+    def _extract_bash_function(self, menu, name):
+        start = menu.index(f"{name}() {{")
+        depth = 0
+        for index in range(start, len(menu)):
+            if menu[index] == "{":
+                depth += 1
+            elif menu[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    return menu[start:index + 1]
+        raise AssertionError(f"function {name} not closed")
+
+    def test_wait_for_health_retries_until_mcp_answers(self):
+        # Scenario: health fails twice while MCP/broker start, then
+        # passes -- activation must succeed, not roll back (the real
+        # server failure).  Crash-loop (NRestarts jumping) fails fast.
+        menu = (ROOT / "scripts/moory").read_text()
+        function = self._extract_bash_function(menu, "wait_for_health")
+        with tempfile.TemporaryDirectory() as tmp:
+            counter = Path(tmp) / "count"
+            health = Path(tmp) / "health.sh"
+            health.write_text(
+                "#!/usr/bin/env bash\n"
+                f"n=$(cat {counter} 2>/dev/null || echo 0); "
+                f"n=$((n+1)); echo $n > {counter}\n"
+                "[ $n -ge 3 ] && { echo healthy; exit 0; }; "
+                "echo starting; exit 1\n")
+            health.chmod(0o755)
+            script = (
+                "SERVICE=moory; SECONDS=0\n"
+                "systemctl() { case \"$*\" in *NRestarts*) echo 0;; "
+                "*) return 1;; esac; }\n"
+                "sleep() { SECONDS=$((SECONDS+1)); }\n"
+                "error() { echo \"ERR $*\" >&2; }\n"
+                f"MOORY_HEALTHCHECK={health} "
+                "MOORY_ACTIVATION_HEALTH_TIMEOUT=60\n"
+                + function + "\nwait_for_health\n")
+            result = subprocess.run(["bash", "-c", script],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("healthy", result.stdout)
+            self.assertEqual(counter.read_text().strip(), "3")
+            # Crash loop: NRestarts jumps by 2 -> fail fast, clear error.
+            counter.write_text("0")
+            script = script.replace("echo 0;;", "echo 5;;", 1)
+            script = script.replace(
+                "restarts_start=$(systemctl",
+                "restarts_start=0; _unused=$(systemctl", 1)
+            result = subprocess.run(["bash", "-c", script],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("did not pass", result.stderr)
+
+    def test_rollback_proves_moory_healthy(self):
+        menu = (ROOT / "scripts/moory").read_text()
+        function = self._extract_bash_function(
+            menu, "rollback_test_execution")
+        base = (
+            "SERVICE=moory; ROOT=/srv/moory\n"
+            "systemctl() { echo \"systemctl $*\" >> \"$LOG\"; return 0; }\n"
+            "python3() { echo \"python3 $*\" >> \"$LOG\"; return 0; }\n"
+            "repair_test_config_ownership() { echo repair >> \"$LOG\"; }\n"
+            "ok() { echo \"OK $*\"; }\n"
+            "error() { echo \"ERR $*\" >&2; }\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            for healthy, expected in ((True, 0), (False, 1)):
+                log.write_text("")
+                script = (
+                    f"LOG={log}\n" + base
+                    + f"wait_for_health() {{ return {0 if healthy else 1}; }}\n"
+                    + function + "\nrollback_test_execution\n")
+                result = subprocess.run(["bash", "-c", script],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected,
+                                 result.stdout + result.stderr)
+                calls = log.read_text()
+                self.assertIn("disable --now moory-test-broker", calls)
+                self.assertIn("disable", calls)
+                self.assertIn("repair", calls)
+                self.assertIn("restart moory", calls)
+                if healthy:
+                    self.assertIn("Rollback complete", result.stdout)
+                else:
+                    self.assertIn("could not prove", result.stderr)
+                    self.assertIn("journalctl", result.stderr)
+
+    def test_activation_maturity_wiring(self):
+        menu = (ROOT / "scripts/moory").read_text()
+        # ensure_layout: traversal 711 kept, registry always repaired.
+        self.assertIn('install -d -o moory -g moory -m 711 "$ROOT"', menu)
+        self.assertIn('chown root:moory "$PROJECTS_FILE"', menu)
+        # Lock, polled health, proven rollback on every failure path.
+        self.assertIn("flock -n 9", menu)
+        self.assertIn("wait_for_health", menu)
+        self.assertGreaterEqual(menu.count("rollback_test_execution"), 4)
+        self.assertNotIn(
+            "if ! /usr/local/lib/moory/healthcheck.sh; then", menu)
+        health = (ROOT / "scripts/healthcheck.sh").read_text()
+        self.assertIn("runuser -u moory -- test -r", health)
+        self.assertIn("projects registry is not readable by moory", health)
+        self.assertIn("test execution policy is not valid JSON", health)
+        for script in ("scripts/install.sh", "scripts/update.sh"):
+            text = (ROOT / script).read_text()
+            self.assertIn("operator_file", text, script)
+            self.assertIn('chown root:moory "$operator_file"', text, script)
+        update = (ROOT / "scripts/update.sh").read_text()
+        self.assertLess(update.index("systemctl daemon-reload\n"
+                                     "if systemctl is-enabled"),
+                        update.rindex("systemctl restart moory-test-broker"))
+        restore = (ROOT / "scripts/restore.sh").read_text()
+        self.assertIn("wait_healthy", restore)
+        self.assertIn("Rollback complete: previous registry", restore)
 
 
 if __name__ == "__main__":
