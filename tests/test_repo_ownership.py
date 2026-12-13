@@ -109,7 +109,8 @@ class WiringTests(unittest.TestCase):
         self.assertLess(verify, freeze)
         final = TRANSFER.index('apply_bundle(layout, manifest, payload, '
                                'state="verified")')
-        activate = TRANSFER.index("activate_new(layout, manifest)", final)
+        activate = TRANSFER.index(
+            "activate_with_retry(layout, manifest)", final)
         self.assertLess(final, TRANSFER.index(
             "repair_and_verify_repos(layout)", final))
         self.assertLess(TRANSFER.index(
