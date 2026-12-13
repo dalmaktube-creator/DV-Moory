@@ -1,4 +1,4 @@
-"""Phase 2b PR-2B4: limited activation (dv-moory/dv-lab only)."""
+"""Activation: every Python project with tests, auto-detected."""
 import contextlib
 import grp
 import io
@@ -31,11 +31,19 @@ class ActivationTests(unittest.TestCase):
         self.capacity = {"cpu_cores": 2, "cpu_percent": 200,
                          "memory_mb": 4096}
         self.marker = root / "escape-test.json"
-        registry = {
-            name: {"repo": f"owner/{name}", "branch": "main",
-                   "path": f"/srv/moory/repos/{name}"}
-            for name in ("dv-moory", "dv-lab", "wg-gaming-panel")
-        }
+        registry = {}
+        for name in ("dv-moory", "dv-lab", "wg-gaming-panel"):
+            repo = root / "repos" / name
+            repo.mkdir(parents=True)
+            registry[name] = {"repo": f"owner/{name}", "branch": "main",
+                              "path": str(repo)}
+        for name in ("dv-moory", "dv-lab"):
+            tests = root / "repos" / name / "tests"
+            tests.mkdir()
+            (tests / "test_smoke.py").write_text(
+                "import unittest\n")
+        # Android-shaped project: detected and skipped, never enabled.
+        (root / "repos/wg-gaming-panel/build.gradle.kts").write_text("")
         self.registry.write_text(json.dumps(registry))
         self.policy.write_text(json.dumps({"enabled": False,
                                            "root": "/srv/moory"}))
@@ -67,7 +75,7 @@ class ActivationTests(unittest.TestCase):
         status = activation.status(self.registry, self.policy, self.marker)
         self.assertFalse(status["policy_enabled"])
 
-    def test_enable_only_allowed_projects_with_hard_caps(self):
+    def test_enable_detected_python_projects_with_hard_caps(self):
         self.write_marker()
         with self.assertRaises(activation.ActivationError):
             activation.enable(self.registry, self.policy, self.marker,
@@ -77,7 +85,10 @@ class ActivationTests(unittest.TestCase):
                               projects=["dv_bot"])
         result = activation.enable(self.registry, self.policy, self.marker,
                                    capacity=self.capacity)
-        self.assertEqual(result["projects"], ["dv-moory", "dv-lab"])
+        self.assertEqual(result["projects"], ["dv-lab", "dv-moory"])
+        self.assertEqual(result["skipped"][0]["project"],
+                         "wg-gaming-panel")
+        self.assertIn("Android", result["skipped"][0]["reason"])
         self.assertEqual(result["caps"]["memory_mb"], 1024)
         self.assertEqual(result["caps"]["cpu_percent"], 100)
         self.assertEqual(result["caps"]["timeout_seconds"], 300)
@@ -104,10 +115,15 @@ class ActivationTests(unittest.TestCase):
                 registry[name]["test_profiles"]["python-unit"]["enabled"])
         self.assertFalse(json.loads(self.policy.read_text())["enabled"])
 
-    def test_dvbot_opt_in_needs_venv_and_keeps_shape(self):
+    def test_dvbot_needs_provisioned_venv_and_keeps_shape(self):
         registry = json.loads(self.registry.read_text())
+        repo = Path(self.tmp.name) / "repos/dv_bot"
+        (repo / "tests").mkdir(parents=True)
+        for index in range(41):
+            (repo / "tests" / f"test_{index}.py").write_text("")
+        (repo / "requirements.txt").write_text("requests>=2\n")
         registry["dv_bot"] = {"repo": "owner/dv_bot", "branch": "main",
-                              "path": "/srv/moory/repos/dv_bot"}
+                              "path": str(repo)}
         self.registry.write_text(json.dumps(registry))
         self.write_marker()
         # No operator venv yet: clear refusal, nothing changed.
@@ -115,7 +131,7 @@ class ActivationTests(unittest.TestCase):
             activation.enable(self.registry, self.policy, self.marker,
                               projects=["dv_bot"],
                               capacity=self.capacity)
-        self.assertIn("test-venvs/dv_bot", str(caught.exception))
+        self.assertIn("menu option 11", str(caught.exception))
         self.assertNotIn(
             "test_profiles",
             json.loads(self.registry.read_text())["dv_bot"])
@@ -150,7 +166,7 @@ class ActivationTests(unittest.TestCase):
             resources_path=self.resources, capacity=self.capacity,
             slice_dropin=self.dropin)
         self.assertEqual(result["updated_projects"],
-                         ["dv-moory", "dv-lab"])
+                         ["dv-lab", "dv-moory"])
         self.assertEqual(json.loads(self.resources.read_text()),
                          {"cpu_percent": 50, "memory_mb": 512})
         registry = json.loads(self.registry.read_text())
@@ -280,7 +296,7 @@ class ActivationTests(unittest.TestCase):
         doc = (ROOT / "docs/TEST-EXECUTION-FA.md").read_text()
         self.assertIn("moory test-execution enable", doc)
         self.assertIn("set-resources 0.5 512", doc)
-        self.assertIn("dv-moory", doc)
+        self.assertIn("test-execution provision", doc)
 
     def test_atomic_rewrite_repairs_root_ownership(self):
         # Regression (real server): activation rollback rewrote
@@ -462,6 +478,90 @@ class ActivationTests(unittest.TestCase):
         restore = (ROOT / "scripts/restore.sh").read_text()
         self.assertIn("wait_healthy", restore)
         self.assertIn("Rollback complete: previous registry", restore)
+
+
+    def test_detection_and_provisioning_reuse(self):
+        # A generic Python project (not on any old allowlist) is
+        # detected, provisioned with its declared dependencies only,
+        # reused while the fingerprint is unchanged, and enabled.
+        registry = json.loads(self.registry.read_text())
+        repo = Path(self.tmp.name) / "repos/wg-gaming-panel"
+        (repo / "build.gradle.kts").unlink()
+        (repo / "tests").mkdir()
+        (repo / "tests/test_panel.py").write_text("")
+        (repo / "requirements.txt").write_text(
+            "# comment\nrequests>=2\n--index-url http://evil.example\n")
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname = "panel"\n'
+            'dependencies = ["flask>=3"]\n')
+        self.registry.write_text(json.dumps(registry))
+        detected = {item["project"]: item for item in
+                    activation.detect_projects(self.registry)}
+        panel = detected["wg-gaming-panel"]
+        self.assertTrue(panel["python_tests"])
+        self.assertEqual(panel["venv"], "wg-gaming-panel")
+        self.assertEqual(panel["dependencies"],
+                         ["requests>=2", "flask>=3"])
+        self.assertTrue(panel["warnings"])
+        calls = []
+
+        def fake_runner(cmd):
+            calls.append(cmd)
+            target = Path(cmd[-1]) if "venv" in cmd else None
+            if target is not None and cmd[-2] != "--python":
+                (target / "bin").mkdir(parents=True)
+                (target / "bin/python").write_text("#!/bin/sh\n")
+                (target / "pyvenv.cfg").write_text("home = /usr/bin\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        outcome = activation.provision_projects(
+            self.registry, runner=fake_runner)["provisioned"]
+        panel_outcome = [item for item in outcome
+                         if item["project"] == "wg-gaming-panel"][0]
+        self.assertEqual(panel_outcome["status"], "created")
+        install_cmd = [cmd for cmd in calls if "install" in cmd][0]
+        self.assertIn("requests>=2", install_cmd)
+        self.assertNotIn("http://evil.example", " ".join(install_cmd))
+        # Second run: fingerprint unchanged -> reused, no new install.
+        calls.clear()
+        outcome = activation.provision_projects(
+            self.registry, runner=fake_runner)["provisioned"]
+        panel_outcome = [item for item in outcome
+                         if item["project"] == "wg-gaming-panel"][0]
+        self.assertEqual(panel_outcome["status"], "reused")
+        self.assertEqual(calls, [])
+        self.write_marker()
+        result = activation.enable(self.registry, self.policy,
+                                   self.marker, capacity=self.capacity)
+        self.assertIn("wg-gaming-panel", result["projects"])
+        profile = json.loads(self.registry.read_text())[
+            "wg-gaming-panel"]["test_profiles"]["python-unit"]
+        self.assertEqual(profile["venv"], "wg-gaming-panel")
+        self.assertFalse(profile["selectors_required"])
+
+    def test_provision_real_venv_for_dependency_free_project(self):
+        # End-to-end mechanism proof: a real venv is created and its
+        # interpreter runs the project's test file.
+        registry = json.loads(self.registry.read_text())
+        repo = Path(self.tmp.name) / "repos/plain"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "tests/test_plain.py").write_text(
+            "import unittest\n"
+            "class Plain(unittest.TestCase):\n"
+            "    def test_ok(self): self.assertTrue(True)\n")
+        registry["plain"] = {"repo": "owner/plain", "branch": "main",
+                             "path": str(repo)}
+        self.registry.write_text(json.dumps(registry))
+        outcome = activation.provision_projects(self.registry)[
+            "provisioned"]
+        plain = [item for item in outcome
+                 if item["project"] == "plain"][0]
+        self.assertEqual(plain["status"], "created")
+        python = Path(self.tmp.name) / "test-venvs/plain/bin/python"
+        run = subprocess.run(
+            [str(python), "-m", "unittest", "tests.test_plain"],
+            cwd=repo, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":
