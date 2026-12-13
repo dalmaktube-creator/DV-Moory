@@ -139,7 +139,9 @@ class LinkTests(unittest.TestCase):
         source = Path(transfer.__file__).read_text(encoding="utf-8")
         self.assertIn("verify_transfer_route(layout, info[\"domain\"]",
                       source)
-        self.assertIn('run(["systemctl", "reload", "caddy"])', source)
+        self.assertIn('runner(["systemctl", "reload", "caddy"])', source)
+        self.assertIn("_cleanup_failed_link(layout)", source)
+        self.assertIn("expected_sha=_daemon_code_sha()", source)
         self.assertNotIn(
             'run(["systemctl", "reload", "caddy"], check=False)\n'
             '            # Daemon', source)
@@ -183,6 +185,89 @@ class LinkTests(unittest.TestCase):
             transfer.verify_transfer_route(
                 layout, "moory.example.org", 443, timeout=1.0)
 
+
+
+
+class FinalAuditRouteTests(unittest.TestCase):
+    """Final transfer audit, category 1: no remaining /t/ 404 path."""
+
+    def setUp(self):
+        LinkTests.setUp(self)
+
+    def test_expired_link_bootstrap_explains_in_shell(self):
+        # curl -fsSL hides HTTP error bodies; the owner used to see
+        # only "curl: (22) ... 403" for an expired/used link.
+        info = transfer.create_session(self.old, ttl=-1)
+        token = info["link"].rsplit("/", 1)[1]
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}/t/{token}") as resp:
+            script = resp.read().decode()
+        self.assertIn("transfer link expired", script)
+        self.assertIn("Create a new transfer link", script)
+        self.assertIn("exit 1", script)
+
+    def test_used_link_is_refused_clearly(self):
+        info = transfer.create_session(self.old)
+        token = info["link"].rsplit("/", 1)[1]
+        session = transfer.load_session(self.old)
+        session["state"] = "fenced"
+        transfer.save_session(self.old, session)
+        with self.assertRaisesRegex(transfer.TransferError,
+                                    "already used"):
+            transfer.check_session(self.old, token)
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}/t/{token}") as resp:
+            self.assertIn("already used", resp.read().decode())
+
+    def test_binding_extends_session_past_staged_install(self):
+        # Staged install/clones can outlast the 30-minute link window;
+        # /ready must not then die as "expired" mid-transfer.
+        import time as _time
+        info = transfer.create_session(self.old, ttl=60)
+        token = info["link"].rsplit("/", 1)[1]
+        before = transfer.load_session(self.old)["expires_at"]
+        transfer.check_session(self.old, token, "age1" + "q" * 58)
+        after = transfer.load_session(self.old)["expires_at"]
+        self.assertGreaterEqual(
+            after, int(_time.time()) + transfer.BOUND_SESSION_TTL - 5)
+        self.assertGreater(after, before)
+
+    def test_caddy_reload_failure_restores_previous_site(self):
+        site = self.old.p("etc/caddy/conf.d/moory.caddy")
+        original = site.read_text()
+        calls = []
+        def runner(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["systemctl", "reload"] and len(calls) <= 2:
+                raise transfer.TransferError("reload boom")
+        with self.assertRaisesRegex(transfer.TransferError,
+                                    "previous Caddy site was restored"):
+            transfer.caddy_route(self.old, add=True, runner=runner)
+        self.assertEqual(site.read_text(), original)
+        self.assertNotIn("handle_path /t/*", site.read_text())
+
+    def test_stale_daemon_is_detected_by_code_hash(self):
+        ok, reason = transfer._daemon_status_ok(
+            {"epoch": 3, "daemon_sha": "old"},
+            expected_epoch=3, expected_sha="new")
+        self.assertFalse(ok)
+        self.assertIn("stale transfer daemon", reason)
+        ok, _ = transfer._daemon_status_ok(
+            {"epoch": 3, "daemon_sha": "new"},
+            expected_epoch=3, expected_sha="new")
+        self.assertTrue(ok)
+        ok, reason = transfer._daemon_status_ok(
+            {"epoch": 2, "daemon_sha": "new"},
+            expected_epoch=3, expected_sha="new")
+        self.assertFalse(ok)
+
+    def test_failed_link_cleanup_removes_session_and_route(self):
+        transfer.create_session(self.old)
+        transfer.caddy_route(self.old, add=True)
+        transfer._cleanup_failed_link(self.old)
+        self.assertFalse(self.old.session_file.is_file())
+        text = self.old.p("etc/caddy/conf.d/moory.caddy").read_text()
+        self.assertNotIn("handle_path /t/*", text)
 
 if __name__ == "__main__":
     unittest.main()

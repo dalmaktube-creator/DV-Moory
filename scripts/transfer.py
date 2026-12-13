@@ -800,6 +800,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TRANSFER_PORT = 8799
 SESSION_TTL = 1800
+BOUND_SESSION_TTL = 7200  # after binding: staged install/clones may
+# legitimately take longer than the 30-minute link window; only the
+# bound recipient + token can use the extension.
 MAX_FAILED_ATTEMPTS = 20
 TTL_RECOMMENDED = 60
 TTL_MAX_OK = 300
@@ -1111,7 +1114,10 @@ def save_session(layout: Layout, session: dict) -> None:
 
 def check_session(layout: Layout, token: str, recipient: str | None = None) -> dict:
     session = load_session(layout)
-    if int(time.time()) > session["expires_at"] and session["state"] not in ("fenced",):
+    if session.get("state") == "fenced":
+        raise TransferError("this transfer link was already used and the "
+                            "old server is fenced; do not run it again")
+    if int(time.time()) > session["expires_at"]:
         raise TransferError("transfer link expired; create a new one from the menu")
     if not _hmac.compare_digest(_token_hash(token), session["token_hash"]):
         session["failed_attempts"] = session.get("failed_attempts", 0) + 1
@@ -1130,6 +1136,9 @@ def check_session(layout: Layout, token: str, recipient: str | None = None) -> d
         if not bound:
             session["bound_recipient"] = recipient
             session["state"] = "bound"
+            session["expires_at"] = max(
+                int(session["expires_at"]),
+                int(time.time()) + BOUND_SESSION_TTL)
             save_session(layout, session)
     return session
 
@@ -1660,7 +1669,59 @@ def _daemon_path(path: str) -> str:
     return path
 
 
-def caddy_route(layout: Layout, *, add: bool) -> None:
+def _daemon_code_sha() -> str:
+    """Hash of the transfer code THIS process is running.
+
+    A stale daemon left by an earlier session answers /status from the
+    new session file, so state/epoch alone cannot tell it apart from a
+    fresh daemon; its code hash can.  create-link refuses to hand out
+    a command served by code other than its own."""
+    try:
+        return _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _daemon_status_ok(payload: dict, *, expected_epoch=None,
+                      expected_sha: str = "") -> tuple[bool, str]:
+    if expected_epoch is not None and payload.get("epoch") != expected_epoch:
+        return False, (f"daemon serves epoch {payload.get('epoch')}, "
+                       f"expected {expected_epoch} (stale daemon?)")
+    if expected_sha and payload.get("daemon_sha") != expected_sha:
+        return False, ("stale transfer daemon from an earlier version "
+                       "is still running")
+    return True, ""
+
+
+def _caddy_validate_reload(layout: Layout, site: Path, original: str,
+                           runner=None) -> None:
+    """Validate + reload, restoring the previous site on any failure.
+
+    Writing the route and then failing validate/reload used to leave
+    the broken/unloaded config on disk: the running Caddy answered
+    /t/* with 404 and the next Caddy restart could fail outright."""
+    if str(layout.prefix) != "/" and runner is None:
+        return  # test prefix: never touch the host Caddy
+    runner = runner or run
+    try:
+        runner(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"])
+        runner(["systemctl", "reload", "caddy"])
+    except Exception as exc:
+        site.write_text(original)
+        try:
+            runner(["caddy", "validate", "--config",
+                    "/etc/caddy/Caddyfile"], check=False)
+            runner(["systemctl", "reload", "caddy"], check=False)
+        except Exception:
+            pass
+        raise TransferError(
+            f"Caddy validate/reload failed ({exc}); the previous "
+            "Caddy site was restored and no transfer command was "
+            "created. Fix Caddy (systemctl status caddy), then create "
+            "the link again") from exc
+
+
+def caddy_route(layout: Layout, *, add: bool, runner=None) -> None:
     """Add/remove the temporary transfer route in the managed Caddy site."""
     site = layout.p("etc/caddy/conf.d/moory.caddy")
     if not site.is_file():
@@ -1668,6 +1729,7 @@ def caddy_route(layout: Layout, *, add: bool) -> None:
             raise TransferError("Caddy site /etc/caddy/conf.d/moory.caddy not found")
         return
     text = site.read_text()
+    original = text
     has_route = ("handle_path /t/*" in text
                  or "handle_path /moory-transfer/*" in text)
     if add and "handle_path /t/*" not in text:
@@ -1686,18 +1748,19 @@ def caddy_route(layout: Layout, *, add: bool) -> None:
             raise TransferError("managed Caddy site has an unexpected shape; "
                                 "refusing to edit it")
         site.write_text(cleaned)
-    if str(layout.prefix) == "/":
-        run(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"])
-        # Never swallow a failed reload: the file would contain the
-        # route while the running Caddy still answers /t/* with the
-        # MCP app's 404, and the owner would get a broken command.
-        # Reload even when the route was already in the file, for
-        # the same reason (file state is not running state).
-        run(["systemctl", "reload", "caddy"])
+    # Never swallow a failed reload: the file would contain the
+    # route while the running Caddy still answers /t/* with the
+    # MCP app's 404, and the owner would get a broken command.
+    # Reload even when the route was already in the file, for
+    # the same reason (file state is not running state).  On failure
+    # the previous site file is restored (see helper).
+    _caddy_validate_reload(layout, site, original, runner=runner)
 
 
 def verify_transfer_route(layout: Layout, domain: str,
-                          https_port: int, timeout: float = 15.0) -> None:
+                          https_port: int, timeout: float = 15.0,
+                          expected_epoch=None,
+                          expected_sha: str = "") -> None:
     """Prove the printed command can work before printing it.
 
     Polls the daemon directly and then the public route through
@@ -1720,6 +1783,14 @@ def verify_transfer_route(layout: Layout, domain: str,
                     last = f"daemon status {resp.status}"
                     time.sleep(0.5)
                     continue
+                payload = json.loads(resp.read().decode() or "{}")
+            ok, reason = _daemon_status_ok(
+                payload, expected_epoch=expected_epoch,
+                expected_sha=expected_sha)
+            if not ok:
+                last = reason
+                time.sleep(0.5)
+                continue
         except Exception as exc:
             last = f"daemon: {type(exc).__name__}"
             time.sleep(0.5)
@@ -1781,6 +1852,36 @@ def probe_destination_port(ip: str, port: int, nonce: str,
     return nonce.encode() in data
 
 
+def _bootstrap_error_script(message: str) -> str:
+    """Clear owner-facing failure for an expired/used/invalid link.
+
+    The bootstrap command is `curl -fsSL ... | sudo bash`: an HTTP
+    error status makes curl hide the JSON body, so the owner only saw
+    "curl: (22) ... 403".  Returning a tiny shell script that prints
+    the real reason (and exits 1) is the only way the message reaches
+    the terminal through that pipe.  The message is static text from
+    check_session, never request input."""
+    clean = " ".join(str(message).replace("'", "").split())
+    return ("#!/usr/bin/env bash\n"
+            f"echo 'Moory transfer: {clean}' >&2\n"
+            "echo 'Create a new transfer link from the menu on the old "
+            "server, then run the new command on this server.' >&2\n"
+            "exit 1\n")
+
+
+def _cleanup_failed_link(layout: Layout) -> None:
+    """Best-effort undo when link creation fails after the session or
+    route was written, so no half-live link/route/daemon is left for
+    the owner to guess about.  The next create-link starts clean."""
+    layout.session_file.unlink(missing_ok=True)
+    try:
+        caddy_route(layout, add=False)
+    except Exception:
+        pass
+    if str(layout.prefix) == "/" and shutil.which("systemctl"):
+        run(["systemctl", "stop", "moory-transfer"], check=False)
+
+
 class TransferDaemon:
     """Loopback-only session server; Caddy terminates TLS in front."""
 
@@ -1822,12 +1923,21 @@ class TransferDaemon:
                                    "text/x-shellscript")
                     elif self.path == "/status":
                         session = load_session(daemon.layout)
-                        self._json(200, {k: session.get(k) for k in
-                                         ("state", "epoch", "expires_at")})
+                        payload = {k: session.get(k) for k in
+                                   ("state", "epoch", "expires_at")}
+                        payload["daemon_sha"] = _daemon_code_sha()
+                        self._json(200, payload)
                     else:
                         self._json(404, {"error": "not found"})
                 except TransferError as exc:
-                    self._json(403, {"error": str(exc)})
+                    if self.path == "/status":
+                        self._json(403, {"error": str(exc)})
+                    else:
+                        # Bootstrap fetch: explain in shell, see
+                        # _bootstrap_error_script (curl -f hides JSON).
+                        self._send(200,
+                                   _bootstrap_error_script(str(exc)).encode(),
+                                   "text/x-shellscript")
 
             def do_POST(self):
                 self.path = _daemon_path(self.path)
@@ -2880,6 +2990,43 @@ def finish_new(layout: Layout) -> dict:
                      "records): fix DNS, wait a minute, run finish "
                      "again; no ACME attempt is made before then.")}
 
+def _start_link_daemon(layout: Layout, info: dict) -> None:
+    """Route + daemon + live verification for a fresh session.
+
+    Raises (and the caller cleans up) instead of ever printing a
+    command that would 404, hit a stale daemon, or fail reload."""
+    caddy_route(layout, add=True)
+    # Daemon lives only for this session, detached from the
+    # menu. Stop any previous session's unit first: a stale
+    # moory-transfer unit makes systemd-run fail, and that
+    # failure used to be swallowed, leaving no daemon (or an
+    # old one) behind the route.
+    daemon_cmd = [sys.executable,
+                  "/usr/local/lib/moory/transfer.py", "serve"]
+    if shutil.which("systemd-run") and str(layout.prefix) == "/":
+        run(["systemctl", "stop", "moory-transfer"], check=False)
+        run(["systemctl", "reset-failed", "moory-transfer"],
+            check=False)
+        started = run(
+            ["systemd-run", "--unit=moory-transfer", "--collect",
+             "--quiet", *daemon_cmd], check=False)
+        if started.returncode != 0:
+            subprocess.Popen(daemon_cmd,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    else:
+        subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    # Only hand out the command once the route really
+    # answers; otherwise the new server just gets a 404.
+    verify_transfer_route(layout, info["domain"],
+                          info["https_port"],
+                          expected_epoch=info["epoch"],
+                          expected_sha=_daemon_code_sha())
+
+
 # ----------------------------------------------------------------- CLI --
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="moory transfer", description=__doc__)
@@ -2963,34 +3110,11 @@ def main(argv: list[str] | None = None) -> int:
             info = create_session(layout, allow_dirty=allow,
                                   include_lab=not args.no_lab,
                                   new_domain=args.new_domain)
-            caddy_route(layout, add=True)
-            # Daemon lives only for this session, detached from the
-            # menu. Stop any previous session's unit first: a stale
-            # moory-transfer unit makes systemd-run fail, and that
-            # failure used to be swallowed, leaving no daemon (or an
-            # old one) behind the route.
-            daemon_cmd = [sys.executable,
-                          "/usr/local/lib/moory/transfer.py", "serve"]
-            if shutil.which("systemd-run") and str(layout.prefix) == "/":
-                run(["systemctl", "stop", "moory-transfer"], check=False)
-                run(["systemctl", "reset-failed", "moory-transfer"],
-                    check=False)
-                started = run(
-                    ["systemd-run", "--unit=moory-transfer", "--collect",
-                     "--quiet", *daemon_cmd], check=False)
-                if started.returncode != 0:
-                    subprocess.Popen(daemon_cmd,
-                                     stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL,
-                                     start_new_session=True)
-            else:
-                subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-            # Only hand out the command once the route really
-            # answers; otherwise the new server just gets a 404.
-            verify_transfer_route(layout, info["domain"],
-                                  info["https_port"])
+            try:
+                _start_link_daemon(layout, info)
+            except Exception:
+                _cleanup_failed_link(layout)
+                raise
             print("\n" + _heading("Run on the NEW server "
                                   "(once, expires in 30 min):") + "\n")
             print("  " + _command(info["command"]) + "\n")
