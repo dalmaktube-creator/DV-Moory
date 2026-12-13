@@ -31,7 +31,9 @@ class LinkTests(unittest.TestCase):
             os.environ["PATH"] = f"{bindir}:{old}"
             self.addCleanup(os.environ.__setitem__, "PATH", old)
         self.old = tb.make_server(base / "old")
-        self.new = transfer.Layout(prefix=base / "new")
+        # skip_clone still verifies Git health, so the destination
+        # already holds the clone that flag says was done before.
+        self.new = tb.make_server(base / "new")
         site = self.old.p("etc/caddy/conf.d/moory.caddy")
         site.parent.mkdir(parents=True, exist_ok=True)
         site.write_text("https://moory.example.org:443 {\n"
