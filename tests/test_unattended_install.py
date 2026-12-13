@@ -423,11 +423,16 @@ class UnattendedInstall(unittest.TestCase):
             'MOORY_DOMAIN': 'skip',
         })
         result = box.run(['bash', str(source / 'scripts/install.sh'),
-                          '--unattended', '--config', str(answer)])
+                          '--unattended', '--config', str(answer)],
+                         env_extra={'MOORY_LOG_DIR': str(box.root / 'logs')})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((config_dir / 'github-auth.env').read_text(), auth)
+        # Quiet output: bars on the terminal, detail in the capped log.
+        self.assertIn('install complete', result.stdout)
+        logs = list((box.root / 'logs').glob('install-*.log'))
+        self.assertEqual(len(logs), 1)
         self.assertIn('Keeping existing GitHub authentication',
-                      result.stdout)
+                      logs[0].read_text())
 
     def test_configure_caddy_preserves_every_extra_key(self):
         box = Sandbox(self)
@@ -477,7 +482,8 @@ class BootstrapPin(unittest.TestCase):
         result = box.run(
             ['bash', str(bootstrap), '--ref', pin, '--unattended',
              '--config', '/root/answer.env'],
-            env_extra={'MOCK_HEAD': pin})
+            env_extra={'MOCK_HEAD': pin,
+                       'MOORY_LOG_DIR': str(box.root / 'logs')})
         self.assertEqual(result.returncode, 0, result.stderr)
         commands = box.commands()
         self.assertTrue(any(c[0] == 'git' and 'clone' in c
@@ -491,7 +497,11 @@ class BootstrapPin(unittest.TestCase):
         self.assertEqual(args, ['--unattended', '--config',
                                 '/root/answer.env'])
         self.assertEqual((box.root / 'installer-ref.txt').read_text(), pin)
-        self.assertIn(f'commit={pin}', result.stdout)
+        # Quiet output: bars on the terminal, pin detail in the log.
+        self.assertIn('download complete', result.stdout)
+        logs = list((box.root / 'logs').glob('install-*.log'))
+        self.assertEqual(len(logs), 1)
+        self.assertIn(f'commit={pin}', logs[0].read_text())
 
     def test_invalid_ref_rejected_before_clone(self):
         for ref in ('../evil', '-x', 'a..b', 'a//b'):
