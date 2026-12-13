@@ -141,7 +141,8 @@ class MenuUITests(unittest.TestCase):
         out = self.run_shell(
             f"\nTEST_JOBS_DIR={jobs}; header() {{ :; }}; "
             "recent_test_jobs\n")
-        self.assertIn('abc123', out)
+        self.assertIn('✔ passed', out)
+        self.assertNotIn('abc123', out)
         self.assertIn('dv-moory', out)
         self.assertNotIn('secret-output', out)
 
