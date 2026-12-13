@@ -109,6 +109,28 @@ class MenuUITests(unittest.TestCase):
         self.assertNotIn('CLI:', out)
         self.assertIn('No settings were changed', out)
 
+    def test_test_execution_output_is_human_not_json(self):
+        # Production output: short summary + next step, raw JSON only
+        # in the log (clig.dev/gh human-default pattern).
+        out = self.run_shell(
+            "\nTEST_EXEC_LOG=" + str(Path(self.tmp.name) / 'exec.log') + "; "
+            "printf '%s' '{\"ok\":true,\"checks\":{\"a\":true,\"b\":true}}' "
+            "| render_test_exec_json self-test; "
+            "printf '%s' '{\"enabled\":true,\"projects\":[\"dv-moory\",\"dv-lab\"],"
+            "\"caps\":{\"cpu_percent\":100,\"memory_mb\":1024,"
+            "\"timeout_seconds\":300,\"max_concurrent_jobs\":1}}' "
+            "| render_test_exec_json enable\n")
+        self.assertIn('Sandbox security check passed (2/2)', out)
+        self.assertIn('Status:   ON', out)
+        self.assertIn('Projects: dv-moory, dv-lab', out)
+        self.assertIn('1 CPU core', out)
+        self.assertNotIn('{', out)
+        self.assertNotIn('phase 2b', SOURCE)
+        toggle = SOURCE.split('test_execution_toggle() {', 1)[1] \
+            .split('\n}\n', 1)[0]
+        self.assertIn('Turn test execution on?', toggle)
+        self.assertNotIn('escape self-test', toggle)
+
     def test_recent_test_jobs_lists_without_output(self):
         jobs = Path(self.tmp.name) / 'jobs'
         jobs.mkdir()
