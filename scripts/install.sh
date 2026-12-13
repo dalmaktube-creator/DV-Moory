@@ -81,7 +81,10 @@ mq_fail() {
   if [[ -n $MQ_LOG && -r $MQ_LOG ]]; then
     local detail
     detail=$(grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
-      "$MQ_LOG" | tail -n 1 | cut -c1-300 || true)
+      "$MQ_LOG" | tail -n 1 || true)
+    # Show the END of a long error line: the cause sits at the tail,
+    # cutting from the start hid it.
+    if (( ${#detail} > 300 )); then detail="...${detail: -297}"; fi
     [[ -z $detail ]] || printf '%s\n' "$detail" >&2
     printf 'Full log: %s\n' "$MQ_LOG" >&2
   fi
@@ -397,10 +400,16 @@ import sys
 if sys.version_info < (3, 12):
     raise SystemExit("Moory requires Python 3.12 or newer")
 PY
-mq_bar Install 1 4 "preparing configuration"; mq_finish_line
+# No finish_line here: the next mq_run reuses this same bar line,
+# so the terminal shows one evolving Install bar, not duplicates.
+mq_bar Install 1 4 "preparing configuration"
 
 if ! id moory >/dev/null 2>&1; then
-  useradd --system --home-dir "$ROOT" --create-home --shell /usr/sbin/nologin moory
+  # useradd warns on stderr when the home dir already exists (e.g. a
+  # transferred /srv/moory); that warning used to break into the
+  # middle of the progress bar. It belongs in the log.
+  useradd --system --home-dir "$ROOT" --create-home --shell /usr/sbin/nologin moory \
+    >>"$MQ_LOG" 2>&1
 fi
 install -d -o root -g moory -m 750 /etc/moory
 PUBLIC_URL=
@@ -435,7 +444,7 @@ install_python_env() {
   python3 -m venv "$ROOT/venv" && "$ROOT/venv/bin/pip" install --upgrade pip && "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock"
 }
 mq_run Install 1 4 "installing Python dependencies" install_python_env
-mq_bar Install 2 4 "installing Moory files"; mq_finish_line
+mq_bar Install 2 4 "installing Moory files"
 # Stamp which dependency lock built this venv, so a later update can
 # safely reuse it when the lock is unchanged.
 printf '%s %s\n' "$(sha256sum "$SOURCE_DIR/requirements.lock" | cut -d' ' -f1)" \
