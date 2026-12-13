@@ -87,7 +87,8 @@ class MenuUITests(unittest.TestCase):
 
     def test_test_execution_toggle_uses_safe_enable_disable(self):
         # OFF + confirm -> existing enable flow (self-test/broker/health);
-        # ON + confirm -> disable flow; no confirmation -> no change.
+        # ON + choice 1 -> refresh/enable all; choice 2 -> disable;
+        # no confirmation -> no change.
         out = self.run_shell(
             "\ntest_execution_summary() { printf 'OFF|1|1024'; }; "
             "confirm() { return 0; }; ensure_layout() { :; }; header() { :; }; "
@@ -97,7 +98,14 @@ class MenuUITests(unittest.TestCase):
         self.assertIn('moory:execute', out)
         out = self.run_shell(
             "\ntest_execution_summary() { printf 'ON|1|1024'; }; "
-            "confirm() { return 0; }; ensure_layout() { :; }; header() { :; }; "
+            "ask() { printf '1'; }; ensure_layout() { :; }; header() { :; }; "
+            "test_execution_cli() { echo CLI:$1; }; "
+            "test_execution_toggle\n")
+        self.assertIn('CLI:enable', out)
+        self.assertIn('every Python project with tests', out)
+        out = self.run_shell(
+            "\ntest_execution_summary() { printf 'ON|1|1024'; }; "
+            "ask() { printf '2'; }; ensure_layout() { :; }; header() { :; }; "
             "test_execution_cli() { echo CLI:$1; }; "
             "test_execution_toggle\n")
         self.assertIn('CLI:disable', out)

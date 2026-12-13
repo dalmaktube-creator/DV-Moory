@@ -1,9 +1,14 @@
-"""Operator activation for sandboxed test execution (phase 2b, PR-2B4).
+"""Operator activation for sandboxed test execution.
 
-Installed root-owned beside the broker.  Enabling is deliberately
-narrow: only the allowlisted projects may receive the ``python-unit``
-profile, and only after a fresh passing escape self-test
-on the same server.  CPU/RAM allocation is the operator's menu choice
+Installed root-owned beside the broker.  Every registered Python
+project that carries tests may receive the ``python-unit`` profile
+(Android/non-Python projects are detected and skipped), and only
+after a fresh passing escape self-test on the same server.
+Provisioning (creating each project's own venv, with network) is a
+separate operator step from running tests (offline sandbox), the
+same lifecycle split devcontainers use; environments are reused
+while their dependency fingerprint is unchanged and rebuilt when it
+changes, the tox pattern.  CPU/RAM allocation is the operator's menu choice
 (default 1 core / 1024 MB, minimum 0.25 core / 256 MB, maximum the
 server capacity), stored in ``/etc/moory/test-resources.json`` beside
 the policy so it transfers with Moory's settings while the enabled
@@ -16,8 +21,12 @@ from __future__ import annotations
 
 import argparse
 import grp
+import hashlib
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,17 +45,26 @@ except ImportError:
         parse_memory_mb, python_unit_profile, server_capacity,
         validate_resources, validate_test_profiles)
 
-ALLOWED_PROJECTS = ("dv-moory", "dv-lab", "dv_bot")
-# Menu toggle enables these; dv_bot is explicit opt-in because it
-# needs its operator-provisioned venv first (see below).
-DEFAULT_PROJECTS = ("dv-moory", "dv-lab")
-# Per-project profile shape.  dv_bot has its own dependencies and a
-# large suite: dedicated venv under <root>/test-venvs/dv_bot and
-# explicit selectors only (no full discover on the single job slot).
-PROJECT_PROFILE_KWARGS = {
-    "dv_bot": {"venv": "dv_bot", "selectors_required": True},
-}
+# Projects whose dependencies already live in Moory's own venv keep
+# that shape; every other Python project gets a dedicated venv under
+# <root>/test-venvs/<id>, provisioned by the operator from the menu.
+LEGACY_SHARED_VENV_PROJECTS = ("dv-moory", "dv-lab")
+# Large suites run explicit selectors only, so one job cannot occupy
+# the single server slot with a full discover.
+SELECTORS_REQUIRED_TEST_COUNT = 40
 PROFILE_ID = "python-unit"
+FINGERPRINT_FILENAME = ".moory-venv-fingerprint"
+_REQUIREMENT_FILES = ("requirements.txt", "requirements-dev.txt",
+                      "dev-requirements.txt")
+_ANDROID_MARKERS = ("build.gradle", "build.gradle.kts",
+                    "settings.gradle", "settings.gradle.kts",
+                    "AndroidManifest.xml")
+# Plain PEP 508 specifiers only: no pip options, no shell characters.
+_SPECIFIER_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.-]*(\[[A-Za-z0-9_,.-]+\])?\s*"
+    r"((===|==|>=|<=|~=|!=|>|<)\s*[A-Za-z0-9_.!+*-]+"
+    r"(\s*,\s*(===|==|>=|<=|~=|!=|>|<)\s*[A-Za-z0-9_.!+*-]+)*)?"
+    r"(\s*;\s*[A-Za-z0-9_ .()=<>!~'\"-]+)?\Z")
 MARKER_MAX_AGE = timedelta(days=30)
 RESOURCES_FILENAME = "test-resources.json"
 SLICE_DROPIN = "/etc/systemd/system/moory-tests.slice.d/10-resources.conf"
@@ -245,7 +263,7 @@ def set_resources(registry_path: Path, policy_path: Path,
         raise ActivationError("project registry cannot be read")
     updated = []
     if isinstance(registry, dict):
-        for name in ALLOWED_PROJECTS:
+        for name in sorted(registry):
             config = registry.get(name)
             if not isinstance(config, dict) or not isinstance(
                     config.get("test_profiles"), dict) \
@@ -313,18 +331,279 @@ def check_escape_marker(marker_path: Path,
     return marker
 
 
+# --- automatic Python-project detection + venv provisioning -----------
+#
+# Patterns borrowed (no code copied): tox/nox give each project an
+# isolated environment and reuse it until its dependencies change;
+# uv shows a fast venv+install path when present (stdlib venv+pip is
+# the fallback, no new hard dependency); Bazel's declared-inputs rule
+# means only declared dependency files are installed, never whatever
+# happens to be on the system; devcontainers split provisioning
+# (operator, network allowed) from running (sandbox, offline).
+
+def venv_id_for(project: str) -> str:
+    """Identifier for a project's dedicated venv directory."""
+    ident = re.sub(r"[^a-z0-9_-]+", "-", project.lower()).strip("-_")
+    if not ident or not ident[0].isalpha():
+        ident = "p-" + ident
+    return ident[:32].rstrip("-_") or "project"
+
+
+def _project_path(root: Path, name: str, config: Any) -> Path:
+    raw = config.get("path") if isinstance(config, dict) else ""
+    if isinstance(raw, str) and raw:
+        return Path(raw)
+    return Path(root) / "repos" / name
+
+
+def _count_test_files(repo: Path) -> int:
+    count = 0
+    tests_dir = repo / "tests"
+    if tests_dir.is_dir() and not tests_dir.is_symlink():
+        for _path in tests_dir.rglob("test_*.py"):
+            count += 1
+            if count > 1000:
+                break
+    return count
+
+
+def dependency_specifiers(repo: Path) -> tuple[list[str], list[str]]:
+    """Declared dependencies only; returns (specifiers, warnings).
+
+    requirements*.txt lines and pyproject [project] dependencies are
+    read as data.  setup.py is never executed to learn dependencies.
+    """
+    specifiers: list[str] = []
+    warnings: list[str] = []
+    for filename in _REQUIREMENT_FILES:
+        path = repo / filename
+        if not path.is_file() or path.is_symlink():
+            continue
+        for line in path.read_text(encoding="utf-8",
+                                   errors="replace").splitlines():
+            item = line.split(" #", 1)[0].strip()
+            if not item or item.startswith("#"):
+                continue
+            if item.startswith("-"):
+                warnings.append(
+                    f"{filename}: option line ignored: {item[:60]}")
+                continue
+            specifiers.append(item)
+    pyproject = repo / "pyproject.toml"
+    if pyproject.is_file() and not pyproject.is_symlink():
+        try:
+            import tomllib
+            data = tomllib.loads(pyproject.read_text(
+                encoding="utf-8", errors="replace"))
+        except Exception as error:  # malformed pyproject: warn, not fatal
+            warnings.append(f"pyproject.toml unreadable: {error}")
+            data = {}
+        project = data.get("project") or {}
+        groups = [project.get("dependencies") or []]
+        optional = project.get("optional-dependencies") or {}
+        for key in ("test", "tests", "dev", "development"):
+            groups.append(optional.get(key) or [])
+        dep_groups = data.get("dependency-groups") or {}
+        for key in ("test", "tests", "dev", "development"):
+            groups.append(dep_groups.get(key) or [])
+        for group in groups:
+            if isinstance(group, list):
+                specifiers.extend(str(item).strip() for item in group
+                                  if isinstance(item, str) and item.strip())
+    if (repo / "setup.py").is_file() and not specifiers:
+        warnings.append("setup.py dependencies are not auto-installed; "
+                        "declare them in requirements.txt/pyproject.toml")
+    clean: list[str] = []
+    for item in specifiers:
+        if _SPECIFIER_RE.fullmatch(item):
+            if item not in clean:
+                clean.append(item)
+        else:
+            warnings.append(f"dependency ignored (not a plain "
+                            f"specifier): {item[:60]}")
+    return clean, warnings
+
+
+def detect_project(root: Path, name: str, config: Any) -> dict[str, Any]:
+    """Classify one registered project for test execution."""
+    repo = _project_path(root, name, config)
+    info: dict[str, Any] = {"project": name, "path": str(repo),
+                            "python_tests": False, "test_count": 0,
+                            "reason": "", "venv": "",
+                            "selectors_required": False,
+                            "dependencies": [], "warnings": []}
+    if not repo.is_dir():
+        info["reason"] = "repository clone not found on this server"
+        return info
+    info["test_count"] = _count_test_files(repo)
+    if info["test_count"] == 0:
+        android = any((repo / marker).exists()
+                      or (repo / "app" / marker).exists()
+                      for marker in _ANDROID_MARKERS)
+        info["reason"] = ("Android project: no Python tests"
+                          if android else "no Python tests found")
+        return info
+    info["python_tests"] = True
+    info["selectors_required"] = \
+        info["test_count"] > SELECTORS_REQUIRED_TEST_COUNT
+    if name not in LEGACY_SHARED_VENV_PROJECTS:
+        info["venv"] = venv_id_for(name)
+    deps, warnings = dependency_specifiers(repo)
+    info["dependencies"] = deps
+    info["warnings"] = warnings
+    return info
+
+
+def detect_projects(registry_path: Path) -> list[dict[str, Any]]:
+    registry = _read_json(registry_path, None)
+    if not isinstance(registry, dict):
+        raise ActivationError("project registry cannot be read")
+    root = Path(registry_path).parent.parent
+    return [detect_project(root, name, registry[name])
+            for name in sorted(registry)]
+
+
+def _venv_ready(root: Path, venv_id: str) -> bool:
+    if not venv_id:
+        return True
+    venv = Path(root) / "test-venvs" / venv_id
+    return (not venv.is_symlink()
+            and (venv / "pyvenv.cfg").is_file()
+            and (venv / "bin/python").exists())
+
+
+def _fingerprint(specifiers: list[str], creator: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(sys.version.encode())
+    digest.update(str(creator).encode())
+    for item in sorted(specifiers):
+        digest.update(item.encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _make_readable(tree: Path) -> None:
+    """Sandbox DynamicUser must read/traverse the venv (a+rX)."""
+    for dirpath, dirnames, filenames in os.walk(tree):
+        os.chmod(dirpath, 0o755)
+        for filename in filenames:
+            path = Path(dirpath) / filename
+            if path.is_symlink():
+                continue
+            mode = path.stat().st_mode
+            os.chmod(path, 0o755 if mode & 0o111 else 0o644)
+
+
+def provision_project(root: Path, info: dict[str, Any],
+                      runner: Any = None) -> dict[str, Any]:
+    """Create/refresh one project's dedicated venv (operator step).
+
+    Network is used only here, never in the sandbox.  Reused while
+    the dependency fingerprint is unchanged; rebuilt atomically
+    (temp directory, then rename) when it changes.
+    """
+    result = {"project": info["project"], "venv": info["venv"],
+              "status": "skipped", "detail": info.get("reason", "")}
+    if not info["python_tests"]:
+        return result
+    if not info["venv"]:
+        result.update(status="shared",
+                      detail="uses Moory's own environment")
+        return result
+    run = runner or (lambda cmd: subprocess.run(
+        cmd, capture_output=True, text=True, timeout=900))
+    venvs_dir = Path(root) / "test-venvs"
+    venvs_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(venvs_dir, 0o711)
+    target = venvs_dir / info["venv"]
+    creator = Path(root) / "venv/bin/python"
+    if not creator.exists():
+        creator = Path(sys.executable)
+    fingerprint = _fingerprint(info["dependencies"], creator)
+    marker = target / FINGERPRINT_FILENAME
+    if _venv_ready(root, info["venv"]) and marker.is_file() \
+            and marker.read_text(encoding="utf-8").strip() == fingerprint:
+        result.update(status="reused",
+                      detail="environment up to date")
+        return result
+    staging = venvs_dir / f".tmp-{info['venv']}-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    uv = shutil.which("uv")
+    try:
+        if uv:
+            created = run([uv, "venv", "--python", str(creator),
+                           str(staging)])
+        else:
+            created = run([str(creator), "-m", "venv", str(staging)])
+        if created.returncode != 0:
+            raise ActivationError(
+                f"venv creation failed: "
+                f"{(created.stderr or created.stdout or '')[-300:]}")
+        if info["dependencies"]:
+            if uv:
+                installed = run([uv, "pip", "install", "--python",
+                                 str(staging / "bin/python"),
+                                 *info["dependencies"]])
+            else:
+                installed = run([str(staging / "bin/python"), "-m",
+                                 "pip", "install", "--quiet",
+                                 *info["dependencies"]])
+            if installed.returncode != 0:
+                raise ActivationError(
+                    f"dependency install failed: "
+                    f"{(installed.stderr or installed.stdout or '')[-300:]}")
+        (staging / FINGERPRINT_FILENAME).write_text(
+            fingerprint + "\n", encoding="utf-8")
+        _make_readable(staging)
+        old = venvs_dir / f".old-{info['venv']}-{os.getpid()}"
+        if target.exists():
+            os.replace(target, old)
+        try:
+            os.replace(staging, target)
+        except OSError:
+            if old.exists() and not target.exists():
+                os.replace(old, target)
+            raise
+        if old.exists():
+            shutil.rmtree(old, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    result.update(status="created",
+                  detail=f"{len(info['dependencies'])} declared "
+                         f"dependencies installed")
+    return result
+
+
+def provision_projects(registry_path: Path,
+                       runner: Any = None) -> dict[str, Any]:
+    """Provision every detected Python project; report each outcome."""
+    root = Path(registry_path).parent.parent
+    outcomes = []
+    for info in detect_projects(registry_path):
+        try:
+            outcome = provision_project(root, info, runner=runner)
+        except Exception as error:  # one project must not block others
+            outcome = {"project": info["project"], "venv": info["venv"],
+                       "status": "failed", "detail": str(error)[:300]}
+        outcome["warnings"] = info["warnings"]
+        outcomes.append(outcome)
+    return {"provisioned": outcomes}
+
+
 def enable(registry_path: Path, policy_path: Path, marker_path: Path,
            projects: list[str] | None = None,
            now: datetime | None = None,
            resources_path: Path | None = None,
            capacity: dict[str, int] | None = None) -> dict[str, Any]:
-    """Enable python-unit for the allowed projects; returns a summary."""
-    projects = list(projects or DEFAULT_PROJECTS)
-    unknown = [name for name in projects if name not in ALLOWED_PROJECTS]
-    if unknown or not projects:
-        raise ActivationError(
-            f"only {', '.join(ALLOWED_PROJECTS)} may enable test "
-            f"execution (refused: {unknown or 'none'})")
+    """Enable python-unit for detected Python projects.
+
+    With no explicit list, every registered Python project with
+    tests whose environment is provisioned is enabled; the rest are
+    reported as skipped with the reason (Android, no tests, or venv
+    not provisioned yet -- menu option 11 provisions first).
+    """
     check_escape_marker(marker_path, now=now)
     resources_path = resources_path or default_resources_path(policy_path)
     allocation = read_resources(resources_path)
@@ -339,27 +618,58 @@ def enable(registry_path: Path, policy_path: Path, marker_path: Path,
     registry = _read_json(registry_path, None)
     if not isinstance(registry, dict):
         raise ActivationError("project registry cannot be read")
-    missing = [name for name in projects if name not in registry]
-    if missing:
-        raise ActivationError(f"projects not registered: {missing}")
     root = Path(registry_path).parent.parent
-    for name in projects:
-        venv_id = PROJECT_PROFILE_KWARGS.get(name, {}).get("venv")
-        if venv_id:
-            python = root / "test-venvs" / venv_id / "bin/python"
-            if not python.exists():
+    detected = {info["project"]: info
+                for info in detect_projects(registry_path)}
+    skipped: list[dict[str, str]] = []
+    if projects:
+        unknown = [name for name in projects if name not in registry]
+        if unknown:
+            raise ActivationError(f"projects not registered: {unknown}")
+        chosen = list(projects)
+        for name in chosen:
+            info = detected[name]
+            if not info["python_tests"]:
                 raise ActivationError(
-                    f"{name} needs its operator venv first: create "
-                    f"{root}/test-venvs/{venv_id} on the server with "
-                    f"the project's test dependencies, then enable "
-                    f"again (nothing was changed)")
-    for name in projects:
+                    f"{name} cannot enable test execution: "
+                    f"{info['reason']}")
+            if not _venv_ready(root, info["venv"]):
+                raise ActivationError(
+                    f"{name} needs its environment first: run menu "
+                    f"option 11 (it provisions "
+                    f"{root}/test-venvs/{info['venv']} itself), "
+                    "then enable again (nothing was changed)")
+    else:
+        chosen = []
+        for name in sorted(detected):
+            info = detected[name]
+            if not info["python_tests"]:
+                skipped.append({"project": name,
+                                "reason": info["reason"]})
+            elif not _venv_ready(root, info["venv"]):
+                skipped.append({
+                    "project": name,
+                    "reason": "environment not provisioned yet "
+                              "(menu option 11 provisions it)"})
+            else:
+                chosen.append(name)
+        if not chosen:
+            raise ActivationError(
+                "no Python project with tests is ready; run menu "
+                "option 11 so environments are provisioned first")
+    for name in chosen:
+        info = detected[name]
         config = dict(registry[name])
         profiles = dict(config.get("test_profiles") or {})
+        existing = profiles.get(PROFILE_ID) or {}
+        # Preserve an existing profile shape (legacy shared venv);
+        # new projects get their dedicated venv + selector policy.
+        venv = existing.get("venv", info["venv"])
+        selectors_required = existing.get(
+            "selectors_required", info["selectors_required"])
         profiles[PROFILE_ID] = python_unit_profile(
-            enabled=True, **allocation,
-            **PROJECT_PROFILE_KWARGS.get(name, {}))
-        # Validate the whole set before writing anything.
+            enabled=True, **allocation, venv=venv,
+            selectors_required=bool(selectors_required))
         validate_test_profiles(profiles)
         config["test_profiles"] = profiles
         registry[name] = config
@@ -370,11 +680,11 @@ def enable(registry_path: Path, policy_path: Path, marker_path: Path,
     policy.setdefault("root", "/srv/moory")
     _write_json_atomic(registry_path, registry)
     _write_json_atomic(policy_path, policy)
-    return {"enabled": True, "projects": projects, "profile": PROFILE_ID,
+    return {"enabled": True, "projects": chosen, "skipped": skipped,
+            "profile": PROFILE_ID,
             "caps": {**allocation,
                      "timeout_seconds": 300, "network": "none",
                      "max_concurrent_jobs": 1}}
-
 
 def disable(registry_path: Path, policy_path: Path,
             resources_path: Path | None = None) -> dict[str, Any]:
@@ -390,7 +700,7 @@ def disable(registry_path: Path, policy_path: Path,
     registry = _read_json(registry_path, {})
     changed = []
     if isinstance(registry, dict):
-        for name in ALLOWED_PROJECTS:
+        for name in sorted(registry):
             config = registry.get(name)
             if isinstance(config, dict) and isinstance(
                     config.get("test_profiles"), dict) \
@@ -433,15 +743,24 @@ def status(registry_path: Path, policy_path: Path,
         info = {"error": str(error)}
         caps = default_resources()
     projects = {}
-    for name in ALLOWED_PROJECTS:
-        config = registry.get(name) if isinstance(registry, dict) else None
-        profile = None
-        if isinstance(config, dict):
-            profile = (config.get("test_profiles") or {}).get(PROFILE_ID)
-        projects[name] = {
-            "registered": isinstance(config, dict),
-            "profile_enabled": bool(profile and profile.get("enabled")),
-        }
+    root = Path(registry_path).parent.parent
+    if isinstance(registry, dict):
+        for name in sorted(registry):
+            config = registry.get(name)
+            profile = None
+            if isinstance(config, dict):
+                profile = (config.get("test_profiles") or {}).get(
+                    PROFILE_ID)
+            detected = detect_project(root, name, config)
+            projects[name] = {
+                "registered": isinstance(config, dict),
+                "profile_enabled": bool(
+                    profile and profile.get("enabled")),
+                "python_tests": detected["python_tests"],
+                "test_count": detected["test_count"],
+                "venv_ready": _venv_ready(root, detected["venv"]),
+                "reason": detected["reason"],
+            }
     return {
         "policy_enabled": bool(isinstance(policy, dict)
                                and policy.get("enabled") is True),
@@ -470,7 +789,11 @@ def main(argv: list[str] | None = None) -> int:
                         default="/var/lib/moory-test-broker/escape-test.json")
     sub = parser.add_subparsers(dest="command", required=True)
     enable_parser = sub.add_parser("enable")
-    enable_parser.add_argument("--projects", default=",".join(DEFAULT_PROJECTS))
+    enable_parser.add_argument(
+        "--projects", default="",
+        help="comma list (default: every detected Python project)")
+    sub.add_parser("detect")
+    sub.add_parser("provision")
     sub.add_parser("disable")
     sub.add_parser("status")
     sub.add_parser("resources")
@@ -493,8 +816,18 @@ def main(argv: list[str] | None = None) -> int:
             result = enable(
                 registry_path, policy_path, Path(args.marker),
                 projects=[item.strip() for item in args.projects.split(",")
-                          if item.strip()],
+                          if item.strip()] or None,
                 resources_path=resources_path)
+        elif args.command == "detect":
+            result = {"detected": detect_projects(registry_path)}
+        elif args.command == "provision":
+            result = provision_projects(registry_path)
+            for item in result["provisioned"]:
+                print(f"  {item['project']}: {item['status']}"
+                      + (f" ({item['detail']})" if item["detail"] else ""))
+                for warning in item["warnings"]:
+                    print(f"    warning: {warning}")
+            return 0
         elif args.command == "disable":
             result = disable(registry_path, policy_path,
                              resources_path=resources_path)
