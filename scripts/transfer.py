@@ -1610,7 +1610,7 @@ mq_next_line() {
   # block: end this line only, no blank line between the bars.
   # The block keeps its blank line above and below.
   if (( MQ_TTY )) && [[ ${MQ_BAR_ACTIVE:-0} == 1 ]]; then
-    printf '\\n'
+    printf '\n'
   fi
   return 0
 }

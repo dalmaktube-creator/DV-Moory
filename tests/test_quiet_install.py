@@ -164,13 +164,13 @@ class NarrowTerminalBarTests(unittest.TestCase):
         )]
 
     def test_line_never_wraps_on_narrow_terminal(self):
-        for snippet, call in self.bars():
+        for index, (snippet, call) in enumerate(self.bars()):
             for width in (40, 45, 50, 60, 80):
                 visible = self.run_bar(snippet, call, width)
                 # Leading blank line + two-space indent included:
                 # the bar line itself must still fit width-1.
                 self.assertTrue(visible.startswith("\n  Install"),
-                                repr(visible))
+                                f"bar {index}: {visible!r}")
                 self.assertLessEqual(
                     len(visible.splitlines()[-1]), width - 1,
                     f"width={width}: {visible!r}")
@@ -208,7 +208,8 @@ class NarrowTerminalBarTests(unittest.TestCase):
             self.assertTrue(visible.startswith("Install"), repr(visible))
 
     def test_blank_line_after_bar_block(self):
-        for text in (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP):
+        for index, text in enumerate(
+                (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP)):
             snippet = _extract(text, "mq_term_width() {", "mq_fail() {")
             visible = self.run_bar(
                 snippet,
@@ -216,7 +217,7 @@ class NarrowTerminalBarTests(unittest.TestCase):
                 "mq_bar Install 5 5 'install complete'; mq_finish_line",
                 80)
             self.assertTrue(visible.startswith("\n  Install"),
-                            repr(visible))
+                            f"bar {index}: {visible!r}")
             self.assertTrue(visible.endswith("\n\n"), repr(visible))
         update = (ROOT / "scripts/update.sh").read_text(
             encoding="utf-8")
@@ -236,7 +237,8 @@ class NarrowTerminalBarTests(unittest.TestCase):
         # the Install bar printed its leading blank line too, leaving
         # a wide gap between the two bars. The block keeps one blank
         # line above and below, none between the bars.
-        for text in (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP):
+        for index, text in enumerate(
+                (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP)):
             snippet = _extract(text, "mq_term_width() {", "mq_fail() {")
             visible = self.run_bar(
                 snippet,
@@ -245,7 +247,7 @@ class NarrowTerminalBarTests(unittest.TestCase):
                 "mq_bar Install 0 5 'checking new code'; mq_finish_line",
                 80)
             self.assertTrue(visible.startswith("\n  Download"),
-                            repr(visible))
+                            f"bar {index}: {visible!r}")
             self.assertNotIn("\n\n", visible[:-1], repr(visible))
             self.assertTrue(visible.endswith("\n\n"), repr(visible))
             lines = visible.splitlines()
