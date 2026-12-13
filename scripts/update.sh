@@ -350,6 +350,19 @@ ensure_age_dependency() {
 run_step Install "$STEP_FILES" "$INSTALL_TOTAL" "installing Moory files" \
   ensure_age_dependency \
   || fail_update "Install failed: the age package could not be installed." $?
+# Self-repair repository ownership: transfers before the ownership
+# fix cloned projects as root, leaving $ROOT/repos root-owned so Git
+# refused to work as moory. An update repairs every entry that is not
+# already moory:moory (symlinks themselves, never their targets), so
+# the operator never has to chown by hand. Failure is loud and rolls
+# back like any other install step.
+repair_repo_ownership() {
+  install -d -o moory -g moory -m 750 "$ROOT/repos" || return 1
+  find "$ROOT/repos" \( ! -user moory -o ! -group moory \) \
+    -exec chown -h moory:moory {} +
+}
+repair_repo_ownership \
+  || fail_update "Install failed: repository ownership could not be repaired." $?
 # Generic app-module copy (phase 2b): ship every src/moory/*.py and
 # drop stale modules, so the updater can never leave a module behind.
 for stale in "$ROOT"/app/*.py; do
