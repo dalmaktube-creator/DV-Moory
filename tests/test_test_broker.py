@@ -269,7 +269,8 @@ class BrokerBehaviourTests(BrokerFixture):
         self.assertIn("OK", done["output"])
         unit, _props, argv = self.runner.calls[0]
         self.assertEqual(unit, f"moory-test-{job['job_id']}.service")
-        self.assertEqual(argv, ["/usr/bin/python3", "-m", "unittest", "-v",
+        self.assertEqual(argv, [str(self.root / "venv/bin/python"),
+                                "-m", "unittest", "-v",
                                 "tests.test_a"])
         self.assertFalse((self.policy.jobs_dir / job["job_id"]).exists())
         audit = (self.policy.state_dir / "audit.jsonl").read_text()
