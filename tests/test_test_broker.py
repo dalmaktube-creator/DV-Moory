@@ -106,6 +106,12 @@ class BrokerFixture(unittest.TestCase):
         self.fail(f"job {job_id} never finished: {self.broker.status(job_id)}")
 
     def run_self_test(self, runner, slice_exists=True, moory_user=True):
+        # Real-install venv python the self-test preflight requires.
+        venv_python = self.root / "venv/bin/python"
+        venv_python.parent.mkdir(parents=True, exist_ok=True)
+        if not venv_python.exists():
+            venv_python.write_text("#!/bin/sh\n")
+            venv_python.chmod(0o755)
         slice_file = self.root / "moory-tests.slice"
         if slice_exists:
             slice_file.write_text("[Slice]\n")
@@ -157,15 +163,38 @@ class SandboxPropertyTests(BrokerFixture):
                                        "SSH_AUTH_SOCK", "LD_PRELOAD"})
         self.assertEqual(python, "/usr/bin/python3")  # no venv in fixture
 
-    def test_venv_is_bound_readonly(self):
+    def test_venv_is_bound_readonly_at_real_path(self):
+        # Regression: the sandbox executed the invented path
+        # /opt/moory-venv/bin/python, which does not exist on the
+        # real server (venv is /srv/moory/venv), so the escape
+        # self-test always failed with "Failed to find executable".
         (self.root / "venv/bin").mkdir(parents=True)
         (self.root / "venv/bin/python").write_text("")
+        (self.root / "venv/bin/python").chmod(0o755)
         props, python = broker_mod.sandbox_properties(
             self.policy, tp.python_unit_profile(enabled=True),
             self.root / "snap")
-        self.assertEqual(python, "/opt/moory-venv/bin/python")
-        self.assertIn(f"BindReadOnlyPaths={self.root}/venv:/opt/moory-venv",
-                      props)
+        self.assertEqual(python, str(self.root / "venv/bin/python"))
+        self.assertIn(
+            f"BindReadOnlyPaths={self.root}/venv:{self.root}/venv",
+            props)
+        self.assertNotIn("/opt/moory-venv", "\n".join(props) + python)
+        source = (ROOT / "src/moory/test_broker.py").read_text()
+        self.assertNotIn('"/opt/moory-venv', source)
+
+    def test_venv_preflight_names_real_path_and_provisions_traversal(self):
+        problem = broker_mod.venv_preflight(self.policy)
+        self.assertIn(str(self.root / "venv/bin/python"), problem)
+        self.assertIn("does not exist", problem)
+        (self.root / "venv/bin").mkdir(parents=True)
+        (self.root / "venv/bin/python").write_text("")
+        (self.root / "venv/bin/python").chmod(0o755)
+        self.root.chmod(0o750)  # install root blocks DynamicUser
+        self.assertIn("not traversable",
+                      broker_mod.venv_preflight(self.policy))
+        self.assertEqual(
+            broker_mod.venv_preflight(self.policy, provision=True), "")
+        self.assertEqual(self.root.stat().st_mode & 0o777, 0o711)
 
     def test_operator_allocation_reaches_sandbox_properties(self):
         profile = tp.python_unit_profile(enabled=True, cpu_percent=150,
@@ -410,6 +439,24 @@ class BrokerBehaviourTests(BrokerFixture):
         self.assertEqual(calls, [])
         self.assertIn("'moory' user does not exist", report["error"])
 
+    def test_self_test_missing_venv_fails_closed_naming_real_path(self):
+        calls = []
+        slice_file = self.root / "moory-tests.slice"
+        slice_file.write_text("[Slice]\n")
+        with mock.patch.object(broker_mod, "systemd_preflight",
+                               lambda: ""), \
+                mock.patch.object(broker_mod, "SLICE_UNIT_PATH",
+                                  slice_file), \
+                mock.patch.object(broker_mod.pwd, "getpwnam",
+                                  lambda name: mock.Mock(pw_uid=1000)):
+            report = broker_mod.escape_self_test(
+                self.policy, runner=lambda *a: calls.append(a))
+        self.assertFalse(report["ok"])
+        self.assertEqual(calls, [])
+        self.assertIn(str(self.root / "venv/bin/python"),
+                      report["error"])
+        self.assertNotIn("/opt/moory-venv", report["error"])
+
 
 class InstallerTests(unittest.TestCase):
     def test_generic_copy_and_broker_install_rollback(self):
@@ -424,6 +471,12 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn("systemctl enable moory-test-broker", text)
             self.assertNotIn("systemctl enable --now moory-test-broker", text)
         self.assertIn('cp -a "$ROOT/app" "$BACKUP/app"', update)
+        # Traversal-only install root so the sandbox DynamicUser
+        # can execute the real $ROOT/venv/bin/python.
+        self.assertIn('install -d -o moory -g moory -m 711 "$ROOT"',
+                      install)
+        self.assertIn('install -d -o moory -g moory -m 711 "$ROOT"',
+                      update)
         self.assertIn('rm -f "$ROOT"/app/*.py', update)
         unit = (ROOT / "systemd/moory-test-broker.service").read_text()
         self.assertIn("User=root", unit)

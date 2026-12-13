@@ -421,6 +421,9 @@ run_step Install "$STEP_FILES" "$INSTALL_TOTAL" "installing Moory files" \
 # back like any other install step.
 repair_repo_ownership() {
   install -d -o moory -g moory -m 750 "$ROOT/repos" || return 1
+# Traversal-only root so the sandbox can execute the real
+# $ROOT/venv/bin/python (see install.sh); subdirs stay 750/700.
+install -d -o moory -g moory -m 711 "$ROOT" || return 1
   find "$ROOT/repos" \( ! -user moory -o ! -group moory \) \
     -exec chown -h moory:moory {} +
 }

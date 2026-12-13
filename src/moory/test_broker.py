@@ -205,6 +205,59 @@ def load_registry_profile(policy: Policy, project: str,
 
 # --- sandbox unit -----------------------------------------------------------
 
+def venv_python_path(policy: Policy) -> Path:
+    """Interpreter of the real install: <root>/venv/bin/python.
+
+    ``policy.root``/``policy.venv_path`` come from the root-owned
+    policy file written by the installer (e.g. /srv/moory), never
+    from the agent.  The sandbox must execute exactly this path:
+    an invented bind destination (/opt/moory-venv) does not exist
+    on the real server, so systemd reported "Failed to find
+    executable /opt/moory-venv/bin/python" and the escape self-test
+    could never pass.
+    """
+    return Path(policy.venv_path) / "bin/python"
+
+
+def venv_preflight(policy: Policy, *, provision: bool = False) -> str:
+    """Return '' when the real venv python can run in the sandbox.
+
+    Checks the actual install path (not an assumed one) and that
+    the DynamicUser can traverse to it: the install root is mode
+    750, which blocks traversal to <root>/venv/bin/python.  With
+    ``provision`` (root callers: broker, self-test) traversal-only
+    0o711 is applied to the root/venv/bin directories, like the
+    jobs/probe directories; contents keep their own modes and
+    secrets stay in 750/700 subdirectories.
+    """
+    python = venv_python_path(policy)
+    if not python.exists():
+        return (f"venv python {python} does not exist; repair the "
+                "install with the Moory update (menu option 5), "
+                "then retry")
+    if not os.access(python, os.X_OK):
+        return (f"{python} exists but is not executable; repair it "
+                "with the Moory update (menu option 5), then retry")
+    for directory in (Path(policy.root), Path(policy.venv_path),
+                      Path(policy.venv_path) / "bin"):
+        try:
+            mode = directory.stat().st_mode
+        except OSError as error:
+            return f"cannot stat {directory} for sandbox traversal: {error}"
+        if mode & 0o001:
+            continue
+        if not provision or directory.is_symlink():
+            return (f"{directory} is not traversable by the sandbox "
+                    f"user, so {python} cannot be executed; run the "
+                    "Moory update (menu option 5), then retry")
+        try:
+            os.chmod(directory, 0o711)
+        except OSError as error:
+            return (f"cannot provision traversal on {directory} "
+                    f"for the sandbox: {error}")
+    return ""
+
+
 def sandbox_properties(policy: Policy, profile: dict[str, Any],
                        snapshot: Path,
                        capacity: dict[str, int] | None = None,
@@ -218,8 +271,11 @@ def sandbox_properties(policy: Policy, profile: dict[str, Any],
     """
     root = policy.root
     venv = Path(policy.venv_path)
-    use_venv = (venv / "bin/python").exists() or (venv / "bin/python3").exists()
-    python = "/opt/moory-venv/bin/python" if use_venv else "/usr/bin/python3"
+    venv_python = venv_python_path(policy)
+    use_venv = os.access(venv_python, os.X_OK)
+    # Execute the real install path and bind the venv read-only at
+    # that same path; never invent a destination that may not exist.
+    python = str(venv_python) if use_venv else "/usr/bin/python3"
     pythonpath = [str(snapshot)] + [
         str(snapshot / entry) for entry in profile.get("pythonpath", [])
         if entry != "."]
@@ -301,7 +357,7 @@ def sandbox_properties(policy: Policy, profile: dict[str, Any],
         ]),
     ]
     if use_venv:
-        props.append(f"BindReadOnlyPaths={venv}:/opt/moory-venv")
+        props.append(f"BindReadOnlyPaths={venv}:{venv}")
     props.extend(f"Environment={key}={value}" for key, value in env.items())
     return props, python
 
@@ -725,6 +781,9 @@ class Broker:
                                   "test execution was disabled while queued")
             profile = load_registry_profile(self.policy, job.project,
                                             job.profile_id)
+            problem = venv_preflight(self.policy, provision=True)
+            if problem:
+                raise BrokerError("venv_unavailable", problem)
             properties, python = sandbox_properties(self.policy, profile,
                                                     snapshot)
             argv = expand_argv(profile, job.selectors, python)
@@ -867,11 +926,9 @@ def escape_self_test(policy: Policy, runner: Runner = systemd_runner) -> dict:
     except KeyError:
         return fail("the 'moory' user does not exist on this server; "
                     "update/reinstall Moory (menu option 5), then retry")
-    venv_python = Path(policy.venv_path) / "bin/python"
-    if venv_python.exists() and not os.access(venv_python, os.X_OK):
-        return fail(f"{venv_python} exists but is not executable; "
-                    "repair it with the Moory update (menu option 5), "
-                    "then retry")
+    problem = venv_preflight(policy, provision=True)
+    if problem:
+        return fail(problem)
     profile = python_unit_profile(enabled=True)
     probe_dir = policy.jobs_dir / f"selftest-{secrets.token_hex(8)}"
     snapshot = probe_dir / "snapshot"
