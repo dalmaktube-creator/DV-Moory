@@ -145,6 +145,16 @@ render_bar() {
   printf '%s %d%% (%d/%d) %s\n' "$label" "$pct" "$done_steps" "$total_steps" "$current"
 }
 
+next_bar_line() {
+  # Move to the next bar (Download -> Install) inside the same
+  # block: end this line only, no blank line between the bars.
+  # The block keeps its blank line above and below (finish_bar_line).
+  if (( UPDATE_TTY )) && [[ ${UPDATE_BAR_ACTIVE:-0} == 1 ]]; then
+    printf '\n' >&3
+  fi
+  return 0
+}
+
 finish_bar_line() {
   # End the bar line plus one blank line after the block.
   if (( UPDATE_TTY )) && [[ ${UPDATE_BAR_ACTIVE:-0} == 1 ]]; then
@@ -349,7 +359,7 @@ run_step Download 1 "$DOWNLOAD_TOTAL" "applying download" \
   git -C "$SOURCE" merge --ff-only origin/main \
   || fail_update "Download failed while applying the latest Moory." $?
 render_bar Download "$DOWNLOAD_TOTAL" "$DOWNLOAD_TOTAL" "download complete"
-finish_bar_line
+next_bar_line
 # Fast path: dependencies unchanged, keep the current venv and copy
 # only the new code. Otherwise the full path below rebuilds the venv.
 NEW_LOCK_HASH=$(deps_hash "$SOURCE/requirements.lock")
