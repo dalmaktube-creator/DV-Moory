@@ -219,6 +219,46 @@ def venv_python_path(policy: Policy) -> Path:
     return Path(policy.venv_path) / "bin/python"
 
 
+def _venv_sandbox_readable(venv: Path) -> bool:
+    """Sentinel check: can the DynamicUser read the venv at all?
+
+    A venv built by the root installer under a strict umask
+    (027/077) lands 640/750 root-owned throughout, so the sandbox
+    cannot read ``pyvenv.cfg`` or site-packages and every import of
+    an installed package fails.  The sentinels are the first things
+    the interpreter touches; when they lack other-read/traverse the
+    whole tree was built that way.
+    """
+    cfg = venv / "pyvenv.cfg"
+    if cfg.is_file() and not cfg.stat().st_mode & 0o004:
+        return False
+    lib = venv / "lib"
+    if lib.is_dir() and lib.stat().st_mode & 0o005 != 0o005:
+        return False
+    return True
+
+
+def _provision_venv_readable(venv: Path) -> None:
+    """Add other read/traverse to the venv tree (``chmod -R a+rX``).
+
+    The venv holds only public packages, never secrets, and the
+    sandbox bind is read-only; write bits are never added.  Symlinks
+    are not followed, so a link out of the venv (bin/python ->
+    /usr/bin) never chmods its target.
+    """
+    for dirpath, dirnames, filenames in os.walk(venv):
+        directory = Path(dirpath)
+        if not directory.is_symlink():
+            os.chmod(directory, directory.stat().st_mode | 0o005)
+        for name in filenames:
+            path = directory / name
+            if path.is_symlink():
+                continue
+            mode = path.stat().st_mode
+            os.chmod(path, mode | 0o004
+                     | (0o001 if mode & 0o111 else 0))
+
+
 def venv_preflight(policy: Policy, *, provision: bool = False) -> str:
     """Return '' when the real venv python can run in the sandbox.
 
@@ -255,6 +295,17 @@ def venv_preflight(policy: Policy, *, provision: bool = False) -> str:
         except OSError as error:
             return (f"cannot provision traversal on {directory} "
                     f"for the sandbox: {error}")
+    venv = Path(policy.venv_path)
+    if not _venv_sandbox_readable(venv):
+        if not provision:
+            return (f"venv {venv} is not readable by the sandbox "
+                    "user, so installed packages cannot be imported; "
+                    "run the Moory update (menu option 5), then retry")
+        try:
+            _provision_venv_readable(venv)
+        except OSError as error:
+            return (f"cannot provision sandbox readability on "
+                    f"{venv}: {error}")
     return ""
 
 
@@ -507,8 +558,15 @@ def copy_snapshot(source: Path, dest: Path) -> dict[str, int]:
                     os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT
                                       | os.O_EXCL, 0o444), "wb") as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
-            if info.st_mode & 0o111:
-                target.chmod(0o555)
+            # Explicit mode, never the creation mode: the broker
+            # unit runs with UMask=0077, which masks 0o444 down to
+            # 0o400 root-only, so the sandbox DynamicUser could not
+            # read the snapshot at all (PermissionError on the first
+            # test file).  The self-test probe chmodded its file
+            # explicitly, which is why activation passed while real
+            # jobs failed.  Read-only for everyone; execute only
+            # when the source was executable.
+            target.chmod(0o555 if info.st_mode & 0o111 else 0o444)
     for directory in sorted(copied_dirs, key=lambda p: len(p.parts),
                             reverse=True):
         directory.chmod(0o555)

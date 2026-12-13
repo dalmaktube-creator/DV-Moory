@@ -312,6 +312,74 @@ class BrokerBehaviourTests(BrokerFixture):
         self.assertEqual(self.wait_terminal(job["job_id"])["status"],
                          "passed")
 
+    def test_copy_snapshot_readable_under_strict_umask(self):
+        # Regression: the broker unit UMask=0077 masked the 0o444
+        # creation mode to 0o400 root-only, so the sandbox
+        # DynamicUser got PermissionError reading the first test
+        # file.  The self-test probe chmodded explicitly, so
+        # activation passed while real jobs failed.
+        source = self.root / "stage-src"
+        (source / "tests").mkdir(parents=True)
+        plain = source / "tests/test_a.py"
+        plain.write_text("import unittest\n")
+        plain.chmod(0o640)
+        tool = source / "run.sh"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o750)
+        dest = self.root / "snap-copy"
+        old_umask = os.umask(0o077)
+        try:
+            broker_mod.copy_snapshot(source, dest)
+        finally:
+            os.umask(old_umask)
+        try:
+            self.assertEqual(
+                (dest / "tests/test_a.py").stat().st_mode & 0o777,
+                0o444)
+            self.assertEqual(
+                (dest / "run.sh").stat().st_mode & 0o777, 0o555)
+            self.assertEqual(
+                (dest / "tests").stat().st_mode & 0o777, 0o555)
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o555)
+        finally:
+            broker_mod._rmtree_force(dest)
+
+    def test_venv_preflight_provisions_readable_tree(self):
+        # Regression: a venv built by root under umask 027 is
+        # 640/750 throughout; the sandbox could execute python but
+        # not read pyvenv.cfg/site-packages, so imports failed.
+        venv = self.root / "venv"
+        self.root.chmod(0o711)
+        venv.chmod(0o711)
+        (venv / "bin").chmod(0o711)
+        cfg = venv / "pyvenv.cfg"
+        cfg.write_text("home = /usr/bin\n")
+        cfg.chmod(0o640)
+        module = venv / "lib/python3.12/site-packages/pkg/mod.py"
+        module.parent.mkdir(parents=True)
+        module.write_text("x = 1\n")
+        for directory in (venv / "lib", venv / "lib/python3.12",
+                          venv / "lib/python3.12/site-packages",
+                          module.parent):
+            directory.chmod(0o750)
+        module.chmod(0o640)
+        outside = self.root / "outside-secret"
+        outside.write_text("secret\n")
+        outside.chmod(0o600)
+        (venv / "lib/link").symlink_to(outside)
+        self.assertIn("not readable",
+                      broker_mod.venv_preflight(self.policy))
+        self.assertEqual(
+            broker_mod.venv_preflight(self.policy, provision=True), "")
+        self.assertEqual(cfg.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(module.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(
+            (venv / "lib").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(
+            module.parent.stat().st_mode & 0o777, 0o755)
+        # Symlink targets outside the venv are never chmodded.
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o600)
+
     def test_fail_closed_disabled_and_unknown_and_disabled_profile(self):
         self.policy.enabled = False
         with self.assertRaises(broker_mod.BrokerError) as ctx:

@@ -501,7 +501,10 @@ install -d -o root -g moory -m 750 "$ROOT/config"
 install -d -o moory -g moory -m 700 "$ROOT/.ssh"
 
 install_python_env() {
-  python3 -m venv "$ROOT/venv" && "$ROOT/venv/bin/pip" install --upgrade pip && "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock"
+  # a+rX: the sandbox DynamicUser must read pyvenv.cfg and
+  # site-packages; a strict root umask would leave the venv
+  # 640/750 root-owned and every package import would fail.
+  python3 -m venv "$ROOT/venv" && "$ROOT/venv/bin/pip" install --upgrade pip && "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock" && chmod -R a+rX "$ROOT/venv"
 }
 mq_run Install 1 4 "installing Python dependencies" install_python_env
 mq_bar Install 2 4 "installing Moory files"
