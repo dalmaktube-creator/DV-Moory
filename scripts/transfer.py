@@ -1560,7 +1560,8 @@ mq_bar() {
     # stage label, percentage and step count always stay.
     local counts="($done_steps/$total_steps)"
     local budget=$(( $(mq_term_width) - 1 ))
-    local avail=$(( budget - 18 - ${#counts} ))
+    # +2 for the left indent so the whole line still fits.
+    local avail=$(( budget - 20 - ${#counts} ))
     if (( avail < 28 + ${#current} )); then
       bar_width=$(( avail * 2 / 5 ))
       if (( bar_width < 4 )); then bar_width=4; fi
@@ -1592,7 +1593,10 @@ mq_bar() {
     if (( done_steps >= total_steps )); then
       frame='✔'; status_colour='74;222;128'
     fi
-    printf '\r\033[K\033[38;2;%sm%-8s\033[0m \033[38;2;%sm%s\033[38;2;55;60;72m%s\033[0m %3d%% (%d/%d) \033[38;2;%sm%s %s\033[0m' \
+    # Blank line before the bar block, two-space left indent:
+    # the bar must not stick to the window edges.
+    if [[ ${MQ_BAR_ACTIVE:-0} != 1 ]]; then printf '\n'; MQ_BAR_ACTIVE=1; fi
+    printf '\r\033[K  \033[38;2;%sm%-8s\033[0m \033[38;2;%sm%s\033[38;2;55;60;72m%s\033[0m %3d%% (%d/%d) \033[38;2;%sm%s %s\033[0m' \
       "$colour" "$label" "$colour" "$filled_bar" "$empty_bar" \
       "$pct" "$done_steps" "$total_steps" "$status_colour" \
       "$frame" "$current"
@@ -1601,7 +1605,13 @@ mq_bar() {
       "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$current"
   fi
 }
-mq_finish_line() { (( MQ_TTY )) && printf '\n'; return 0; }
+mq_finish_line() {
+  # End the bar line plus one blank line after the block.
+  if (( MQ_TTY )) && [[ ${MQ_BAR_ACTIVE:-0} == 1 ]]; then
+    printf '\n\n'; MQ_BAR_ACTIVE=0
+  fi
+  return 0
+}
 mq_fail() {
   mq_finish_line
   printf '✘ %s failed.\n' "$1" >&2

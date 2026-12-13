@@ -167,8 +167,12 @@ class NarrowTerminalBarTests(unittest.TestCase):
         for snippet, call in self.bars():
             for width in (40, 45, 50, 60, 80):
                 visible = self.run_bar(snippet, call, width)
+                # Leading blank line + two-space indent included:
+                # the bar line itself must still fit width-1.
+                self.assertTrue(visible.startswith("\n  Install"),
+                                repr(visible))
                 self.assertLessEqual(
-                    len(visible), width - 1,
+                    len(visible.splitlines()[-1]), width - 1,
                     f"width={width}: {visible!r}")
                 self.assertIn("Install", visible)
                 self.assertIn("60%", visible)
@@ -200,6 +204,32 @@ class NarrowTerminalBarTests(unittest.TestCase):
                 40)
             self.assertIn("health check (attempt 6)", visible)
             self.assertNotIn("\x1b", visible)
+            # Pipe output stays plain: no indent/blank padding.
+            self.assertTrue(visible.startswith("Install"), repr(visible))
+
+    def test_blank_line_after_bar_block(self):
+        for text in (BOOTSTRAP_INSTALL, INSTALL, BOOTSTRAP):
+            snippet = _extract(text, "mq_term_width() {", "mq_fail() {")
+            visible = self.run_bar(
+                snippet,
+                "MQ_TTY=1; MQ_SPINNER='|/-\\\\'; MQ_SPIN=0; "
+                "mq_bar Install 5 5 'install complete'; mq_finish_line",
+                80)
+            self.assertTrue(visible.startswith("\n  Install"),
+                            repr(visible))
+            self.assertTrue(visible.endswith("\n\n"), repr(visible))
+        update = (ROOT / "scripts/update.sh").read_text(
+            encoding="utf-8")
+        snippet = _extract(update, "bar_term_width() {",
+                           "close_update_log() {")
+        visible = self.run_bar(
+            snippet,
+            "exec 3>&1; UPDATE_TTY=1; SPINNER_FRAMES='|/-\\\\'; "
+            "SPINNER_INDEX=0; render_bar Install 5 5 "
+            "'install complete' >/dev/null; finish_bar_line",
+            80)
+        self.assertTrue(visible.startswith("\n  Install"), repr(visible))
+        self.assertTrue(visible.endswith("\n\n"), repr(visible))
 
     def test_width_read_from_terminal_not_assumed(self):
         update = (ROOT / "scripts/update.sh").read_text(
