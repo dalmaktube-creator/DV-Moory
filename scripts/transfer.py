@@ -2244,6 +2244,7 @@ def resume_activation(layout: Layout) -> dict:
         raise TransferError(f"saved transfer manifest is unreadable: {exc}")
     repair_and_verify_repos(layout)
     activate_with_retry(layout, manifest)
+    maybe_complete_certificate(layout)
     return {"state": "active", "epoch": manifest.get("epoch"),
             "manifest": manifest}
 
@@ -2345,7 +2346,8 @@ def receive(layout: Layout, server: str, token: str, *,
     result["new_ip"] = new_ip
     print(dns_instructions(manifest, new_ip=new_ip))
     if wait_dns:
-        result["public_live"] = wait_for_public(layout, manifest)
+        result["public_live"] = wait_for_public(layout, manifest,
+                                                new_ip=new_ip)
     return result
 
 # ------------------------------------------- freeze / fence / cutover --
@@ -2446,29 +2448,243 @@ def rollback_old(layout: Layout, *, force: bool = False) -> dict:
     return {"state": "active", "epoch": int(state.get("epoch", 0)) + 1}
 
 
+
+# ------------------------------------------------- certificate deferral --
+# Regression (real transfer): Caddy started ACME issuance at cutover,
+# while DNS still pointed at the old server.  Every validation failed,
+# Let's Encrypt's failed-auth limit (5/hour/hostname) was burned, and
+# the real certificate then took ~10 minutes after the DNS change.
+# Fix: at cutover Caddy serves an internal placeholder certificate
+# (MOORY_CADDY_DEFER_CERT=1, no ACME attempts at all); only when DNS
+# verifiably points at THIS server is configure-caddy re-run without
+# the flag, so issuance starts once, after DNS, and succeeds fast.
+# A per-minute systemd timer (plus the attended wait loop and
+# `transfer finish`) drives that step, so closing the terminal does
+# not strand the placeholder.
+CERT_WATCH_DAYS = 7
+
+
+def resolve_domain_ips(domain: str, resolver=None) -> set[str]:
+    """All A/AAAA addresses DNS currently returns for domain."""
+    if resolver is not None:
+        return set(resolver(domain))
+    import socket
+    try:
+        infos = socket.getaddrinfo(domain, 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return set()
+    return {info[4][0] for info in infos}
+
+
+def dns_status(domain: str, new_ip: str, resolved: set[str]) -> dict:
+    """Pure DNS-vs-this-server classification for cert decisions.
+
+    here: every resolved address is this server -> safe to request.
+    mixed: this server plus other addresses (stale AAAA/A) -> ACME
+    validation could still hit the old server; do not attempt yet.
+    elsewhere/unknown: do not attempt (that is what burned the
+    rate limit)."""
+    resolved = set(resolved or set())
+    if not new_ip or not resolved:
+        state = "unknown"
+    elif resolved == {new_ip}:
+        state = "here"
+    elif new_ip in resolved:
+        state = "mixed"
+    else:
+        state = "elsewhere"
+    return {"domain": domain, "state": state, "new_ip": new_ip,
+            "resolved": sorted(resolved)}
+
+
+def cert_watch_units() -> dict[str, str]:
+    """systemd service+timer that completes the deferred certificate."""
+    return {
+        "moory-transfer-cert.service":
+            "[Unit]\n"
+            "Description=Moory transfer: request certificate after DNS\n"
+            "After=network-online.target caddy.service\n\n"
+            "[Service]\nType=oneshot\n"
+            "ExecStart=/usr/bin/python3 "
+            "/usr/local/lib/moory/transfer.py cert-watch\n",
+        "moory-transfer-cert.timer":
+            "[Unit]\n"
+            "Description=Moory transfer certificate watch (per minute)\n\n"
+            "[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\n"
+            "Unit=moory-transfer-cert.service\n\n"
+            "[Install]\nWantedBy=timers.target\n",
+    }
+
+
+def install_cert_watch(layout: Layout) -> bool:
+    """Install+enable the cert-watch timer.  False (caller falls back
+    to immediate issuance, the old behaviour) if systemd refuses --
+    a timer problem must never fail activation after the freeze."""
+    if str(layout.prefix) != "/":
+        return True
+    try:
+        unit_dir = layout.p("etc/systemd/system")
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        for name, text in cert_watch_units().items():
+            (unit_dir / name).write_text(text)
+        run(["systemctl", "daemon-reload"], timeout=60)
+        run(["systemctl", "enable", "--now",
+             "moory-transfer-cert.timer"], timeout=60)
+    except (OSError, TransferError):
+        return False
+    return True
+
+
+def _disable_cert_watch(layout: Layout) -> None:
+    if str(layout.prefix) == "/":
+        run(["systemctl", "disable", "--now",
+             "moory-transfer-cert.timer"], check=False, timeout=60)
+
+
+def maybe_complete_certificate(layout: Layout, *, new_ip: str = "",
+                               resolver=None, runner=None,
+                               print_fn=print, now: int | None = None) -> dict:
+    """Request the real certificate iff DNS points at this server.
+
+    Safe to call every minute (timer), from the attended DNS wait and
+    from `transfer finish`: no ACME attempt is made while DNS points
+    elsewhere, is mixed, or cannot be verified.  Returns a status
+    dict; the pending record lives in the transfer state."""
+    if str(layout.prefix) != "/" and resolver is None \
+            and runner is None and not new_ip:
+        return {"state": "skipped-test-layout"}  # no real DNS/cert here
+    state = layout.transfer_state()
+    pending = state.get("cert_pending") or {}
+    if not pending.get("domain"):
+        return {"state": "not-pending"}
+    now = int(time.time()) if now is None else now
+    new_ip = new_ip or detect_public_ip(layout)
+    runner = runner or (lambda cmd: run(cmd, check=False,
+                                        timeout=300).returncode)
+    # One completer at a time (timer vs attended wait vs finish).
+    lock_path = layout.p("run/lock/moory-transfer-cert.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(lock_path, "w")
+    try:
+        import fcntl
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"state": "locked"}
+        status = dns_status(pending["domain"], new_ip,
+                            resolve_domain_ips(pending["domain"],
+                                               resolver))
+        result = {"state": status["state"], "dns": status,
+                  "certificate": "pending"}
+        if status["state"] == "mixed":
+            print_fn(f"Certificate NOT requested yet: DNS for "
+                     f"{pending['domain']} points to this server AND "
+                     f"to {', '.join(status['resolved'])}. Remove/fix "
+                     "the other A/AAAA records so only "
+                     f"{new_ip} remains; then issuance starts "
+                     "automatically.")
+            return result
+        if status["state"] != "here":
+            print_fn(f"Certificate waiting: DNS for "
+                     f"{pending['domain']} does not point here yet "
+                     f"(now: {', '.join(status['resolved']) or 'unknown'}; "
+                     f"this server: {new_ip or 'unknown'}). No ACME "
+                     "attempts are made before DNS moves, so no "
+                     "rate limit is burned.")
+            if now - int(pending.get("since", now)) > \
+                    CERT_WATCH_DAYS * 86400:
+                _disable_cert_watch(layout)
+                result["state"] = "expired"
+                print_fn("Certificate watch stopped after "
+                         f"{CERT_WATCH_DAYS} days. After changing DNS "
+                         "run: sudo moory transfer finish")
+            return result
+        if not pending.get("main_done"):
+            print_fn(f"DNS for {pending['domain']} points here; "
+                     "requesting the real certificate now...")
+            rc = runner(["/usr/local/bin/moory-configure-caddy",
+                         pending["domain"],
+                         str(pending.get("port", 8787)),
+                         str(pending.get("https_port", 443))])
+            if rc != 0:
+                print_fn("Certificate setup did not finish; it will "
+                         "be retried automatically. Check: "
+                         "journalctl -u caddy -n 50")
+                result["state"] = "retry"
+                return result
+            pending["main_done"] = True
+            state["cert_pending"] = pending
+            layout.write_transfer_state(state)
+        lab_domain = pending.get("lab_domain", "")
+        if lab_domain and not pending.get("lab_done"):
+            lab_status = dns_status(
+                lab_domain, new_ip,
+                resolve_domain_ips(lab_domain, resolver))
+            if lab_status["state"] != "here":
+                print_fn(f"Lab certificate waiting: DNS for "
+                         f"{lab_domain} does not point here yet; "
+                         "no ACME attempt made for it.")
+                result["state"] = "lab-waiting"
+                return result
+            rc = runner(["/opt/moory/scripts/configure-lab-caddy.sh",
+                         lab_domain])
+            if rc != 0:
+                result["state"] = "retry"
+                return result
+            pending["lab_done"] = True
+        state.pop("cert_pending", None)
+        state["cert_done"] = True
+        state["cert_done_at"] = now
+        layout.write_transfer_state(state)
+        _disable_cert_watch(layout)
+        print_fn("Certificate requested; Caddy obtains it now that "
+                 "DNS points here. Next: sudo moory transfer finish")
+        return {"state": "done", "dns": status, "certificate": "done"}
+    finally:
+        lock_fh.close()
+
+
 def activate_new(layout: Layout, manifest: dict) -> None:
     """Cutover on the new server: service + Caddy (fresh certificate
     after DNS) + fetch timer.  Called only after the final bundle."""
+    domain = manifest.get("new_domain") or manifest.get("domain", "")
+    lab = manifest.get("lab") or {}
+    cert_pending = {}
+    if domain:
+        cert_pending = {
+            "domain": domain, "port": manifest.get("port", 8787),
+            "https_port": manifest.get("https_port", 443),
+            "lab_domain": lab.get("domain", "") if lab.get("enabled")
+            else "",
+            "since": int(time.time()),
+        }
     if str(layout.prefix) != "/":
         layout.write_transfer_state({
             "epoch": manifest["epoch"], "state": "active",
-            "domain": manifest.get("new_domain") or manifest.get("domain", ""),
+            "domain": domain,
             "source_commit": manifest["source_commit"],
             "activated_at": int(time.time()),
             "fetch_timer_enabled": manifest.get("fetch_timer_enabled", False),
             "lab": manifest.get("lab", {"enabled": False}),
+            "cert_pending": cert_pending,
         })
         return
     _systemctl(layout, "unmask", "moory.service")
     _systemctl(layout, "enable", "--now", "moory.service")
-    domain = manifest.get("new_domain") or manifest.get("domain", "")
+    # Defer ACME until DNS points here (placeholder cert meanwhile);
+    # only fall back to immediate issuance if the watch timer cannot
+    # be installed, so activation never depends on it.
+    defer_cert = bool(domain) and install_cert_watch(layout)
     if domain:
+        env = dict(os.environ)
+        if defer_cert:
+            env["MOORY_CADDY_DEFER_CERT"] = "1"
         run(["/usr/local/bin/moory-configure-caddy", domain,
              str(manifest.get("port", 8787)),
-             str(manifest.get("https_port", 443))], timeout=300)
+             str(manifest.get("https_port", 443))],
+            timeout=300, env=env)
     if manifest.get("fetch_timer_enabled"):
         _systemctl(layout, "enable", "--now", "moory-fetch.timer")
-    lab = manifest.get("lab") or {}
     if lab.get("enabled") and lab.get("domain"):
         # Preserve transferred lab tokens/queue; fresh install would
         # rotate them and break worker/API connections.
@@ -2480,14 +2696,20 @@ def activate_new(layout: Layout, manifest: dict) -> None:
         if proc.returncode != 0:
             raise TransferError("lab activation failed: "
                                 + _error_tail(proc.stderr, 300))
-        run(["/opt/moory/scripts/configure-lab-caddy.sh", lab["domain"]],
-            check=False, timeout=300)
+        if not defer_cert:
+            # Deferred: lab site + its certificate are added by the
+            # cert watch once lab DNS points here (same rate-limit
+            # reason as the main domain).
+            run(["/opt/moory/scripts/configure-lab-caddy.sh",
+                 lab["domain"]], check=False, timeout=300)
     layout.write_transfer_state({
         "epoch": manifest["epoch"], "state": "active", "domain": domain,
         "source_commit": manifest["source_commit"],
         "activated_at": int(time.time()),
         "fetch_timer_enabled": manifest.get("fetch_timer_enabled", False),
         "lab": manifest.get("lab", {"enabled": False}),
+        "cert_pending": cert_pending if defer_cert else {},
+        "cert_done": not defer_cert,
     })
 
 
@@ -2511,7 +2733,10 @@ def dns_instructions(manifest: dict, new_ip: str = "") -> str:
     if lab.get("enabled") and lab.get("domain"):
         lines.append(f"  Also point {lab['domain']} to this server (lab).")
     lines += [
-        "  Caddy will obtain a fresh certificate automatically.",
+        "  Certificate: NOT requested yet (that would burn the",
+        "  Let's Encrypt rate limit while DNS points at the old",
+        "  server). As soon as DNS points here, Moory requests it",
+        "  automatically -- even if you close this terminal.",
         "  The old server is frozen/fenced and answers 503, so no",
         "  traffic can reach stale state while DNS propagates.",
         "  Keep the old server untouched for 7 days (rollback window).",
@@ -2522,32 +2747,81 @@ def dns_instructions(manifest: dict, new_ip: str = "") -> str:
 
 
 def wait_for_public(layout: Layout, manifest: dict, *,
-                    timeout: int = 1800, interval: int = 20) -> bool:
-    """Poll the public OAuth metadata endpoint; success means DNS now
-    reaches this server (the old one only answers 503)."""
+                    timeout: int = 1800, interval: int = 20,
+                    new_ip: str = "", resolver=None, completer=None,
+                    opener=None, sleep=time.sleep,
+                    print_fn=print) -> bool:
+    """Poll until the public endpoint answers on THIS server.
+
+    Shows the exact phase (DNS elsewhere / mixed / here, certificate
+    pending / requested / live) and triggers certificate completion
+    the moment DNS points here, instead of Caddy burning failed ACME
+    validations against the old server.  Success means DNS reaches
+    this server with a real certificate (the old one only answers
+    503, the placeholder cert does not verify)."""
     domain = manifest.get("new_domain") or manifest.get("domain", "")
     if not domain or str(layout.prefix) != "/":
         return False
     port = manifest.get("https_port", 443)
     authority = domain if port == 443 else f"{domain}:{port}"
     url = f"https://{authority}/.well-known/oauth-protected-resource"
+    new_ip = new_ip or detect_public_ip(layout)
+    completer = completer or maybe_complete_certificate
+    opener = opener or _urlreq.urlopen
     deadline = time.time() + timeout
-    print(f"Waiting for DNS + certificate ({url}) ...")
+    last_phase = ""
+    print_fn(f"Waiting for DNS + certificate ({url}) ...")
+    print_fn(f"Next step is yours: point {domain} to {new_ip}. "
+             "Certificate status: pending (not requested before DNS).")
     while time.time() < deadline:
-        try:
-            with _urlreq.urlopen(url, timeout=10) as resp:
-                if resp.status == 200:
-                    print("Public endpoint is live on the new server.")
-                    return True
-        except Exception:
-            pass
-        time.sleep(interval)
-    print("DNS not live yet. Later run: sudo moory transfer finish")
+        status = dns_status(domain, new_ip,
+                            resolve_domain_ips(domain, resolver))
+        phase = status["state"]
+        if phase != last_phase:
+            if phase == "elsewhere":
+                print_fn(f"DNS still points to "
+                         f"{', '.join(status['resolved'])}; certificate "
+                         "not requested yet (no rate limit burned). "
+                         f"Change DNS to {new_ip}.")
+            elif phase == "mixed":
+                print_fn(f"DNS points here AND to "
+                         f"{', '.join(status['resolved'])}; remove the "
+                         "other A/AAAA records so only "
+                         f"{new_ip} remains. Certificate not requested "
+                         "until then.")
+            elif phase == "here":
+                print_fn("DNS points to this server; requesting the "
+                         "certificate now...")
+            else:
+                print_fn("DNS not resolvable yet; certificate pending. "
+                         f"Point {domain} to {new_ip}.")
+            last_phase = phase
+        if phase == "here":
+            completer(layout, new_ip=new_ip, resolver=resolver,
+                      print_fn=print_fn)
+            try:
+                with opener(url, timeout=10) as resp:
+                    if resp.status == 200:
+                        print_fn("Certificate live; public endpoint "
+                                 "answers on the new server. Next: "
+                                 "sudo moory transfer finish")
+                        return True
+            except Exception:
+                pass
+        sleep(interval)
+    print_fn("DNS/certificate not live yet. The certificate watch "
+             "keeps checking every minute for "
+             f"{CERT_WATCH_DAYS} days even if you close this "
+             "terminal. After DNS lands, run: "
+             "sudo moory transfer finish")
     return False
 
 
 def finish_new(layout: Layout) -> dict:
     """Proof checklist on the new server before deleting the old one."""
+    # If DNS has landed since cutover, request the real certificate
+    # now (no-op while DNS points elsewhere).
+    maybe_complete_certificate(layout)
     state = layout.transfer_state()
     checks: dict[str, bool] = {}
     checks["state_active"] = state.get("state") in ("active", "finished")
@@ -2563,10 +2837,17 @@ def finish_new(layout: Layout) -> dict:
     checks["oauth_state"] = layout.p("srv/moory/state/oauth.json").is_file()
     domain = state.get("domain", "")
     checks["domain"] = bool(domain)
+    checks["certificate"] = str(layout.prefix) != "/" or not (
+        state.get("cert_pending") or {}).get("domain")
     if str(layout.prefix) == "/" and domain:
+        https_port = int(layout.install_env().get(
+            "MOORY_HTTPS_PORT") or 443)
+        authority = domain if https_port == 443 else \
+            f"{domain}:{https_port}"
         try:
             with _urlreq.urlopen(
-                    f"https://{domain}/.well-known/oauth-protected-resource",
+                    f"https://{authority}"
+                    "/.well-known/oauth-protected-resource",
                     timeout=15) as resp:
                 checks["public_metadata"] = resp.status == 200
         except Exception:
@@ -2593,7 +2874,11 @@ def finish_new(layout: Layout) -> dict:
             "next": ("Verify Muse connects with the same token and passkey "
                      "login works, then delete the old server and rotate "
                      "the GitHub credential." if ok else
-                     "Fix the failing checks; keep the old server fenced.")}
+                     "Fix the failing checks; keep the old server "
+                     "fenced. If certificate is false, DNS does not "
+                     "point here yet (or still has other A/AAAA "
+                     "records): fix DNS, wait a minute, run finish "
+                     "again; no ACME attempt is made before then.")}
 
 # ----------------------------------------------------------------- CLI --
 def main(argv: list[str] | None = None) -> int:
@@ -2618,6 +2903,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="run the loopback transfer daemon (session)")
     sub.add_parser("status", help="show transfer session/state")
     sub.add_parser("finish", help="proof checklist on the new server")
+    sub.add_parser("cert-watch",
+                   help="request deferred certificate once DNS lands")
     sub.add_parser("resume-activation",
                    help="finish an interrupted activation (new server)")
     rb = sub.add_parser("rollback", help="unfence the old server")
@@ -2726,6 +3013,11 @@ def main(argv: list[str] | None = None) -> int:
                               "session": (load_session(layout)
                                           if layout.session_file.is_file()
                                           else None)}, indent=2, default=str))
+        elif args.command == "cert-watch":
+            out = maybe_complete_certificate(layout)
+            print(json.dumps({"state": out["state"],
+                              "certificate": out.get("certificate")},
+                             indent=2))
         elif args.command == "finish":
             print(json.dumps(finish_new(layout), indent=2))
         elif args.command == "resume-activation":

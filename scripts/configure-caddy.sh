@@ -123,8 +123,17 @@ ExecStart=
 ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
 EOF
 # HTTP-01 on TCP 80 keeps certificate issuance/renewal independent of TCP 443.
+# MOORY_CADDY_DEFER_CERT=1 (transfer cutover, DNS still pointing at the
+# old server): serve a local internal placeholder certificate and do
+# NOT start ACME issuance yet -- every failed validation before DNS
+# moves burns Let's Encrypt's failed-auth rate limit and then delays
+# the real certificate after DNS. Moory re-runs this script without
+# the flag as soon as DNS points here, which requests the real cert.
+DEFER_CERT=${MOORY_CADDY_DEFER_CERT:-0}
 TLS_OPTIONS=
-if [[ $HTTPS_PORT != 443 ]]; then
+if [[ $DEFER_CERT == 1 ]]; then
+  TLS_OPTIONS='    tls internal'
+elif [[ $HTTPS_PORT != 443 ]]; then
   TLS_OPTIONS='    tls {
         issuer acme {
             disable_tlsalpn_challenge
@@ -157,7 +166,9 @@ if ! grep -Fqx "$IMPORT_LINE" /etc/caddy/Caddyfile; then
   printf '\n%s\n' "$IMPORT_LINE" >> /etc/caddy/Caddyfile
 fi
 
-if ! getent ahosts "$DOMAIN" >/dev/null 2>&1; then
+if [[ $DEFER_CERT == 1 ]]; then
+  printf 'Certificate deferred until DNS points to this server (no ACME attempts before then).\n'
+elif ! getent ahosts "$DOMAIN" >/dev/null 2>&1; then
   printf '\033[38;5;220m⚠ DNS does not resolve yet. Point the domain to this server, then retry.\033[0m\n'
 fi
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
@@ -183,5 +194,9 @@ rm -rf "$BACKUP_DIR"
 AUTHORITY=$DOMAIN
 [[ $HTTPS_PORT == 443 ]] || AUTHORITY="${DOMAIN}:${HTTPS_PORT}"
 printf '\033[38;5;82m✔ Secure endpoint configured: https://%s/mcp\033[0m\n' "$AUTHORITY"
-printf 'Caddy will automatically request and renew the SSL certificate. TCP 80 must remain reachable for HTTP-01.\n'
+if [[ $DEFER_CERT == 1 ]]; then
+  printf 'Placeholder certificate active; the real certificate will be requested automatically once DNS points here.\n'
+else
+  printf 'Caddy will automatically request and renew the SSL certificate. TCP 80 must remain reachable for HTTP-01.\n'
+fi
 printf 'Allow TCP %s in your provider firewall. UDP is not required by MCP.\n' "$HTTPS_PORT"
