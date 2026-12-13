@@ -1605,6 +1605,7 @@ MOORY_TRANSFER_TOKEN={token} python3 - https://{authority} {session["https_port"
 {DEST_PREFLIGHT_PY}MOORY_PREFLIGHT_EOF
 download_packages() {{
   apt-get update && apt-get install -y git curl ca-certificates age python3 iproute2
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1
 }}
 mq_run Download 1 4 "installing system packages" download_packages
 fetch_source() {{
@@ -2366,6 +2367,14 @@ def receive(layout: Layout, server: str, token: str, *,
     """New-server side, staged phase: bundle -> trial decrypt -> install
     pinned -> clones -> loopback health.  The old server is still the
     live primary throughout; nothing here is reachable from outside."""
+    # Both binaries, before /hello consumes/binds the link: age alone
+    # missing used to surface only at trial decryption.
+    for binary in ("age", "age-keygen"):
+        if not shutil.which(binary):
+            raise TransferError(
+                f"{binary} is not installed on this server "
+                "(apt-get install -y age); the transfer link was "
+                "not used, fix it and run the same command again")
     identity = layout.p("etc/moory/transfer-age.key")
     recipient = age_keygen(identity)
     # Continue the bootstrap's single Download bar when it handed
@@ -3084,6 +3093,10 @@ def main(argv: list[str] | None = None) -> int:
                               ("epoch", "kind", "source_commit", "domain")}, indent=2))
             print(f"OK: {len(manifest['files'])} files, checksums verified")
         elif args.command == "create-link":
+            # age first, before TTL/dirty questions: if it cannot be
+            # installed, stop clearly before the owner answers anything
+            # and before any command exists.
+            ensure_age(layout)
             allow = args.allow_dirty
             # DNS order is managed here, not left to the operator:
             # check TTL first, guide in English, and only then create

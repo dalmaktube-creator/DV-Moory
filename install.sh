@@ -160,6 +160,7 @@ export DEBIAN_FRONTEND=noninteractive
 mq_init_log install
 download_packages() {
   apt-get update && apt-get install -y git ca-certificates age
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1
 }
 mq_run Download 0 2 "installing system packages" download_packages
 fetch_source() {
