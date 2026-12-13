@@ -2869,7 +2869,9 @@ def dns_instructions(manifest: dict, new_ip: str = "") -> str:
         "  ONE MANUAL STEP LEFT: change DNS",
         f"  Point A (and AAAA, if present) for {domain}",
         (f"  to this new server's IP: {new_ip}" if new_ip else
-         "  to THIS new server's IP address."),
+         "  to THIS new server's public IP address (Moory could not "
+         "detect it automatically;\n  find it with: "
+         "curl -4 https://api4.ipify.org)."),
     ]
     if manifest.get("new_domain"):
         lines += [
@@ -2918,7 +2920,8 @@ def wait_for_public(layout: Layout, manifest: dict, *,
     deadline = time.time() + timeout
     last_phase = ""
     print_fn(f"Waiting for DNS + certificate ({url}) ...")
-    print_fn(f"Next step is yours: point {domain} to {new_ip}. "
+    print_fn(f"Next step is yours: point {domain} to "
+             f"{new_ip or 'this server (find its IP: curl -4 https://api4.ipify.org)'}. "
              "Certificate status: pending (not requested before DNS).")
     while time.time() < deadline:
         status = dns_status(domain, new_ip,
@@ -3064,6 +3067,74 @@ def _start_link_daemon(layout: Layout, info: dict) -> None:
                           expected_sha=_daemon_code_sha())
 
 
+def transfer_status(layout: Layout, *, now: int | None = None) -> dict:
+    """Owner-readable transfer state + the ONE next step.
+
+    Status used to dump raw JSON (token hash, pins, epochs) with no
+    indication of what to do next; every state now says exactly who
+    acts next: the owner (only DNS / run the command / create a new
+    link) or Moory itself (wait)."""
+    now = int(time.time()) if now is None else now
+    state = layout.transfer_state()
+    session = {}
+    if layout.session_file.is_file():
+        try:
+            session = json.loads(layout.session_file.read_text())
+        except ValueError:
+            session = {}
+    server_state = state.get("state", "")
+    session_state = session.get("state", "")
+    domain = state.get("domain") or session.get("domain", "")
+    expires_at = int(session.get("expires_at") or 0)
+    minutes_left = max(0, (expires_at - now + 59) // 60) if expires_at else 0
+    if server_state == "fenced":
+        until = int(state.get("rollback_until") or 0)
+        when = (time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
+                if until else "7 days after the transfer")
+        summary = "Old server: frozen/fenced (transfer already used)."
+        nxt = (f"Nothing to do here. On the NEW server only DNS + "
+               f"finish remain. Rollback window until {when} "
+               "(menu: Roll back, only if the new server took no writes).")
+    elif session_state in ("bound", "staged-sent"):
+        summary = "Transfer in progress: new server is staging/verifying."
+        nxt = ("Wait for the new server to finish. If it was "
+               "interrupted, run the same command there again. "
+               "Do not change DNS yet.")
+    elif session_state == "awaiting" and expires_at > now:
+        summary = (f"Link created, waiting for the new server "
+                   f"(expires in {minutes_left} min).")
+        nxt = ("Run the printed command on the NEW server now. If you "
+               "lost it, create a new link (the old one stops working). "
+               "Do not change DNS yet.")
+    elif session_state == "awaiting":
+        summary = "Link expired (it was not used in time)."
+        nxt = "Create a new link from the menu, then run its command."
+    elif server_state in ("active", "finished") and \
+            (state.get("cert_pending") or {}).get("domain"):
+        summary = "New server active; certificate waiting for DNS."
+        nxt = (f"ONE step is yours: point {domain} (A, and AAAA if "
+               "present) to THIS server. The certificate is then "
+               "requested automatically; afterwards run: "
+               "sudo moory transfer finish")
+    elif server_state == "finished":
+        summary = "Transfer finished and verified on this server."
+        nxt = ("Verify Muse connects with the same token, keep the "
+               "old server untouched for 7 days, then delete it.")
+    elif server_state == "active":
+        summary = "This server is active."
+        nxt = "Run: sudo moory transfer finish (proof checklist)."
+    elif server_state == "staging":
+        summary = "Staged on this server; old server is still primary."
+        nxt = "Re-run the transfer command here to continue to cutover."
+    else:
+        summary = "No transfer in progress on this server."
+        nxt = "To move Moory, choose Create link in the transfer menu."
+    return {"state": server_state or "none",
+            "session_state": session_state or "none",
+            "domain": domain, "expires_in_minutes": minutes_left,
+            "summary": summary, "next": nxt}
+
+
 # ----------------------------------------------------------------- CLI --
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="moory transfer", description=__doc__)
@@ -3085,7 +3156,10 @@ def main(argv: list[str] | None = None) -> int:
     link.add_argument("--accept-high-ttl", action="store_true",
                       help="consciously proceed despite a high DNS TTL")
     sub.add_parser("serve", help="run the loopback transfer daemon (session)")
-    sub.add_parser("status", help="show transfer session/state")
+    status_cmd = sub.add_parser("status",
+                                help="show transfer state + next step")
+    status_cmd.add_argument("--json", action="store_true",
+                            help="machine-readable status (no secrets)")
     sub.add_parser("finish", help="proof checklist on the new server")
     sub.add_parser("cert-watch",
                    help="request deferred certificate once DNS lands")
@@ -3156,8 +3230,10 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 _cleanup_failed_link(layout)
                 raise
+            expiry = time.strftime("%H:%M",
+                                   time.localtime(info["expires_at"]))
             print("\n" + _heading("Run on the NEW server "
-                                  "(once, expires in 30 min):") + "\n")
+                                  f"(once, expires at {expiry}):") + "\n")
             print("  " + _command(info["command"]) + "\n")
             if info.get("ip_pinned"):
                 print(_ok(f"✓ Direct to source IP {info['source_ip']}, "
@@ -3174,17 +3250,29 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "serve":
             TransferDaemon(layout).serve()
         elif args.command == "status":
-            print(json.dumps({"state": layout.transfer_state(),
-                              "session": (load_session(layout)
-                                          if layout.session_file.is_file()
-                                          else None)}, indent=2, default=str))
+            status = transfer_status(layout)
+            if args.json:
+                print(json.dumps(status, indent=2))
+            else:
+                print(_heading("Transfer status"))
+                print("  " + status["summary"])
+                print(_info("Next: " + status["next"]))
         elif args.command == "cert-watch":
             out = maybe_complete_certificate(layout)
             print(json.dumps({"state": out["state"],
                               "certificate": out.get("certificate")},
                              indent=2))
         elif args.command == "finish":
-            print(json.dumps(finish_new(layout), indent=2))
+            out = finish_new(layout)
+            print(_heading("Transfer finish checklist"))
+            for name, passed in out["checks"].items():
+                print(("  ✓ " if passed else "  ✘ ") + name)
+            for warning in out["warnings"]:
+                print(_warn("  ⚠ " + warning))
+            print(_ok("✓ Transfer verified.") if out["ok"] else
+                  _warn("✘ Not finished yet."))
+            print(_info("Next: " + out["next"]))
+            return 0 if out["ok"] else 1
         elif args.command == "resume-activation":
             out = resume_activation(layout)
             print(json.dumps({k: out[k] for k in ("state", "epoch")},
