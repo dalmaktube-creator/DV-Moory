@@ -111,7 +111,10 @@ class Sandbox:
             (self.root / path).mkdir(parents=True, exist_ok=True)
         (self.root / 'commands.jsonl').touch()
         (self.root / 'os-release').write_text('ID=ubuntu\nVERSION_ID=24.04\n')
-        for name in ('apt-get', 'systemctl', 'id', 'useradd', 'chown',
+        # age/age-keygen: the installer now verifies both binaries
+        # after apt, so the sandbox provides them as apt would.
+        for name in ('apt-get', 'age', 'age-keygen', 'systemctl', 'id',
+                     'useradd', 'chown',
                      'install', 'python3', 'ss', 'caddy', 'getent', 'ufw',
                      'curl', 'runuser', 'git'):
             path = self.root / 'bin' / name

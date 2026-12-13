@@ -269,5 +269,45 @@ class FinalAuditRouteTests(unittest.TestCase):
         text = self.old.p("etc/caddy/conf.d/moory.caddy").read_text()
         self.assertNotIn("handle_path /t/*", text)
 
+
+
+class FinalAuditAgeTests(unittest.TestCase):
+    """Final transfer audit, category 2: age guaranteed everywhere."""
+
+    def test_age_checked_before_link_questions_and_command(self):
+        source = Path(transfer.__file__).read_text(encoding="utf-8")
+        create_link = source[source.index('args.command == "create-link"'):]
+        self.assertLess(create_link.index("ensure_age(layout)"),
+                        create_link.index("ttl_gate("))
+        self.assertLess(create_link.index("ensure_age(layout)"),
+                        create_link.index("create_session("))
+        # Install failure message already promises no command exists.
+        self.assertIn("No command was created", source)
+
+    def test_bootstrap_and_installers_verify_both_binaries(self):
+        root = Path(transfer.__file__).resolve().parent.parent
+        for rel in ("install.sh", "scripts/install.sh",
+                    "scripts/update.sh"):
+            text = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("command -v age", text, rel)
+            self.assertIn("command -v age-keygen", text, rel)
+        session = {"source_commit": "a" * 40, "domain": "moory.example.org",
+                   "https_port": 443}
+        script = transfer.bootstrap_script(session, "tok")
+        self.assertIn("command -v age-keygen", script)
+        # Verified inside download_packages, before fetch/receive.
+        self.assertLess(script.index("command -v age-keygen"),
+                        script.index("transfer.py receive"))
+
+    def test_receive_refuses_before_hello_without_age(self):
+        import unittest.mock as mock
+        layout = transfer.Layout(prefix="/nonexistent-moory-test")
+        with mock.patch.object(transfer.shutil, "which",
+                               return_value=None):
+            with self.assertRaisesRegex(transfer.TransferError,
+                                        "link was not used"):
+                transfer.receive(layout, "https://moory.example.org",
+                                 "tok")
+
 if __name__ == "__main__":
     unittest.main()
