@@ -130,9 +130,13 @@ close_update_log() {
 # Last meaningful log line, shown as the main error on failure.
 last_log_error() {
   [[ -n $UPDATE_LOG && -r $UPDATE_LOG ]] || return 0
-  grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
+  local detail
+  detail=$(grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
     "$UPDATE_LOG" | grep -Ev '^Update failed:|^Restoring ' \
-    | tail -n 1 | cut -c1-300 || true
+    | tail -n 1 || true)
+  # Tail of a long error line, not its head: the cause is at the end.
+  if (( ${#detail} > 300 )); then detail="...${detail: -297}"; fi
+  printf '%s' "$detail"
 }
 
 

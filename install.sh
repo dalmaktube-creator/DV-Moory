@@ -78,7 +78,10 @@ mq_fail() {
   if [[ -n $MQ_LOG && -r $MQ_LOG ]]; then
     local detail
     detail=$(grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
-      "$MQ_LOG" | tail -n 1 | cut -c1-300 || true)
+      "$MQ_LOG" | tail -n 1 || true)
+    # Show the END of a long error line: the cause sits at the tail,
+    # cutting from the start hid it.
+    if (( ${#detail} > 300 )); then detail="...${detail: -297}"; fi
     [[ -z $detail ]] || printf '%s\n' "$detail" >&2
     printf 'Full log: %s\n' "$MQ_LOG" >&2
   fi

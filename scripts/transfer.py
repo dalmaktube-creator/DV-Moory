@@ -1508,7 +1508,10 @@ mq_fail() {
   if [[ -n $MQ_LOG && -r $MQ_LOG ]]; then
     local detail
     detail=$(grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
-      "$MQ_LOG" | tail -n 1 | cut -c1-300 || true)
+      "$MQ_LOG" | tail -n 1 || true)
+    # Show the END of a long error line: the cause sits at the tail,
+    # cutting from the start hid it.
+    if (( ${#detail} > 300 )); then detail="...${detail: -297}"; fi
     [[ -z $detail ]] || printf '%s\n' "$detail" >&2
     printf 'Full log: %s\n' "$MQ_LOG" >&2
   fi
@@ -1565,14 +1568,14 @@ export DEBIAN_FRONTEND=noninteractive
 {BOOTSTRAP_PROGRESS_SH}mq_init_log transfer
 if ! command -v python3 >/dev/null 2>&1; then
   install_python() {{ apt-get update && apt-get install -y python3; }}
-  mq_run Download 0 3 "preparing checks" install_python
+  mq_run Download 0 4 "preparing checks" install_python
 fi
 MOORY_TRANSFER_TOKEN={token} python3 - https://{authority} {session["https_port"]} <<'MOORY_PREFLIGHT_EOF'
 {DEST_PREFLIGHT_PY}MOORY_PREFLIGHT_EOF
 download_packages() {{
   apt-get update && apt-get install -y git curl ca-certificates age python3
 }}
-mq_run Download 1 3 "installing system packages" download_packages
+mq_run Download 1 4 "installing system packages" download_packages
 fetch_source() {{
 REPO_URL=https://github.com/dalmaktube-creator/DV-Moory.git
 if [[ -d /opt/moory/.git ]]; then
@@ -1586,8 +1589,10 @@ else
   git -C /opt/moory checkout --detach {commit}
 fi
 }}
-mq_run Download 2 3 "downloading Moory source" fetch_source
-mq_bar Download 3 3 "download complete"; mq_finish_line
+mq_run Download 2 4 "downloading Moory source" fetch_source
+# No completion bar here: the receiver continues this
+# same Download bar (3/4 bundle, 4/4 complete), so the terminal
+# shows one Download bar for the whole transfer, not two.
 [[ $(git -C /opt/moory rev-parse HEAD) == {commit} ]] || {{ echo "Pinned commit checkout failed" >&2; exit 1; }}
 exec python3 /opt/moory/scripts/transfer.py receive \\
   --server https://{authority} --token {token}{receive_extra}
@@ -1946,7 +1951,7 @@ def _post(server: str, path: str, obj: dict, timeout: int = 900,
         if resp.status != 200:
             raise TransferError(
                 f"old server refused {path}: "
-                f"{data.decode(errors='replace')[:400]}")
+                f"{_error_tail(data)}")
         return data
     req = _urlreq.Request(server.rstrip("/") + TRANSFER_ROUTE + path,
                           data=json.dumps(obj).encode(),
@@ -1956,7 +1961,7 @@ def _post(server: str, path: str, obj: dict, timeout: int = 900,
         with _urlreq.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except _urlreq.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:400]
+        detail = _error_tail(exc.read())
         raise TransferError(f"old server refused {path}: {detail}") from exc
 
 
@@ -2155,7 +2160,12 @@ def receive(layout: Layout, server: str, token: str, *,
     live primary throughout; nothing here is reachable from outside."""
     identity = layout.p("etc/moory/transfer-age.key")
     recipient = age_keygen(identity)
-    _bar("Download", 0, 2, "downloading encrypted bundle")
+    # Continue the bootstrap's single Download bar when it handed
+    # over to us (it exports the log path); a standalone receive
+    # starts its own 0/2 bar.
+    continued = bool(os.environ.get("MOORY_INSTALL_LOG"))
+    _bar("Download", 3 if continued else 0, 4 if continued else 2,
+         "downloading encrypted bundle")
     ciphertext = _post(server, "/hello",
                        {"token": token, "recipient": recipient},
                        source_ip=source_ip, cert_pin=cert_pin)
@@ -2166,7 +2176,8 @@ def receive(layout: Layout, server: str, token: str, *,
     # Trial decryption + checksum verification BEFORE anything is applied
     # and long before the old server freezes.
     manifest, payload = verify_bundle(identity, bundle_path)
-    _bar("Download", 2, 2, "download complete")
+    _bar("Download", 4 if continued else 2, 4 if continued else 2,
+         "download complete")
     print(f"✓ Bundle verified: epoch {manifest['epoch']}, "
           f"{len(payload)} files, pinned commit {manifest['source_commit'][:8]}")
     apply_bundle(layout, manifest, payload, state="staging")
