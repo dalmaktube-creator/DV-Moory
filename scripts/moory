@@ -51,7 +51,7 @@ line() {
 }
 header() {
   clear 2>/dev/null || true
-  printf "${C_BOLD}${C_CYAN}${C_CYAN}MOORY${C_RESET}  ${C_DIM}/  CONTROL CENTER${C_RESET}\n"
+  printf "${C_BOLD}${C_CYAN}MOORY${C_RESET}  ${C_DIM}/  CONTROL CENTER${C_RESET}\n"
 }
 footer() { line; }
 ok() { printf "${C_GREEN}✔ %s${C_RESET}\n" "$*"; }
