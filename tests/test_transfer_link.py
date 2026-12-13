@@ -309,5 +309,72 @@ class FinalAuditAgeTests(unittest.TestCase):
                 transfer.receive(layout, "https://moory.example.org",
                                  "tok")
 
+
+
+class FinalAuditOwnerMessageTests(unittest.TestCase):
+    """Final audit, category 4: no manual/wait/guess step remains."""
+
+    def setUp(self):
+        LinkTests.setUp(self)
+
+    def test_status_says_next_step_for_each_state(self):
+        st = transfer.transfer_status(self.old)
+        self.assertIn("Create link", st["next"])
+        transfer.create_session(self.old)
+        st = transfer.transfer_status(self.old)
+        self.assertIn("NEW server", st["next"])
+        self.assertIn("Do not change DNS", st["next"])
+        self.assertGreater(st["expires_in_minutes"], 0)
+        session = transfer.load_session(self.old)
+        session["expires_at"] = 1
+        transfer.save_session(self.old, session)
+        st = transfer.transfer_status(self.old)
+        self.assertIn("expired", st["summary"])
+        self.assertIn("Create a new link", st["next"])
+        session["state"] = "staged-sent"
+        session["expires_at"] = 9999999999
+        transfer.save_session(self.old, session)
+        st = transfer.transfer_status(self.old)
+        self.assertIn("Wait", st["next"])
+        # No secrets in status output.
+        self.assertNotIn("token_hash", json.dumps(st))
+
+    def test_status_fenced_and_cert_pending(self):
+        self.old.write_transfer_state(
+            {"state": "fenced", "epoch": 2, "domain": "moory.example.org",
+             "rollback_until": 9999999999})
+        st = transfer.transfer_status(self.old)
+        self.assertIn("only DNS", st["next"])
+        self.new.write_transfer_state(
+            {"state": "active", "epoch": 2,
+             "domain": "moory.example.org",
+             "cert_pending": {"domain": "moory.example.org"}})
+        st = transfer.transfer_status(self.new)
+        self.assertIn("ONE step is yours", st["next"])
+        self.assertIn("finish", st["next"])
+
+    def test_dns_instructions_never_leave_ip_to_guess(self):
+        manifest = {"domain": "moory.example.org", "lab": {}}
+        text = transfer.dns_instructions(manifest, new_ip="")
+        self.assertIn("ONE MANUAL STEP LEFT: change DNS", text)
+        self.assertIn("curl -4 https://api4.ipify.org", text)
+        text = transfer.dns_instructions(manifest, new_ip="203.0.113.9")
+        self.assertIn("203.0.113.9", text)
+
+    def test_finish_cli_is_human_and_fails_loudly(self):
+        import contextlib
+        import io
+        import unittest.mock as mock
+        buf = io.StringIO()
+        with mock.patch.object(transfer, "Layout",
+                               return_value=self.new):
+            with contextlib.redirect_stdout(buf):
+                rc = transfer.main(["finish"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)  # not finished: never report success
+        self.assertIn("checklist", out)
+        self.assertIn("Next:", out)
+        self.assertNotIn("token_hash", out)
+
 if __name__ == "__main__":
     unittest.main()
