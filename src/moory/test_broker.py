@@ -956,6 +956,7 @@ def escape_self_test(policy: Policy, runner: Runner = systemd_runner) -> dict:
     finally:
         _rmtree_force(probe_dir)
 
+
 # --- socket server --------------------------------------------------------------
 
 def _peer_uid(conn: socket.socket) -> int | None:

@@ -12,8 +12,8 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/moory"))
