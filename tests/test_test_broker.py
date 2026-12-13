@@ -173,9 +173,6 @@ class SandboxPropertyTests(BrokerFixture):
         # /opt/moory-venv/bin/python, which does not exist on the
         # real server (venv is /srv/moory/venv), so the escape
         # self-test always failed with "Failed to find executable".
-        (self.root / "venv/bin").mkdir(parents=True)
-        (self.root / "venv/bin/python").write_text("")
-        (self.root / "venv/bin/python").chmod(0o755)
         props, python = broker_mod.sandbox_properties(
             self.policy, tp.python_unit_profile(enabled=True),
             self.root / "snap")
@@ -188,10 +185,10 @@ class SandboxPropertyTests(BrokerFixture):
         self.assertNotIn('"/opt/moory-venv', source)
 
     def test_venv_preflight_names_real_path_and_provisions_traversal(self):
+        (self.root / "venv/bin/python").unlink()
         problem = broker_mod.venv_preflight(self.policy)
         self.assertIn(str(self.root / "venv/bin/python"), problem)
         self.assertIn("does not exist", problem)
-        (self.root / "venv/bin").mkdir(parents=True)
         (self.root / "venv/bin/python").write_text("")
         (self.root / "venv/bin/python").chmod(0o755)
         self.root.chmod(0o750)  # install root blocks DynamicUser
@@ -445,6 +442,7 @@ class BrokerBehaviourTests(BrokerFixture):
         self.assertIn("'moory' user does not exist", report["error"])
 
     def test_self_test_missing_venv_fails_closed_naming_real_path(self):
+        (self.root / "venv/bin/python").unlink()
         calls = []
         slice_file = self.root / "moory-tests.slice"
         slice_file.write_text("[Slice]\n")
