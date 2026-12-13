@@ -71,10 +71,13 @@ MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOT_FILE_BYTES = 32 * 1024 * 1024
 MAX_REQUEST_BYTES = 65_536
 JOB_RETENTION_SECONDS = 7 * 86400
-SENSITIVE_NAMES = {".env", ".ssh", ".npmrc", ".pypirc", "auth.json",
-                   "credentials", "credentials.json", "id_rsa",
-                   "id_ed25519", "secrets", "service-account.json"}
-SENSITIVE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore")
+SENSITIVE_NAMES = {".env", ".ssh", ".npmrc", ".pypirc", ".netrc",
+                   ".git-credentials", "auth.json", "credentials",
+                   "credentials.json", "id_rsa", "id_ed25519", "secrets",
+                   "service-account.json", "wallet.dat"}
+SENSITIVE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore",
+                      ".db", ".sqlite", ".sqlite3", ".bak", ".backup",
+                      ".dump", ".token")
 TERMINAL = {"passed", "failed", "cancelled", "timeout", "error"}
 SLICE_UNIT_PATH = Path("/etc/systemd/system/moory-tests.slice")
 
@@ -505,6 +508,28 @@ def _is_sensitive(relative: Path) -> bool:
         relative.name.lower().endswith(SENSITIVE_SUFFIXES)
 
 
+def _copy_file_fast(source: Path, target: Path, size: int) -> None:
+    """Kernel-side copy (copy_file_range/reflink) with a plain fallback."""
+    with open(source, "rb") as src, \
+            os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT
+                              | os.O_EXCL, 0o444), "wb") as dst:
+        if size and hasattr(os, "copy_file_range"):
+            remaining = size
+            try:
+                while remaining > 0:
+                    moved = os.copy_file_range(
+                        src.fileno(), dst.fileno(), remaining)
+                    if moved <= 0:
+                        raise OSError("copy_file_range made no progress")
+                    remaining -= moved
+                return
+            except OSError:
+                src.seek(0)
+                dst.seek(0)
+                dst.truncate()
+        shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
 def copy_snapshot(source: Path, dest: Path) -> dict[str, int]:
     """Copy a staged snapshot root-side, refusing anything unsafe."""
     if source.is_symlink() or not source.is_dir():
@@ -554,10 +579,7 @@ def copy_snapshot(source: Path, dest: Path) -> dict[str, int]:
             if files > MAX_SNAPSHOT_FILES or total > MAX_SNAPSHOT_BYTES:
                 raise BrokerError("snapshot_too_large", "snapshot exceeds caps")
             target = dst_dir / entry.name
-            with open(entry.path, "rb") as src, \
-                    os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT
-                                      | os.O_EXCL, 0o444), "wb") as dst:
-                shutil.copyfileobj(src, dst, 1024 * 1024)
+            _copy_file_fast(Path(entry.path), target, info.st_size)
             # Explicit mode, never the creation mode: the broker
             # unit runs with UMask=0077, which masks 0o444 down to
             # 0o400 root-only, so the sandbox DynamicUser could not
