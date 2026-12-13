@@ -39,7 +39,10 @@ class FastUpdateScriptTests(unittest.TestCase):
         self.assertIn("FAST_UPDATE=1", UPDATE)
         self.assertIn("INSTALL_TOTAL=5", UPDATE)
         self.assertIn("INSTALL_TOTAL=8", UPDATE)
-        self.assertIn("Dependencies unchanged; reusing", UPDATE)
+        # The fast-path note goes to the log only; printing it between
+        # the Download and Install bars breaks the two-bar display.
+        self.assertIn("printf '%s\\n' \"Dependencies unchanged; reusing", UPDATE)
+        self.assertNotIn('say "Dependencies unchanged', UPDATE)
         # Full path still builds a fresh venv and swaps it in.
         self.assertIn('python3 -m venv "$NEXT_VENV"', UPDATE)
         self.assertIn('mv "$NEXT_VENV" "$ROOT/venv"', UPDATE)
