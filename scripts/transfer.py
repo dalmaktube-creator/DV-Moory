@@ -930,6 +930,8 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
     command = bootstrap_command(report["domain"], report["https_port"],
                                 token, source_ip, spki_pin)
     return {"link": link, "command": command,
+            "domain": report["domain"],
+            "https_port": report["https_port"],
             "source_ip": source_ip, "ip_pinned": bool(source_ip and spki_pin),
             "epoch": session["epoch"], "expires_at": session["expires_at"],
             "attention": report["attention"], "lab": report["lab"],
@@ -1387,11 +1389,65 @@ def caddy_route(layout: Layout, *, add: bool) -> None:
             raise TransferError("managed Caddy site has an unexpected shape; "
                                 "refusing to edit it")
         site.write_text(cleaned)
-    else:
-        return
     if str(layout.prefix) == "/":
         run(["caddy", "validate", "--config", "/etc/caddy/Caddyfile"])
+        # Never swallow a failed reload: the file would contain the
+        # route while the running Caddy still answers /t/* with the
+        # MCP app's 404, and the owner would get a broken command.
+        # Reload even when the route was already in the file, for
+        # the same reason (file state is not running state).
+        run(["systemctl", "reload", "caddy"])
+
+
+def verify_transfer_route(layout: Layout, domain: str,
+                          https_port: int, timeout: float = 15.0) -> None:
+    """Prove the printed command can work before printing it.
+
+    Polls the daemon directly and then the public route through
+    Caddy on loopback (SNI/Host for the domain, certificate
+    verified). Raises instead of handing out a command that would
+    404/502 on the new server. Skipped under a test prefix.
+    """
+    if str(layout.prefix) != "/" or not domain:
+        return
+    import socket
+    import ssl
+    deadline = time.time() + timeout
+    last = "daemon did not answer"
+    while time.time() < deadline:
+        try:
+            with _urlreq.urlopen(
+                    f"http://127.0.0.1:{TRANSFER_PORT}/status",
+                    timeout=2) as resp:
+                if resp.status != 200:
+                    last = f"daemon status {resp.status}"
+                    time.sleep(0.5)
+                    continue
+        except Exception as exc:
+            last = f"daemon: {type(exc).__name__}"
+            time.sleep(0.5)
+            continue
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection(("127.0.0.1", https_port),
+                                          timeout=3) as raw:
+                with ctx.wrap_socket(raw, server_hostname=domain) as tls:
+                    tls.sendall(
+                        f"GET {TRANSFER_ROUTE}/status HTTP/1.1\r\n"
+                        f"Host: {domain}\r\nConnection: close\r\n\r\n"
+                        .encode())
+                    head = tls.recv(256).decode(errors="replace")
+            if " 200 " in head.split("\r\n", 1)[0]:
+                return
+            last = f"Caddy route answered: {head.splitlines()[0] if head else 'empty'}"
+        except Exception as exc:
+            last = f"Caddy route: {type(exc).__name__}: {exc}"
+        # Route present in the file but not live: reload once more.
         run(["systemctl", "reload", "caddy"], check=False)
+        time.sleep(0.5)
+    raise TransferError(
+        f"transfer route is not answering ({last}); link not shown, "
+        "check Caddy (systemctl status caddy) and create the link again")
 
 
 
@@ -2090,16 +2146,33 @@ def main(argv: list[str] | None = None) -> int:
                                   include_lab=not args.no_lab,
                                   new_domain=args.new_domain)
             caddy_route(layout, add=True)
-            # Daemon lives only for this session, detached from the menu.
+            # Daemon lives only for this session, detached from the
+            # menu. Stop any previous session's unit first: a stale
+            # moory-transfer unit makes systemd-run fail, and that
+            # failure used to be swallowed, leaving no daemon (or an
+            # old one) behind the route.
             daemon_cmd = [sys.executable,
                           "/usr/local/lib/moory/transfer.py", "serve"]
             if shutil.which("systemd-run") and str(layout.prefix) == "/":
-                run(["systemd-run", "--unit=moory-transfer", "--collect",
+                run(["systemctl", "stop", "moory-transfer"], check=False)
+                run(["systemctl", "reset-failed", "moory-transfer"],
+                    check=False)
+                started = run(
+                    ["systemd-run", "--unit=moory-transfer", "--collect",
                      "--quiet", *daemon_cmd], check=False)
+                if started.returncode != 0:
+                    subprocess.Popen(daemon_cmd,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
             else:
                 subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL,
                                  start_new_session=True)
+            # Only hand out the command once the route really
+            # answers; otherwise the new server just gets a 404.
+            verify_transfer_route(layout, info["domain"],
+                                  info["https_port"])
             print("\n" + _heading("Run on the NEW server "
                                   "(once, expires in 30 min):") + "\n")
             print("  " + _command(info["command"]) + "\n")

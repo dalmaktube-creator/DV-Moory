@@ -129,6 +129,29 @@ class LinkTests(unittest.TestCase):
         with self.assertRaises(transfer.TransferError):
             transfer.caddy_route(self.old, add=True)
 
+    def test_route_verified_before_command_is_shown(self):
+        # Regression: the owner ran the short command and got a
+        # 404 -- the route was in the Caddy file but not live
+        # (failed/stale reload swallowed, stale daemon unit), and
+        # create-link printed the command without checking.
+        source = Path(transfer.__file__).read_text(encoding="utf-8")
+        self.assertIn("verify_transfer_route(layout, info[\"domain\"]",
+                      source)
+        self.assertIn('run(["systemctl", "reload", "caddy"])', source)
+        self.assertNotIn(
+            'run(["systemctl", "reload", "caddy"], check=False)\n'
+            '            # Daemon', source)
+        self.assertIn('"systemctl", "stop", "moory-transfer"', source)
+
+    def test_verify_route_raises_when_daemon_down(self):
+        layout = transfer.Layout(prefix="/")
+        old_port = transfer.TRANSFER_PORT
+        transfer.TRANSFER_PORT = 1  # nothing listens there
+        self.addCleanup(setattr, transfer, "TRANSFER_PORT", old_port)
+        with self.assertRaises(transfer.TransferError):
+            transfer.verify_transfer_route(
+                layout, "moory.example.org", 443, timeout=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
