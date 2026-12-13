@@ -87,7 +87,15 @@ else
   echo disabled
 fi
 printf 'GitHub authentication: '; test -r "$ROOT/config/github-auth.env" && echo configured || echo unavailable
-if "$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py" 2>/dev/null; then
+# Recompiling the whole server module on every poll attempt burns
+# the single core the service is starting on. The updater already
+# py_compiles every module before restart; a .pyc newer than the
+# source proves that exact source compiled, so only compile when
+# the source is newer than every cached bytecode file.
+server_pyc=$(ls -t "$ROOT"/app/__pycache__/server.*.pyc 2>/dev/null | head -n 1 || true)
+if [[ -n $server_pyc && $server_pyc -nt $ROOT/app/server.py ]]; then
+  echo 'Python source: valid'
+elif "$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py" 2>/dev/null; then
   echo 'Python source: valid'
 else
   fail "Python source does not compile"
@@ -97,9 +105,12 @@ fi
 # OAuth discovery must answer on the loopback listener. Neither needs a
 # token, a domain, DNS or a certificate.
 LOCAL_ENDPOINT="http://127.0.0.1:${PORT}/mcp"
-local_unauth_code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$LOCAL_ENDPOINT" 2>/dev/null || true)
+# Loopback answers in milliseconds once the listener is up; a 2s
+# cap with a 1s connect cap fails a still-starting service fast so
+# the caller's 1s poll can retry, instead of burning 5s per check.
+local_unauth_code=$(curl -sS --connect-timeout 1 --max-time 2 -o /dev/null -w '%{http_code}' "$LOCAL_ENDPOINT" 2>/dev/null || true)
 [[ $local_unauth_code == 401 ]] || fail "local endpoint must reject unauthenticated requests"
-local_metadata=$(curl --fail-with-body -sS --max-time 5 "http://127.0.0.1:${PORT}/.well-known/oauth-protected-resource/mcp" 2>/dev/null) || fail "local OAuth protected-resource metadata request"
+local_metadata=$(curl --fail-with-body -sS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${PORT}/.well-known/oauth-protected-resource/mcp" 2>/dev/null) || fail "local OAuth protected-resource metadata request"
 grep -q 'authorization_servers' <<<"${local_metadata:-}" || fail "local OAuth protected-resource metadata response"
 
 python3 -c 'import json,sys; from pathlib import Path; data=json.load(open(sys.argv[1], encoding="utf-8")); root=Path(sys.argv[2]).resolve(); assert isinstance(data,dict) and len(data)<=50; assert all(root in Path(v["path"]).resolve().parents for v in data.values())' "$ROOT/config/projects.json" "$ROOT/repos" || fail "projects registry validation"
@@ -131,7 +142,7 @@ if [[ $MODE == public ]]; then
     fail "public health check requires a configured domain"
   else
     ENDPOINT="https://${AUTHORITY}/mcp"
-    unauth_code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$ENDPOINT" 2>/dev/null || true)
+    unauth_code=$(curl -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "$ENDPOINT" 2>/dev/null || true)
     [[ $unauth_code == 401 ]] || fail "public endpoint must reject unauthenticated requests"
     # OAuth discovery is unauthenticated by design. If the pre-auth Caddy
     # Bearer-only rule survived the upgrade it returns 401 here even though
@@ -139,7 +150,7 @@ if [[ $MODE == public ]]; then
     # per-agent tokens and the whole OAuth flow depend on it being gone.
     # The old updater installs this healthcheck from the pulled source, so
     # this gate also applies to upgrades driven by the pre-auth updater.
-    metadata=$(curl --fail-with-body -sS --max-time 10 "https://${AUTHORITY}/.well-known/oauth-protected-resource/mcp" 2>/dev/null) || fail "OAuth protected-resource metadata request (pre-auth Caddy rule may still block per-agent/OAuth auth)"
+    metadata=$(curl --fail-with-body -sS --connect-timeout 2 --max-time 5 "https://${AUTHORITY}/.well-known/oauth-protected-resource/mcp" 2>/dev/null) || fail "OAuth protected-resource metadata request (pre-auth Caddy rule may still block per-agent/OAuth auth)"
     grep -q 'authorization_servers' <<<"${metadata:-}" || fail "OAuth protected-resource metadata response"
     case "${MOORY_LEGACY_TOKEN_DISABLED:-}" in
       1|true)
@@ -156,9 +167,9 @@ if [[ $MODE == public ]]; then
           # The token travels in a 600 header file, never in argv.
           printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_HEADER"; chmod 600 "$AUTH_HEADER"; unset TOKEN
           MCP_ACCEPT='Accept: application/json, text/event-stream'
-          initialize=$(curl --fail-with-body -sS --max-time 10 -H @"$AUTH_HEADER" -H "$MCP_ACCEPT" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"moory-health","version":"1"}}}' "$ENDPOINT" 2>/dev/null) || fail "MCP initialize request"
+          initialize=$(curl --fail-with-body -sS --connect-timeout 2 --max-time 5 -H @"$AUTH_HEADER" -H "$MCP_ACCEPT" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"moory-health","version":"1"}}}' "$ENDPOINT" 2>/dev/null) || fail "MCP initialize request"
           grep -q 'protocolVersion' <<<"${initialize:-}" || fail "MCP initialize response"
-          tools=$(curl --fail-with-body -sS --max-time 10 -H @"$AUTH_HEADER" -H "$MCP_ACCEPT" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$ENDPOINT" 2>/dev/null) || fail "MCP tools/list request"
+          tools=$(curl --fail-with-body -sS --connect-timeout 2 --max-time 5 -H @"$AUTH_HEADER" -H "$MCP_ACCEPT" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$ENDPOINT" 2>/dev/null) || fail "MCP tools/list request"
           grep -q 'list_projects' <<<"${tools:-}" || fail "MCP tools/list response"
           github=$(curl --fail-with-body -sS --max-time 10 -H @"$AUTH_HEADER" -H "$MCP_ACCEPT" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"github_health","arguments":{}}}' "$ENDPOINT" 2>/dev/null) || fail "GitHub health request"
           grep -Eq 'Authentication: ok|"authentication"[[:space:]]*:[[:space:]]*"ok"|\\"authentication\\"[[:space:]]*:[[:space:]]*\\"ok\\"' <<<"${github:-}" || fail "GitHub authentication health"
