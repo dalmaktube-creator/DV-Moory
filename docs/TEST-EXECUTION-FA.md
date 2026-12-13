@@ -8,7 +8,10 @@
 
 - ایجنت فقط `profile_id` و فهرست فایل‌های تست پایتون (selector) می‌فرستد؛
   دستور، argv، env و منابع را اپراتور در پروفایل سمت سرور تعیین کرده است.
-- پروفایل شروع: `python-unit` فقط برای **dv-moory** و **dv-lab**.
+- پروفایل شروع: `python-unit` برای **dv-moory** و **dv-lab**؛
+  **dv_bot** هم opt-in است: venv اختصاصی اپراتور در
+  `/srv/moory/test-venvs/dv_bot` (وابستگی‌های خودش، فقط‌خواندنی bind)
+  و فقط selector صریح (بدون discover کامل سوئیت بزرگ).
   اندروید و Go بیرون‌اند (تول‌چین روی سرور نیست).
 - اجرا روی کپی snapshot درخت کاری است (بدون `.git`، بدون symlink، بدون
   فایل حساس)، فقط‌خواندنی، بدون شبکه (فقط loopback داخلی)، با
@@ -68,9 +71,19 @@ sudo moory test-execution enable      # self-test + فعال‌سازی + health
 ```
 
 `enable` به‌ترتیب: تست فرار را دوباره اجرا می‌کند، پروفایل
-`python-unit` را فقط برای dv-moory و dv-lab روشن و policy را فعال
+`python-unit` را برای dv-moory و dv-lab روشن و policy را فعال
 می‌کند، broker را enable/start می‌کند، سرویس اصلی را ری‌استارت و
 healthcheck می‌گیرد؛ هر خطایی یعنی برگشت خودکار به حالت خاموش.
+
+برای dv_bot اول venv اختصاصی را روی سرور بساز (وابستگی تست خودش)،
+بعد صریح فعالش کن؛ بدون venv فعال‌سازی با پیام واضح رد می‌شود و
+چیزی عوض نمی‌شود:
+
+```bash
+sudo python3 -m venv /srv/moory/test-venvs/dv_bot
+sudo /srv/moory/test-venvs/dv_bot/bin/pip install -r /srv/moory/repos/dv_bot/requirements-dev.txt
+sudo moory test-execution enable --projects dv_bot
+```
 
 بعد برای ایجنت، اسکوپ اجرا را صریح بده (توکن تازه):
 

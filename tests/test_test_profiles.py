@@ -16,6 +16,21 @@ import test_profiles as tp  # noqa: E402
 
 
 class ProfileSchemaTests(unittest.TestCase):
+    def test_venv_identifier_and_selectors_required(self):
+        profile = tp.python_unit_profile(
+            venv="dv_bot", selectors_required=True)
+        self.assertEqual(profile["venv"], "dv_bot")
+        self.assertEqual(profile["default_args"], [])
+        with self.assertRaises(tp.ProfileError):
+            tp.expand_argv(profile, [], "/venv/bin/python")
+        argv = tp.expand_argv(profile, ["tests/test_a.py"],
+                              "/venv/bin/python")
+        self.assertEqual(argv[:4],
+                         ["/venv/bin/python", "-m", "unittest", "-v"])
+        for bad in ("/etc/passwd", "../x", "a/b", "UPPER"):
+            with self.assertRaises(tp.ProfileError):
+                tp.python_unit_profile(venv=bad)
+
     def test_absent_and_disabled_defaults(self):
         self.assertEqual(tp.validate_test_profiles(None), {})
         self.assertEqual(tp.validate_test_profiles({}), {})

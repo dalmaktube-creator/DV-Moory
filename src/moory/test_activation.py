@@ -1,8 +1,8 @@
 """Operator activation for sandboxed test execution (phase 2b, PR-2B4).
 
 Installed root-owned beside the broker.  Enabling is deliberately
-narrow: only ``dv-moory`` and ``dv-lab`` may receive the ``python-unit``
-profile in this phase, and only after a fresh passing escape self-test
+narrow: only the allowlisted projects may receive the ``python-unit``
+profile, and only after a fresh passing escape self-test
 on the same server.  CPU/RAM allocation is the operator's menu choice
 (default 1 core / 1024 MB, minimum 0.25 core / 256 MB, maximum the
 server capacity), stored in ``/etc/moory/test-resources.json`` beside
@@ -36,7 +36,16 @@ except ImportError:
         parse_memory_mb, python_unit_profile, server_capacity,
         validate_resources, validate_test_profiles)
 
-ALLOWED_PROJECTS = ("dv-moory", "dv-lab")
+ALLOWED_PROJECTS = ("dv-moory", "dv-lab", "dv_bot")
+# Menu toggle enables these; dv_bot is explicit opt-in because it
+# needs its operator-provisioned venv first (see below).
+DEFAULT_PROJECTS = ("dv-moory", "dv-lab")
+# Per-project profile shape.  dv_bot has its own dependencies and a
+# large suite: dedicated venv under <root>/test-venvs/dv_bot and
+# explicit selectors only (no full discover on the single job slot).
+PROJECT_PROFILE_KWARGS = {
+    "dv_bot": {"venv": "dv_bot", "selectors_required": True},
+}
 PROFILE_ID = "python-unit"
 MARKER_MAX_AGE = timedelta(days=30)
 RESOURCES_FILENAME = "test-resources.json"
@@ -310,12 +319,12 @@ def enable(registry_path: Path, policy_path: Path, marker_path: Path,
            resources_path: Path | None = None,
            capacity: dict[str, int] | None = None) -> dict[str, Any]:
     """Enable python-unit for the allowed projects; returns a summary."""
-    projects = list(projects or ALLOWED_PROJECTS)
+    projects = list(projects or DEFAULT_PROJECTS)
     unknown = [name for name in projects if name not in ALLOWED_PROJECTS]
     if unknown or not projects:
         raise ActivationError(
             f"only {', '.join(ALLOWED_PROJECTS)} may enable test "
-            f"execution in this phase (refused: {unknown or 'none'})")
+            f"execution (refused: {unknown or 'none'})")
     check_escape_marker(marker_path, now=now)
     resources_path = resources_path or default_resources_path(policy_path)
     allocation = read_resources(resources_path)
@@ -333,11 +342,23 @@ def enable(registry_path: Path, policy_path: Path, marker_path: Path,
     missing = [name for name in projects if name not in registry]
     if missing:
         raise ActivationError(f"projects not registered: {missing}")
+    root = Path(registry_path).parent.parent
+    for name in projects:
+        venv_id = PROJECT_PROFILE_KWARGS.get(name, {}).get("venv")
+        if venv_id:
+            python = root / "test-venvs" / venv_id / "bin/python"
+            if not python.exists():
+                raise ActivationError(
+                    f"{name} needs its operator venv first: create "
+                    f"{root}/test-venvs/{venv_id} on the server with "
+                    f"the project's test dependencies, then enable "
+                    f"again (nothing was changed)")
     for name in projects:
         config = dict(registry[name])
         profiles = dict(config.get("test_profiles") or {})
-        profiles[PROFILE_ID] = python_unit_profile(enabled=True,
-                                                   **allocation)
+        profiles[PROFILE_ID] = python_unit_profile(
+            enabled=True, **allocation,
+            **PROJECT_PROFILE_KWARGS.get(name, {}))
         # Validate the whole set before writing anything.
         validate_test_profiles(profiles)
         config["test_profiles"] = profiles
@@ -375,8 +396,13 @@ def disable(registry_path: Path, policy_path: Path,
                     config.get("test_profiles"), dict) \
                     and PROFILE_ID in config["test_profiles"]:
                 profiles = dict(config["test_profiles"])
-                profiles[PROFILE_ID] = python_unit_profile(
-                    enabled=False, **allocation)
+                # Flip enabled only: rewriting from scratch would
+                # drop the project's venv/selectors shape (dv_bot).
+                profile = dict(profiles[PROFILE_ID])
+                profile["enabled"] = False
+                profile.update(allocation)
+                profiles[PROFILE_ID] = profile
+                validate_test_profiles(profiles)
                 config = dict(config)
                 config["test_profiles"] = profiles
                 registry[name] = config
@@ -444,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
                         default="/var/lib/moory-test-broker/escape-test.json")
     sub = parser.add_subparsers(dest="command", required=True)
     enable_parser = sub.add_parser("enable")
-    enable_parser.add_argument("--projects", default=",".join(ALLOWED_PROJECTS))
+    enable_parser.add_argument("--projects", default=",".join(DEFAULT_PROJECTS))
     sub.add_parser("disable")
     sub.add_parser("status")
     sub.add_parser("resources")

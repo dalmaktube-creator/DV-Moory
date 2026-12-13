@@ -498,7 +498,7 @@ test_execution_toggle() {
   IFS='|' read -r state cpu ram <<< "$summary"
   printf "${C_BOLD}TEST EXECUTION${C_RESET}\n\n"
   printf "  Status:   %s\n" "$state"
-  printf "  Projects: dv-moory, dv-lab\n"
+  printf "  Projects: dv-moory, dv-lab (dv_bot: opt-in, needs its venv)\n"
   printf "  Limits:   %s CPU core · %s MB RAM · 5 min limit · offline · 1 job at a time\n\n" "$cpu" "$ram"
   if [[ $state == ON ]]; then
     if confirm "Turn test execution off?"; then

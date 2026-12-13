@@ -222,6 +222,20 @@ def venv_python_path(policy: Policy) -> Path:
     return Path(policy.venv_path) / "bin/python"
 
 
+def profile_venv_path(policy: Policy,
+                      profile: dict[str, Any]) -> Path | None:
+    """Operator venv for a profile, or None for Moory's own venv.
+
+    The profile carries only an identifier; resolution is fixed to
+    ``<root>/test-venvs/<id>`` so neither agent nor repository can
+    point the sandbox at an arbitrary interpreter tree.
+    """
+    venv_id = str(profile.get("venv") or "")
+    if not venv_id:
+        return None
+    return Path(policy.root) / "test-venvs" / venv_id
+
+
 def _venv_sandbox_readable(venv: Path) -> bool:
     """Sentinel check: can the DynamicUser read the venv at all?
 
@@ -262,7 +276,8 @@ def _provision_venv_readable(venv: Path) -> None:
                      | (0o001 if mode & 0o111 else 0))
 
 
-def venv_preflight(policy: Policy, *, provision: bool = False) -> str:
+def venv_preflight(policy: Policy, *, provision: bool = False,
+                   venv: Path | None = None) -> str:
     """Return '' when the real venv python can run in the sandbox.
 
     Checks the actual install path (not an assumed one) and that
@@ -273,16 +288,26 @@ def venv_preflight(policy: Policy, *, provision: bool = False) -> str:
     jobs/probe directories; contents keep their own modes and
     secrets stay in 750/700 subdirectories.
     """
-    python = venv_python_path(policy)
+    venv = Path(venv) if venv is not None else Path(policy.venv_path)
+    python = venv / "bin/python"
     if not python.exists():
-        return (f"venv python {python} does not exist; repair the "
-                "install with the Moory update (menu option 5), "
+        if venv == Path(policy.venv_path):
+            return (f"venv python {python} does not exist; repair the "
+                    "install with the Moory update (menu option 5), "
+                    "then retry")
+        return (f"operator test venv {venv} is not provisioned "
+                f"({python} missing); create it on the server first, "
                 "then retry")
+    if venv.is_symlink() or not (venv / "pyvenv.cfg").is_file():
+        return f"{venv} is not a real Python venv; refusing to bind it"
     if not os.access(python, os.X_OK):
         return (f"{python} exists but is not executable; repair it "
                 "with the Moory update (menu option 5), then retry")
-    for directory in (Path(policy.root), Path(policy.venv_path),
-                      Path(policy.venv_path) / "bin"):
+    chain = [Path(policy.root)]
+    if venv.parent != Path(policy.root):
+        chain.append(venv.parent)
+    chain += [venv, venv / "bin"]
+    for directory in chain:
         try:
             mode = directory.stat().st_mode
         except OSError as error:
@@ -298,7 +323,6 @@ def venv_preflight(policy: Policy, *, provision: bool = False) -> str:
         except OSError as error:
             return (f"cannot provision traversal on {directory} "
                     f"for the sandbox: {error}")
-    venv = Path(policy.venv_path)
     if not _venv_sandbox_readable(venv):
         if not provision:
             return (f"venv {venv} is not readable by the sandbox "
@@ -324,12 +348,17 @@ def sandbox_properties(policy: Policy, profile: dict[str, Any],
     namespace has loopback only.
     """
     root = policy.root
-    venv = Path(policy.venv_path)
-    venv_python = venv_python_path(policy)
-    use_venv = os.access(venv_python, os.X_OK)
+    venv = profile_venv_path(policy, profile) or Path(policy.venv_path)
+    venv_python = venv / "bin/python"
+    use_venv = os.access(venv_python, os.X_OK) and \
+        (venv / "pyvenv.cfg").is_file() and not venv.is_symlink()
     # Execute the real install path and bind the venv read-only at
     # that same path; never invent a destination that may not exist.
-    python = str(venv_python) if use_venv else "/usr/bin/python3"
+    # A profile that names an operator venv never falls back to a
+    # different interpreter: missing venv means the job fails closed
+    # (preflight names the fix), not silently wrong dependencies.
+    python = str(venv_python) if use_venv or profile.get("venv") \
+        else "/usr/bin/python3"
     pythonpath = [str(snapshot)] + [
         str(snapshot / entry) for entry in profile.get("pythonpath", [])
         if entry != "."]
@@ -869,7 +898,9 @@ class Broker:
                                   "test execution was disabled while queued")
             profile = load_registry_profile(self.policy, job.project,
                                             job.profile_id)
-            problem = venv_preflight(self.policy, provision=True)
+            problem = venv_preflight(
+                self.policy, provision=True,
+                venv=profile_venv_path(self.policy, profile))
             if problem:
                 raise BrokerError("venv_unavailable", problem)
             properties, python = sandbox_properties(self.policy, profile,

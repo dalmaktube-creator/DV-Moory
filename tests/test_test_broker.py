@@ -73,6 +73,7 @@ class BrokerFixture(unittest.TestCase):
         venv_python.parent.mkdir(parents=True)
         venv_python.write_text("#!/bin/sh\n")
         venv_python.chmod(0o755)
+        (root / "venv/pyvenv.cfg").write_text("home = /usr/bin\n")
         self.policy = broker_mod.Policy(
             enabled=True, root=root,
             jobs_dir=root / "jobs", state_dir=root / "broker-state",

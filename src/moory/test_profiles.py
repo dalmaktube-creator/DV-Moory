@@ -56,7 +56,7 @@ _REL_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\Z")
 _PROFILE_KEYS = {
     "enabled", "argv", "default_args", "timeout_seconds", "memory_mb",
     "cpu_percent", "tasks_max", "output_bytes", "network", "pythonpath",
-    "env", "selector_kind",
+    "env", "selector_kind", "venv", "selectors_required",
 }
 # Environment keys a profile may set.  Anything secret-shaped or
 # loader-shaped (LD_*, PYTHONSTARTUP, ...) is refused outright; the
@@ -197,11 +197,31 @@ def validate_profile(profile_id: Any, raw: Any) -> dict[str, Any]:
                 f"test profile {profile_id}: env key {key!r} is not allowlisted")
         if not isinstance(value, str) or len(value) > 100 or "\x00" in value:
             raise ProfileError(f"test profile {profile_id}: env values must be short strings")
+    # Optional operator-provisioned venv, referenced by identifier
+    # only.  The broker resolves it under <root>/test-venvs/<id> and
+    # binds it read-only; a profile can never name an arbitrary path,
+    # and the repository cannot create or widen it.  This is how a
+    # project with its own dependencies (dv_bot) runs without
+    # polluting Moory's venv.
+    venv = raw.get("venv", "")
+    if not isinstance(venv, str) or (venv and not _PROFILE_ID_RE.fullmatch(venv)):
+        raise ProfileError(
+            f"test profile {profile_id}: venv must be an identifier")
+    selectors_required = raw.get("selectors_required", False)
+    if not isinstance(selectors_required, bool):
+        raise ProfileError(
+            f"test profile {profile_id}: selectors_required must be boolean")
+    if selectors_required and default_args:
+        raise ProfileError(
+            f"test profile {profile_id}: selectors_required profiles "
+            "must not define default_args (no full-suite discover)")
     return {
         "enabled": enabled,
         "argv": argv,
         "default_args": list(default_args),
         "selector_kind": selector_kind,
+        "venv": venv,
+        "selectors_required": selectors_required,
         "network": network,
         "pythonpath": list(pythonpath),
         "env": dict(env),
@@ -231,6 +251,8 @@ def profile_summary(profiles: dict[str, dict[str, Any]]) -> dict[str, Any]:
             "cpu_percent": profile.get("cpu_percent"),
             "network": profile.get("network", "none"),
             "selector_kind": profile.get("selector_kind", "python-test-file"),
+            "venv": profile.get("venv", ""),
+            "selectors_required": bool(profile.get("selectors_required")),
         }
         for profile_id, profile in sorted(profiles.items())
     }
@@ -238,17 +260,23 @@ def profile_summary(profiles: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 def python_unit_profile(*, enabled: bool = False,
                         cpu_percent: int = DEFAULT_CPU_PERCENT,
-                        memory_mb: int = DEFAULT_MEMORY_MB) -> dict[str, Any]:
-    """The phase-2b starter profile (dv-moory / dv-lab), disabled by default.
+                        memory_mb: int = DEFAULT_MEMORY_MB,
+                        venv: str = "",
+                        selectors_required: bool = False) -> dict[str, Any]:
+    """The starter profile, disabled by default.
 
     Selectors become unittest module names; with no selector the whole
-    ``tests/`` tree is discovered.  CPU/RAM carry the operator's menu
-    allocation (default 1 core / 1024 MB).
+    ``tests/`` tree is discovered unless ``selectors_required`` (large
+    suites such as dv_bot: explicit selectors only, so one job cannot
+    occupy the single server slot with a full discover).  ``venv``
+    names an operator-provisioned environment under test-venvs/.
+    CPU/RAM carry the operator's menu allocation (default 1/1024).
     """
     return validate_profile("python-unit", {
         "enabled": enabled,
         "argv": ["{python}", "-m", "unittest", _SELECTOR_PLACEHOLDER],
-        "default_args": ["discover", "-v", "-s", "tests", "-p", "test_*.py"],
+        "default_args": [] if selectors_required else
+        ["discover", "-v", "-s", "tests", "-p", "test_*.py"],
         "timeout_seconds": MAX_TIMEOUT_SECONDS,
         "memory_mb": memory_mb,
         "cpu_percent": cpu_percent,
@@ -258,6 +286,8 @@ def python_unit_profile(*, enabled: bool = False,
         "pythonpath": [".", "src"],
         "env": {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"},
         "selector_kind": "python-test-file",
+        "venv": venv,
+        "selectors_required": selectors_required,
     })
 
 
@@ -405,6 +435,10 @@ def expand_argv(profile: dict[str, Any], selectors: list[str],
     is involved at any point.
     """
     selectors = validate_selectors(selectors)
+    if profile.get("selectors_required") and not selectors:
+        raise ProfileError(
+            "this profile requires explicit test selectors "
+            "(full-suite discover is disabled for it)")
     argv: list[str] = []
     for item in profile["argv"]:
         if item == "{python}":
