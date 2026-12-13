@@ -113,7 +113,7 @@ class UpdateScriptTests(unittest.TestCase):
         self.assertIn("done_steps * 100 / total_steps", UPDATE)
         self.assertIn('run_step Download 0 "$DOWNLOAD_TOTAL"', UPDATE)
         self.assertIn('run_step Install 1 "$INSTALL_TOTAL"', UPDATE)
-        self.assertIn("health check (attempt $attempt/10)", UPDATE)
+        self.assertIn("health check (attempt $attempt)", UPDATE)
 
     def test_logs_dir_stays_owned_by_moory(self):
         # Regression: the updater once created $ROOT/logs as

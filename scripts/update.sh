@@ -401,17 +401,35 @@ case "${MOORY_HEALTHCHECK_PUBLIC:-}" in
   0|false) PUBLIC_HEALTH=0 ;;
   1|true) PUBLIC_HEALTH=1 ;;
 esac
+# One healthcheck run per attempt: --public already includes every
+# local check, so running local first and then public repeated the
+# whole gate (systemctl, py_compile, curls) twice on the success
+# path. Poll every second under a 60s deadline instead of 10 tries
+# with fixed 3s sleeps (the old loop also slept after the last try):
+# the service usually needs a few seconds to start, and a 1s poll
+# notices success as soon as every criterion really passes, while
+# the deadline keeps the total wait at least as generous as before.
+# A unit in the failed state has no restart pending (auto-restart
+# shows as activating), so fail fast into rollback instead of
+# waiting out the deadline.
 HEALTHY=0
-for attempt in {1..10}; do
+attempt=0
+health_deadline=$((SECONDS + 60))
+while (( SECONDS < health_deadline )); do
+  attempt=$((attempt + 1))
   SPINNER_INDEX=$((SPINNER_INDEX + 1))
   if (( UPDATE_TTY || attempt == 1 )); then
-    render_bar Install "$STEP_HEALTH" "$INSTALL_TOTAL" "health check (attempt $attempt/10)"
+    render_bar Install "$STEP_HEALTH" "$INSTALL_TOTAL" "health check (attempt $attempt)"
   fi
-  if /usr/local/lib/moory/healthcheck.sh && { [[ $PUBLIC_HEALTH -eq 0 ]] || /usr/local/lib/moory/healthcheck.sh --public; }; then
+  if { [[ $PUBLIC_HEALTH -eq 0 ]] && /usr/local/lib/moory/healthcheck.sh; } \
+      || { [[ $PUBLIC_HEALTH -eq 1 ]] && /usr/local/lib/moory/healthcheck.sh --public; }; then
     HEALTHY=1
     break
   fi
-  sleep 3
+  if systemctl is-failed --quiet moory 2>/dev/null; then
+    break
+  fi
+  sleep 1
 done
 if (( HEALTHY != 1 )); then
   fail_update "Updated runtime failed end-to-end health checks; restoring the previous runtime" 1
