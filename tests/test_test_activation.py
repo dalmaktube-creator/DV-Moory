@@ -316,7 +316,9 @@ class ActivationTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", script],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("healthy", result.stdout)
+            # Human output: health detail goes to the log, not the
+            # terminal, on success.
+            self.assertNotIn("healthy", result.stdout)
             self.assertEqual(counter.read_text().strip(), "3")
             # Crash loop: NRestarts jumps by 2 -> fail fast, clear error.
             counter.write_text("0")
