@@ -10,7 +10,108 @@ SOURCE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 INSTALL_CONFIG=/etc/moory/install.env
 INSTALL_MANIFEST=/etc/moory/install-manifest.json
 
-die() { echo "$*" >&2; exit 1; }
+die() { echo "$*" >&2; [[ -z ${MQ_LOG:-} ]] || echo "Full log: $MQ_LOG" >&2; exit 1; }
+# --- Quiet progress output (same Minimal Line style as update) -------
+# Full apt/git/pip output goes to a size-capped log file (1 MiB per
+# file, newest 5 kept, 5 MiB total); the terminal shows only honest
+# Download/Install step bars. Download is mint, Install is orange,
+# and green means that stage is complete. Non-terminal output gets
+# plain lines, no colour and no animation.
+MQ_LOG=${MOORY_INSTALL_LOG:-}
+MQ_TTY=0
+[[ -t 1 && -z ${NO_COLOR:-} ]] && MQ_TTY=1
+MQ_SPINNER='|/-\'
+MQ_SPIN=0
+mq_init_log() {
+  if [[ -z $MQ_LOG ]]; then
+    local dir=${MOORY_LOG_DIR:-/var/log/moory}
+    install -d -o root -g root -m 700 "$dir" 2>/dev/null \
+      || dir=$(mktemp -d)
+    MQ_LOG="$dir/$1-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+    : >>"$MQ_LOG" && chmod 600 "$MQ_LOG"
+    local n=0 total=0 f size
+    while IFS= read -r f; do
+      [[ -n $f ]] || continue
+      n=$((n + 1)); size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+      total=$((total + size))
+      if (( n > 5 || total > 5242880 )); then rm -f "$f"; fi
+    done < <(ls -t "$dir"/install-*.log "$dir"/transfer-*.log 2>/dev/null)
+  fi
+  export MOORY_INSTALL_LOG="$MQ_LOG"
+}
+mq_trim_log() {
+  [[ -n $MQ_LOG && -f $MQ_LOG ]] || return 0
+  local size
+  size=$(stat -c %s "$MQ_LOG" 2>/dev/null || echo 0)
+  if (( size > 1048576 )); then
+    tail -c 900000 "$MQ_LOG" >"$MQ_LOG.tmp" \
+      && printf '\n[log truncated at size cap]\n' >>"$MQ_LOG.tmp" \
+      && mv "$MQ_LOG.tmp" "$MQ_LOG" && chmod 600 "$MQ_LOG"
+  fi
+}
+mq_bar() {
+  local label=$1 done_steps=$2 total_steps=$3 current=$4
+  local pct=$(( done_steps * 100 / total_steps ))
+  local filled=$(( done_steps * 28 / total_steps )) bar="" i
+  local filled_bar="" empty_bar=""
+  for ((i = 0; i < 28; i++)); do
+    if (( i < filled )); then bar+='━'; filled_bar+='━';
+    else bar+='─'; empty_bar+='─'; fi
+  done
+  if (( MQ_TTY )); then
+    local colour='251;146;60' frame=${MQ_SPINNER:MQ_SPIN%4:1}
+    local status_colour='170;175;185'
+    if [[ $label == Download ]]; then colour='52;211;153'; fi
+    if (( done_steps >= total_steps )); then
+      frame='✔'; status_colour='74;222;128'
+    fi
+    printf '\r\033[K\033[38;2;%sm%-8s\033[0m \033[38;2;%sm%s\033[38;2;55;60;72m%s\033[0m %3d%% (%d/%d) \033[38;2;%sm%s %s\033[0m' \
+      "$colour" "$label" "$colour" "$filled_bar" "$empty_bar" \
+      "$pct" "$done_steps" "$total_steps" "$status_colour" \
+      "$frame" "$current"
+  else
+    printf '%s %s %d%% (%d/%d) %s\n' \
+      "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$current"
+  fi
+}
+mq_finish_line() { (( MQ_TTY )) && printf '\n'; return 0; }
+mq_fail() {
+  mq_finish_line
+  printf '✘ %s failed.\n' "$1" >&2
+  if [[ -n $MQ_LOG && -r $MQ_LOG ]]; then
+    local detail
+    detail=$(grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
+      "$MQ_LOG" | tail -n 1 | cut -c1-300 || true)
+    [[ -z $detail ]] || printf '%s\n' "$detail" >&2
+    printf 'Full log: %s\n' "$MQ_LOG" >&2
+  fi
+}
+# Run one named step quietly: output lands in the capped log, the
+# terminal bar animates gently while it runs (terminal only).
+mq_run() {
+  local label=$1 done_steps=$2 total_steps=$3 current=$4
+  shift 4
+  mq_bar "$label" "$done_steps" "$total_steps" "$current"
+  printf '== %s: %s ==\n' "$label" "$current" >>"$MQ_LOG"
+  local status=0
+  if (( ! MQ_TTY )); then
+    "$@" >>"$MQ_LOG" 2>&1 || status=$?
+  else
+    "$@" >>"$MQ_LOG" 2>&1 &
+    local pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      MQ_SPIN=$((MQ_SPIN + 1))
+      mq_bar "$label" "$done_steps" "$total_steps" "$current"
+      sleep 0.2
+    done
+    wait "$pid" || status=$?
+  fi
+  mq_trim_log
+  if (( status != 0 )); then mq_fail "$current"; fi
+  return "$status"
+}
+# --- end quiet progress output ---------------------------------------
+mq_init_log install
 
 # --- Arguments -------------------------------------------------------------
 # Interactive (default): prompts on /dev/tty, exactly as before.
@@ -255,7 +356,7 @@ if [[ $UNATTENDED -eq 1 ]]; then
   [[ $CONFIGURE_CADDY -eq 0 || -n $DOMAIN ]] || die "MOORY_CONFIGURE_CADDY=1 requires MOORY_DOMAIN"
   printf 'Unattended install: root=%s port=%s domain=%s https_port=%s github_auth=%s configure_caddy=%s source_ref=%s source_commit=%s\n' \
     "$ROOT" "$PORT" "${DOMAIN:-none}" "$HTTPS_PORT" "$AUTH_MODE" "$CONFIGURE_CADDY" \
-    "${SOURCE_REF:-none}" "${SOURCE_COMMIT:-unknown}"
+    "${SOURCE_REF:-none}" "${SOURCE_COMMIT:-unknown}" >>"$MQ_LOG"
 fi
 
 # Extra keys already in install.env (tool profile, legacy-token flag,
@@ -287,13 +388,16 @@ if [[ -r $INSTALL_CONFIG ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl caddy age
+install_packages() {
+  apt-get update && NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl caddy age
+}
+mq_run Install 0 4 "installing system packages" install_packages
 python3 - <<'PY'
 import sys
 if sys.version_info < (3, 12):
     raise SystemExit("Moory requires Python 3.12 or newer")
 PY
+mq_bar Install 1 4 "preparing configuration"; mq_finish_line
 
 if ! id moory >/dev/null 2>&1; then
   useradd --system --home-dir "$ROOT" --create-home --shell /usr/sbin/nologin moory
@@ -327,9 +431,11 @@ install -d -o moory -g moory -m 750 "$ROOT/state"
 install -d -o root -g moory -m 750 "$ROOT/config"
 install -d -o moory -g moory -m 700 "$ROOT/.ssh"
 
-python3 -m venv "$ROOT/venv"
-"$ROOT/venv/bin/pip" install --upgrade pip
-"$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock"
+install_python_env() {
+  python3 -m venv "$ROOT/venv" && "$ROOT/venv/bin/pip" install --upgrade pip && "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock"
+}
+mq_run Install 1 4 "installing Python dependencies" install_python_env
+mq_bar Install 2 4 "installing Moory files"; mq_finish_line
 # Stamp which dependency lock built this venv, so a later update can
 # safely reuse it when the lock is unchanged.
 printf '%s %s\n' "$(sha256sum "$SOURCE_DIR/requirements.lock" | cut -d' ' -f1)" \
@@ -386,19 +492,27 @@ if [[ -f /etc/moory/test-resources.json ]]; then
   python3 /usr/local/lib/moory/test_activation.py apply-resources >/dev/null \
     || echo "Warning: stored test-resource allocation could not be applied to the slice" >&2
 fi
-systemctl daemon-reload
+mq_run Install 2 4 "installing Moory files" systemctl daemon-reload
 # Deliberately not enabled: test execution stays off until the operator
 # runs the escape self-test and enables it explicitly (phase 2b).
 
+run_setup() {
+  if [[ $UNATTENDED -eq 1 ]]; then
+    MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" \
+    MOORY_UNATTENDED=1 MOORY_GITHUB_AUTH_MODE="$AUTH_MODE" \
+    MOORY_GITHUB_TOKEN_FILE="$TOKEN_FILE" MOORY_GITHUB_APP_ID="$APP_ID" \
+    MOORY_GITHUB_INSTALLATION_ID="$INSTALLATION_ID" MOORY_GITHUB_OWNER="$GH_OWNER" \
+    MOORY_GITHUB_PRIVATE_KEY_FILE="$KEY_FILE" MOORY_CONFIGURE_CADDY="$CONFIGURE_CADDY" \
+      /usr/local/bin/moory-setup
+  else
+    MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" /usr/local/bin/moory-setup
+  fi
+}
 if [[ $UNATTENDED -eq 1 ]]; then
-  MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" \
-  MOORY_UNATTENDED=1 MOORY_GITHUB_AUTH_MODE="$AUTH_MODE" \
-  MOORY_GITHUB_TOKEN_FILE="$TOKEN_FILE" MOORY_GITHUB_APP_ID="$APP_ID" \
-  MOORY_GITHUB_INSTALLATION_ID="$INSTALLATION_ID" MOORY_GITHUB_OWNER="$GH_OWNER" \
-  MOORY_GITHUB_PRIVATE_KEY_FILE="$KEY_FILE" MOORY_CONFIGURE_CADDY="$CONFIGURE_CADDY" \
-    /usr/local/bin/moory-setup
+  mq_run Install 3 4 "configuring Moory" run_setup
 else
-  MOORY_ROOT="$ROOT" MOORY_PORT="$PORT" MOORY_DOMAIN="$DOMAIN" MOORY_HTTPS_PORT="$HTTPS_PORT" /usr/local/bin/moory-setup
+  mq_bar Install 3 4 "configuring Moory"; mq_finish_line
+  run_setup
 fi
 
 # Install manifest: the exact source this server runs, recorded after a
@@ -421,3 +535,5 @@ TMP_MANIFEST=$(mktemp /etc/moory/.install-manifest.XXXXXX)
 } > "$TMP_MANIFEST"
 chown root:moory "$TMP_MANIFEST"; chmod 640 "$TMP_MANIFEST"
 mv "$TMP_MANIFEST" "$INSTALL_MANIFEST"
+mq_bar Install 4 4 "install complete"; mq_finish_line
+printf 'Full install log: %s\n' "$MQ_LOG"

@@ -8,6 +8,106 @@ INSTALL_DIR=/opt/moory
 [[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || { echo "Moory currently supports Ubuntu 24.04 only." >&2; exit 1; }
 
 die() { echo "$*" >&2; exit 1; }
+# --- Quiet progress output (same Minimal Line style as update) -------
+# Full apt/git/pip output goes to a size-capped log file (1 MiB per
+# file, newest 5 kept, 5 MiB total); the terminal shows only honest
+# Download/Install step bars. Download is mint, Install is orange,
+# and green means that stage is complete. Non-terminal output gets
+# plain lines, no colour and no animation.
+MQ_LOG=${MOORY_INSTALL_LOG:-}
+MQ_TTY=0
+[[ -t 1 && -z ${NO_COLOR:-} ]] && MQ_TTY=1
+MQ_SPINNER='|/-\'
+MQ_SPIN=0
+mq_init_log() {
+  if [[ -z $MQ_LOG ]]; then
+    local dir=${MOORY_LOG_DIR:-/var/log/moory}
+    install -d -o root -g root -m 700 "$dir" 2>/dev/null \
+      || dir=$(mktemp -d)
+    MQ_LOG="$dir/$1-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+    : >>"$MQ_LOG" && chmod 600 "$MQ_LOG"
+    local n=0 total=0 f size
+    while IFS= read -r f; do
+      [[ -n $f ]] || continue
+      n=$((n + 1)); size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+      total=$((total + size))
+      if (( n > 5 || total > 5242880 )); then rm -f "$f"; fi
+    done < <(ls -t "$dir"/install-*.log "$dir"/transfer-*.log 2>/dev/null)
+  fi
+  export MOORY_INSTALL_LOG="$MQ_LOG"
+}
+mq_trim_log() {
+  [[ -n $MQ_LOG && -f $MQ_LOG ]] || return 0
+  local size
+  size=$(stat -c %s "$MQ_LOG" 2>/dev/null || echo 0)
+  if (( size > 1048576 )); then
+    tail -c 900000 "$MQ_LOG" >"$MQ_LOG.tmp" \
+      && printf '\n[log truncated at size cap]\n' >>"$MQ_LOG.tmp" \
+      && mv "$MQ_LOG.tmp" "$MQ_LOG" && chmod 600 "$MQ_LOG"
+  fi
+}
+mq_bar() {
+  local label=$1 done_steps=$2 total_steps=$3 current=$4
+  local pct=$(( done_steps * 100 / total_steps ))
+  local filled=$(( done_steps * 28 / total_steps )) bar="" i
+  local filled_bar="" empty_bar=""
+  for ((i = 0; i < 28; i++)); do
+    if (( i < filled )); then bar+='━'; filled_bar+='━';
+    else bar+='─'; empty_bar+='─'; fi
+  done
+  if (( MQ_TTY )); then
+    local colour='251;146;60' frame=${MQ_SPINNER:MQ_SPIN%4:1}
+    local status_colour='170;175;185'
+    if [[ $label == Download ]]; then colour='52;211;153'; fi
+    if (( done_steps >= total_steps )); then
+      frame='✔'; status_colour='74;222;128'
+    fi
+    printf '\r\033[K\033[38;2;%sm%-8s\033[0m \033[38;2;%sm%s\033[38;2;55;60;72m%s\033[0m %3d%% (%d/%d) \033[38;2;%sm%s %s\033[0m' \
+      "$colour" "$label" "$colour" "$filled_bar" "$empty_bar" \
+      "$pct" "$done_steps" "$total_steps" "$status_colour" \
+      "$frame" "$current"
+  else
+    printf '%s %s %d%% (%d/%d) %s\n' \
+      "$label" "$bar" "$pct" "$done_steps" "$total_steps" "$current"
+  fi
+}
+mq_finish_line() { (( MQ_TTY )) && printf '\n'; return 0; }
+mq_fail() {
+  mq_finish_line
+  printf '✘ %s failed.\n' "$1" >&2
+  if [[ -n $MQ_LOG && -r $MQ_LOG ]]; then
+    local detail
+    detail=$(grep -Ei 'fatal|error|failed|traceback|exception|denied|not found' \
+      "$MQ_LOG" | tail -n 1 | cut -c1-300 || true)
+    [[ -z $detail ]] || printf '%s\n' "$detail" >&2
+    printf 'Full log: %s\n' "$MQ_LOG" >&2
+  fi
+}
+# Run one named step quietly: output lands in the capped log, the
+# terminal bar animates gently while it runs (terminal only).
+mq_run() {
+  local label=$1 done_steps=$2 total_steps=$3 current=$4
+  shift 4
+  mq_bar "$label" "$done_steps" "$total_steps" "$current"
+  printf '== %s: %s ==\n' "$label" "$current" >>"$MQ_LOG"
+  local status=0
+  if (( ! MQ_TTY )); then
+    "$@" >>"$MQ_LOG" 2>&1 || status=$?
+  else
+    "$@" >>"$MQ_LOG" 2>&1 &
+    local pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      MQ_SPIN=$((MQ_SPIN + 1))
+      mq_bar "$label" "$done_steps" "$total_steps" "$current"
+      sleep 0.2
+    done
+    wait "$pid" || status=$?
+  fi
+  mq_trim_log
+  if (( status != 0 )); then mq_fail "$current"; fi
+  return "$status"
+}
+# --- end quiet progress output ---------------------------------------
 
 # Optional pin + unattended passthrough. Without flags this bootstrap
 # behaves exactly as before: main, interactive. With --ref it installs
@@ -54,8 +154,12 @@ if [[ -n $REF ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y git ca-certificates age
+mq_init_log install
+download_packages() {
+  apt-get update && apt-get install -y git ca-certificates age
+}
+mq_run Download 0 2 "installing system packages" download_packages
+fetch_source() {
 if [[ -d "$INSTALL_DIR/.git" ]]; then
   [[ $(stat -c '%u' "$INSTALL_DIR") -eq 0 ]] || { echo "Unsafe /opt/moory ownership" >&2; exit 1; }
   [[ $(git -C "$INSTALL_DIR" remote get-url origin) == "$REPO_URL" ]] || { echo "Unexpected Moory origin" >&2; exit 1; }
@@ -93,13 +197,16 @@ else
     git clone --depth 1 --branch "$REF" "$REPO_URL" "$INSTALL_DIR"
   fi
 fi
+}
+mq_run Download 1 2 "downloading Moory source" fetch_source
+mq_bar Download 2 2 "download complete"; mq_finish_line
 if [[ -n $REF ]]; then
   HEAD_COMMIT=$(git -C "$INSTALL_DIR" rev-parse --verify HEAD)
   if [[ $REF =~ ^[0-9a-f]{40}$ && $HEAD_COMMIT != "$REF" ]]; then
     die "Checkout is at $HEAD_COMMIT, not the pinned commit $REF"
   fi
   export MOORY_SOURCE_REF="$REF"
-  printf 'Installing pinned Moory source: ref=%s commit=%s\n' "$REF" "$HEAD_COMMIT"
+  printf 'Installing pinned Moory source: ref=%s commit=%s\n' "$REF" "$HEAD_COMMIT" >>"$MQ_LOG"
 fi
 
 INSTALLER_ARGS=()
