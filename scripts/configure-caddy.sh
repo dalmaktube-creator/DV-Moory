@@ -21,14 +21,25 @@ HTTPS_PORT=${3:-$CURRENT_HTTPS_PORT}
 [[ $DOMAIN =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $DOMAIN == *.* && $DOMAIN != *..* ]] || { echo "Usage: $0 mcp.example.com [local-port] [https-port]" >&2; exit 1; }
 [[ $PORT =~ ^[0-9]+$ && $PORT -ge 1024 && $PORT -le 65535 ]] || { echo "Port must be between 1024 and 65535" >&2; exit 1; }
 [[ $HTTPS_PORT =~ ^[1-9][0-9]{1,4}$ && ( $HTTPS_PORT -eq 443 || $HTTPS_PORT -ge 1024 ) && $HTTPS_PORT -le 65535 && $HTTPS_PORT -ne $PORT ]] || { echo "Invalid public HTTPS port or collision with local MCP port" >&2; exit 1; }
-for protocol in tcp udp; do
+# Caddy needs TCP 80 (ACME HTTP-01 + HTTP->HTTPS redirect) as well as
+# TCP+UDP on the HTTPS port. Check both BEFORE rewriting anything and
+# name the program holding the port, so a busy port is a clear stop
+# here instead of a failed Caddy restart (bind error) later. Our own
+# running Caddy is fine: the restart below rebinds its ports.
+check_port_free() {
+  local protocol=$1 port=$2 flags listeners blockers names
   if [[ $protocol == tcp ]]; then flags=-lntp; else flags=-lnup; fi
-  listeners=$(ss -H "$flags" "sport = :$HTTPS_PORT")
-  if [[ -n $listeners ]] && grep -Fv '"caddy"' <<<"$listeners" >/dev/null; then
-    echo "Public HTTPS $protocol port $HTTPS_PORT is occupied; choose another port (for example 9443)" >&2
-    exit 1
-  fi
-done
+  listeners=$(ss -H "$flags" "sport = :$port")
+  blockers=$(grep -Fv '"caddy"' <<<"$listeners" || true)
+  [[ -n ${blockers//[[:space:]]/} ]] || return 0
+  names=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<<"$blockers" \
+    | sort -u | paste -sd, -)
+  echo "Port $port/$protocol is occupied by ${names:-unknown program}; Caddy needs it. Free that port (stop/move that program), then retry." >&2
+  exit 1
+}
+check_port_free tcp 80
+check_port_free tcp "$HTTPS_PORT"
+check_port_free udp "$HTTPS_PORT"
 if [[ $PORT != "$CURRENT_PORT" ]] && ss -lnt 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${PORT}$"; then
   echo "Port $PORT is already in use" >&2
   exit 1

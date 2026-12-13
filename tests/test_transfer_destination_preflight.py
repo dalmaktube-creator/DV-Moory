@@ -130,5 +130,27 @@ class PortCheckEndpointTests(unittest.TestCase):
             "8.8.8.8")
 
 
+
+
+class PreflightHolderNamingTests(unittest.TestCase):
+    def test_port_holders_names_program(self):
+        class Proc:
+            stdout = ('LISTEN 0 4096 *:443 *:* '
+                      'users:(("xray-linux-amd6",pid=9,fd=3))\n')
+        self.assertEqual(
+            NS["port_holders"](443, runner=lambda argv: Proc()),
+            ["xray-linux-amd6"])
+
+    def test_port_holders_unnamed_listener(self):
+        class Proc:
+            stdout = "LISTEN 0 4096 *:80 *:*\n"
+        self.assertEqual(
+            NS["port_holders"](80, runner=lambda argv: Proc()),
+            ["unknown program"])
+
+    def test_preflight_message_names_holder(self):
+        self.assertIn("is in use by", transfer.DEST_PREFLIGHT_PY)
+
+
 if __name__ == "__main__":
     unittest.main()

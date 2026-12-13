@@ -1179,12 +1179,32 @@ def port_free(port):
         except OSError:
             continue
         try:
+            # REUSEADDR: a TIME_WAIT left by our own external probe must
+            # not look like a busy port; a live listener still blocks.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if family == socket.AF_INET6:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
             sock.bind(addr); sock.close(); return True
         except OSError:
             sock.close()
     return False
+
+def port_holders(port, runner=None):
+    """Program names listening on a TCP port (via ss), [] when none or
+    unknown -- only used to name the blocker in the failure message."""
+    import re as _re
+    runner = runner or (lambda argv: subprocess.run(
+        argv, capture_output=True, text=True, timeout=15))
+    try:
+        proc = runner(["ss", "-H", "-lntp", f"sport = :{port}"])
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = proc.stdout if isinstance(proc.stdout, str) else \
+        (proc.stdout or b"").decode(errors="replace")
+    names = sorted(set(_re.findall(r'users:\(\("([^"]+)"', out)))
+    if out.strip() and not names:
+        return ["unknown program"]
+    return names
 
 def ufw_allows(status_text, port):
     if "Status: active" not in status_text:
@@ -1278,6 +1298,7 @@ def external_port_probe(server, token, port, timeout=25):
                          (socket.AF_INET, ("0.0.0.0", port))):
         try:
             listener = socket.socket(family, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if family == socket.AF_INET6:
                 listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
             listener.bind(addr); listener.listen(1); break
@@ -1373,8 +1394,9 @@ def main(argv):
         if port_free(port):
             ok(f"port {port} is free on this server")
         else:
-            bad(f"port {port} is in use; stop that program "
-                "or use a fresh server")
+            holders = ", ".join(port_holders(port)) or "unknown program"
+            bad(f"port {port} is in use by {holders}; stop/move "
+                "that program or use a fresh server")
     if shutil.which("ufw"):
         _, out = run_cmd(["ufw", "status"])
         for port in ports:
@@ -1573,7 +1595,7 @@ fi
 MOORY_TRANSFER_TOKEN={token} python3 - https://{authority} {session["https_port"]} <<'MOORY_PREFLIGHT_EOF'
 {DEST_PREFLIGHT_PY}MOORY_PREFLIGHT_EOF
 download_packages() {{
-  apt-get update && apt-get install -y git curl ca-certificates age python3
+  apt-get update && apt-get install -y git curl ca-certificates age python3 iproute2
 }}
 mq_run Download 1 4 "installing system packages" download_packages
 fetch_source() {{
@@ -2073,42 +2095,79 @@ def _bar(label: str, done: int, total: int, current: str) -> None:
               f"({done}/{total}) {current}", flush=True)
 
 
-def port_listeners(port: int, *, runner=None) -> list[str]:
-    """Program names listening on a TCP port (via ss), [] when free."""
+def port_listeners(port: int, protocol: str = "tcp", *,
+                   runner=None) -> list[str] | None:
+    """Program names listening on a port (via ss), [] when free.
+
+    None means "could not verify" (ss missing/failed): callers must
+    fail closed, never treat an unverifiable port as free.  A listener
+    whose program ss cannot name is reported as "<unknown program>"
+    instead of being silently ignored."""
+    flags = "-lntp" if protocol == "tcp" else "-lnup"
     runner = runner or (lambda cmd: subprocess.run(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15))
     try:
-        proc = runner(["ss", "-H", "-lntp", f"sport = :{port}"])
+        proc = runner(["ss", "-H", flags, f"sport = :{port}"])
     except (OSError, subprocess.TimeoutExpired):
-        return []
+        return None
+    if getattr(proc, "returncode", 0):
+        return None
     out = proc.stdout.decode(errors="replace") \
         if isinstance(proc.stdout, bytes) else (proc.stdout or "")
-    return sorted(set(re.findall(r'users:\(\("([^"]+)"', out)))
+    names = sorted(set(re.findall(r'users:\(\("([^"]+)"', out)))
+    lines = [line for line in out.splitlines() if line.strip()]
+    if lines and not names:
+        return ["<unknown program>"]
+    if any("users:((" not in line for line in lines):
+        names.append("<unknown program>")
+    return sorted(set(names))
 
 
 def check_activation_ready(layout: Layout, manifest: dict, *,
                            listeners=None, validator=None) -> None:
     """Re-check destination ports + Caddy config BEFORE the old server
     freezes.  Regression: preflight saw 80/443 free, but by activation
-    time another program (Xray/psiphon host) had taken port 80, so
-    Caddy failed to bind AFTER the old server was already frozen.
-    Failing here keeps the old server live; fix and rerun the same
-    command (identity/recipient are reused)."""
+    time another program on the destination (Xray/psiphon host) had
+    taken port 80, so Caddy failed to bind AFTER the old server was
+    already frozen and activation needed a manual resume.  Nothing in
+    our own flow holds 80 at that point (the external probe listener
+    closes, `caddy validate` does not bind, and the staged install's
+    package Caddy is whitelisted by name).  Failing here keeps the old
+    server live; fix and rerun the same command (identity/recipient
+    are reused)."""
     real = str(layout.prefix) == "/"
     if not real and listeners is None and validator is None:
         return  # prefixed test layout: no host ports to check
     https_port = int(manifest.get("https_port", 443))
-    for port in sorted({80, https_port}):
-        names = (listeners(port) if listeners is not None
-                 else port_listeners(port))
+    lab = manifest.get("lab") or {}
+    # Caddy needs TCP 80 (HTTP-01 + redirect) and TCP+UDP on the HTTPS
+    # port (HTTP/3); an enabled lab site additionally needs 443.
+    checks = [(80, "tcp"), (https_port, "tcp"), (https_port, "udp")]
+    if lab.get("enabled") and lab.get("domain"):
+        checks += [(443, "tcp"), (443, "udp")]
+    for port, protocol in sorted(set(checks)):
+        if listeners is not None:
+            try:
+                names = listeners(port, protocol)
+            except TypeError:  # older one-argument test doubles
+                names = listeners(port) if protocol == "tcp" else []
+        else:
+            names = port_listeners(port, protocol)
+        if names is None:
+            raise TransferError(
+                f"could not verify whether {protocol.upper()} port "
+                f"{port} on this server is free (ss failed). The old "
+                "server was NOT frozen and is still live. Fix ss / "
+                "iproute2 on this server, then run the same transfer "
+                "command again.")
         blockers = [n for n in names if n != "caddy"]
         if blockers:
             raise TransferError(
-                f"port {port} on this server is now used by "
-                f"{', '.join(blockers)}; Caddy needs it for Moory. "
-                "The old server was NOT frozen and is still live. "
-                f"Free port {port} (stop/move that program), then run "
-                "the same transfer command again.")
+                f"{protocol.upper()} port {port} on this server is "
+                f"now used by {', '.join(blockers)}; Caddy needs it "
+                "for Moory. The old server was NOT frozen and is "
+                f"still live. Free port {port} (stop/move that "
+                "program), then run the same transfer command again.")
     if validator is not None:
         ok, detail = validator()
     elif real and shutil.which("caddy") and \
@@ -2125,6 +2184,45 @@ def check_activation_ready(layout: Layout, manifest: dict, *,
             f"{detail}. The old server was NOT frozen and is still "
             "live. Fix the Caddy config, then run the same transfer "
             "command again.")
+
+
+ACTIVATION_RETRY_DELAYS = (5, 10, 20, 40, 60)
+
+
+def activate_with_retry(layout: Layout, manifest: dict, *,
+                        activator=None, checker=None,
+                        delays=ACTIVATION_RETRY_DELAYS,
+                        sleep=time.sleep, print_fn=print) -> None:
+    """Activate, retrying automatically instead of demanding a manual
+    resume.  A port grabbed between the pre-freeze check and cutover
+    (or a transient bind/restart race) gets a bounded window -- about
+    two minutes -- during which the holder is named on every attempt
+    so the owner can free it live; activation then completes by
+    itself.  Only after the window is the error raised, with the
+    resume instructions.  Retrying is safe: activation is idempotent
+    (service enable + Caddy site rewrite/restart) and the transfer
+    state is written only on success."""
+    activator = activator or activate_new
+    checker = checker or check_activation_ready
+    last: TransferError | None = None
+    for attempt in range(len(delays) + 1):
+        try:
+            checker(layout, manifest)
+            activator(layout, manifest)
+            return
+        except TransferError as exc:
+            last = exc
+            if attempt >= len(delays):
+                break
+            delay = delays[attempt]
+            print_fn(f"Activation attempt {attempt + 1} did not "
+                     f"finish: {exc}")
+            print_fn(f"Retrying automatically in {delay}s "
+                     f"(attempt {attempt + 2}/{len(delays) + 1}); "
+                     "free the named port now if one is listed. "
+                     "Do not change DNS yet.")
+            sleep(delay)
+    raise last  # type: ignore[misc]
 
 
 def _manifest_file(layout: Layout) -> Path:
@@ -2144,9 +2242,8 @@ def resume_activation(layout: Layout) -> dict:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise TransferError(f"saved transfer manifest is unreadable: {exc}")
-    check_activation_ready(layout, manifest)
     repair_and_verify_repos(layout)
-    activate_new(layout, manifest)
+    activate_with_retry(layout, manifest)
     return {"state": "active", "epoch": manifest.get("epoch"),
             "manifest": manifest}
 
@@ -2180,6 +2277,10 @@ def receive(layout: Layout, server: str, token: str, *,
          "download complete")
     print(f"✓ Bundle verified: epoch {manifest['epoch']}, "
           f"{len(payload)} files, pinned commit {manifest['source_commit'][:8]}")
+    # Fail fast, before the long staged install/clones: if another
+    # program already holds 80/443 here, say so (by name) while the
+    # old server is still live instead of after staging.
+    check_activation_ready(layout, manifest)
     apply_bundle(layout, manifest, payload, state="staging")
     if not skip_install:
         staged_install(layout, manifest)
@@ -2225,7 +2326,7 @@ def receive(layout: Layout, server: str, token: str, *,
     repair_and_verify_repos(layout)
     print("✓ Final delta applied. Activating this server...")
     try:
-        activate_new(layout, manifest)
+        activate_with_retry(layout, manifest)
     except TransferError as exc:
         raise TransferError(
             f"{exc}\nActivation did not finish. The old server is "

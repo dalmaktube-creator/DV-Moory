@@ -392,7 +392,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 install_packages() {
-  apt-get update && NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl caddy age
+  apt-get update && NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl caddy age iproute2
 }
 mq_run Install 0 4 "installing system packages" install_packages
 python3 - <<'PY'
