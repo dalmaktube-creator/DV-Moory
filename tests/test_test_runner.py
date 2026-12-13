@@ -62,6 +62,26 @@ class ParserTests(unittest.TestCase):
         full = runner.format_job(job, "full", maximum_chars=2000)
         self.assertLessEqual(len(full["output"]), 2000)
 
+    def test_human_summary_lines(self):
+        base = {"project": "dv-moory",
+                "selectors": ["tests/test_a.py", "tests/test_b.py"]}
+        passed = runner.format_job(
+            {**base, "status": "passed",
+             "output": "test_a (t.T) ... ok\n\nRan 1 test in 0.5s\n\nOK\n"})
+        self.assertEqual(
+            passed["summary"],
+            "✔ 1 passed in 0.5s — dv-moory, 2 test file(s)")
+        failed = runner.format_job(
+            {**base, "status": "failed", "output": SAMPLE})
+        self.assertTrue(failed["summary"].startswith(
+            "✖ 2 failed, 1 passed"), failed["summary"])
+        self.assertIn("first:", failed["summary"])
+        queued = runner.format_job({**base, "status": "queued"})
+        self.assertIn("queued", queued["summary"])
+        error = runner.format_job(
+            {**base, "status": "error", "error": "broker down"})
+        self.assertIn("broker down", error["summary"])
+
 
 class StagingTests(unittest.TestCase):
     def test_stage_excludes_git_secrets_symlinks(self):

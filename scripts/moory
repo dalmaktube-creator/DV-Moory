@@ -531,8 +531,11 @@ recent_test_jobs() {
   python3 - "$TEST_JOBS_DIR" <<'PYEOF'
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
+MARKS = {"passed": "✔", "failed": "✖", "error": "✖", "timeout": "✖",
+         "cancelled": "■", "queued": "◌", "running": "◌"}
 directory = Path(sys.argv[1])
 try:
     entries = sorted(directory.glob("*.json"),
@@ -549,13 +552,21 @@ for entry in entries:
         continue
     if not isinstance(job, dict):
         continue
-    exit_code = job.get("exit_code")
-    print("  {job_id}  {project}  {status}  {created}  exit={exit}".format(
-        job_id=str(job.get("job_id", entry.stem))[:16],
-        project=str(job.get("project", "?"))[:20],
-        status=str(job.get("status", "?"))[:12],
-        created=str(job.get("created_at", ""))[:19],
-        exit="-" if exit_code is None else exit_code))
+    status = str(job.get("status", "?"))
+    selectors = job.get("selectors") or []
+    scope = f"{len(selectors)} file(s)" if selectors else "all tests"
+    created = str(job.get("created_at", ""))[:16].replace("T", " ")
+    took = ""
+    try:
+        start = datetime.fromisoformat(str(job.get("started_at", "")))
+        finish = datetime.fromisoformat(str(job.get("finished_at", "")))
+        took = f" · {(finish - start).total_seconds():.1f}s"
+    except ValueError:
+        pass
+    print("  {mark} {status:<9} {project} · {scope} · {created}{took}"
+          .format(mark=MARKS.get(status, "?"), status=status[:9],
+                  project=str(job.get("project", "?"))[:20],
+                  scope=scope, created=created, took=took))
     shown += 1
 if not shown:
     print("  No test jobs yet.")
