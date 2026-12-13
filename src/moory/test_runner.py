@@ -230,6 +230,42 @@ def parse_unittest_output(text: str) -> dict[str, Any]:
     }
 
 
+def human_summary(job: dict[str, Any],
+                  parsed: dict[str, Any] | None) -> str:
+    """One short human line for a job (clig.dev: brief success,
+    actionable failure; machine fields stay beside it)."""
+    status = str(job.get("status") or "unknown")
+    project = str(job.get("project") or "?")
+    selectors = job.get("selectors") or []
+    scope = (f"{len(selectors)} test file(s)" if selectors
+             else "all tests")
+    if status in {"queued", "running", "cancelling"}:
+        return f"◌ {status} — {project}, {scope}"
+    if status == "cancelled":
+        return f"■ cancelled — {project}, {scope}"
+    if status == "timeout":
+        return f"✖ timed out — {project}, {scope}; split the selection"
+    if status == "error" or parsed is None:
+        error = str(job.get("error") or "no test output").strip()
+        return f"✖ error — {project}, {scope}: {error[:160]}"
+    duration = parsed.get("duration_seconds")
+    took = f" in {duration:.1f}s" if isinstance(duration, (int, float)) \
+        else ""
+    if parsed.get("verdict") == "passed":
+        skipped = parsed.get("skipped") or 0
+        extra = f", {skipped} skipped" if skipped else ""
+        return (f"✔ {parsed.get('passed', 0)} passed{extra}{took} "
+                f"— {project}, {scope}")
+    failed = (parsed.get("failed") or 0) + (parsed.get("errors") or 0)
+    causes = parsed.get("root_causes") or []
+    first = ""
+    if causes:
+        first = f"; first: {causes[0].get('test', '')} — " \
+                f"{causes[0].get('message', '')}"[:200]
+    return (f"✖ {failed} failed, {parsed.get('passed', 0)} passed{took} "
+            f"— {project}, {scope}{first}")
+
+
 def format_job(job: dict[str, Any], detail: str = "summary",
                maximum_chars: int = 20_000) -> dict[str, Any]:
     """Shape a broker job for the agent with the usual detail budgets."""
@@ -242,6 +278,7 @@ def format_job(job: dict[str, Any], detail: str = "summary",
     shown = output[-budget:] if budget else ""
     return {
         "ok": job.get("status") not in {"error"},
+        "summary": human_summary(job, parsed),
         "job_id": job.get("job_id"),
         "project": job.get("project"),
         "profile_id": job.get("profile_id"),
