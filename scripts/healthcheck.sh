@@ -72,11 +72,47 @@ printf 'Moory autostart: '; systemctl is-enabled moory || true
 printf 'Caddy autostart: '
 if [[ $CADDY_EXPECTED -eq 1 ]]; then systemctl is-enabled caddy || true; else echo "not expected"; fi
 printf 'MCP listener on port %s: ' "$PORT"; ss -lnt 2>/dev/null | grep -q "127.0.0.1:${PORT}" && echo listening || echo unavailable
-printf 'Projects registry: '; test -r "$ROOT/config/projects.json" && echo readable || echo unavailable
+# Self-heal registry ownership: a root rewrite (activation rollback
+# on the real server) left projects.json root:root 640 and the
+# service crash-looped on PermissionError while this check, running
+# as root, still called it readable.  Repair like logs/repos, then
+# prove readability as the service user itself.
+if [[ ${EUID} -eq 0 && -d $ROOT/config && ! -L $ROOT/config ]]; then
+  install -d -o root -g moory -m 750 "$ROOT/config" || true
+  if [[ -f $ROOT/config/projects.json && ! -L $ROOT/config/projects.json ]]; then
+    chown root:moory "$ROOT/config/projects.json" 2>/dev/null || true
+    chmod 640 "$ROOT/config/projects.json" 2>/dev/null || true
+  fi
+  for policy_file in /etc/moory/test-execution.json /etc/moory/test-resources.json; do
+    if [[ -f $policy_file && ! -L $policy_file ]]; then
+      chown root:moory "$policy_file" 2>/dev/null || true
+      chmod 640 "$policy_file" 2>/dev/null || true
+    fi
+  done
+fi
+printf 'Projects registry: '
+if command -v runuser >/dev/null && id moory >/dev/null 2>&1; then
+  if runuser -u moory -- test -r "$ROOT/config/projects.json"; then
+    echo readable
+  else
+    echo unavailable
+    fail "projects registry is not readable by moory"
+  fi
+else
+  test -r "$ROOT/config/projects.json" && echo readable || echo unavailable
+fi
 # Test execution (phase 2b) is off by default; only an enabled policy
 # makes broker health a gate, so a disabled broker never fails updates.
 printf 'Test execution: '
-if grep -q '"enabled": true' /etc/moory/test-execution.json 2>/dev/null; then
+policy_enabled=0
+if [[ -f /etc/moory/test-execution.json ]]; then
+  if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("enabled") is True else 1)' /etc/moory/test-execution.json 2>/dev/null; then
+    policy_enabled=1
+  elif ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' /etc/moory/test-execution.json 2>/dev/null; then
+    fail "test execution policy is not valid JSON"
+  fi
+fi
+if [[ $policy_enabled -eq 1 ]]; then
   if systemctl is-active --quiet moory-test-broker && test -S /run/moory-test-broker/broker.sock; then
     echo enabled
   else

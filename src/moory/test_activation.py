@@ -15,6 +15,7 @@ here runs on install or update.
 from __future__ import annotations
 
 import argparse
+import grp
 import json
 import os
 import sys
@@ -53,13 +54,45 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
+def _repair_root_owned(path: Path, mode: int) -> None:
+    """Keep operator files readable by the moory service group.
+
+    Activation runs as root and rewrites the registry/policy/resources
+    atomically.  A plain ``os.replace`` of a fresh root-owned temp file
+    silently changed ``projects.json`` from ``root:moory`` 640 to
+    ``root:root`` 640 on the real server; after the rollback rewrite
+    the service crash-looped on PermissionError.  When running as
+    root, every rewritten operator file is therefore forced back to
+    ``root:moory`` with the intended mode *before* the atomic replace,
+    so no instant exists where the service cannot read it.  The
+    registry parent (``config/``) is repaired the same way
+    (``root:moory`` 750) so traversal cannot be lost either.
+    Non-root runs (tests) keep the caller's ownership.
+    """
+    if os.geteuid() != 0:
+        return
+    try:
+        gid = grp.getgrnam("moory").gr_gid
+    except KeyError:
+        return
+    os.chown(path, 0, gid)
+    os.chmod(path, mode)
+    if path.name == "projects.json":
+        parent = path.parent
+        if parent.is_dir() and not parent.is_symlink():
+            os.chown(parent, 0, gid)
+            os.chmod(parent, 0o750)
+
+
 def _write_json_atomic(path: Path, payload: Any, mode: int = 0o640) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n",
                    encoding="utf-8")
     os.chmod(tmp, mode)
+    _repair_root_owned(tmp, mode)
     os.replace(tmp, path)
+    _repair_root_owned(path, mode)
 
 
 def _write_text_atomic(path: Path, text: str, mode: int = 0o644) -> None:

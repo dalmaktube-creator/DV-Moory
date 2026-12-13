@@ -54,11 +54,32 @@ print("Backup registry validation passed")
 PY
 BACKUP="$PROJECTS_FILE.before-restore-$(date +%Y%m%d-%H%M%S)"
 cp -a "$PROJECTS_FILE" "$BACKUP"
+install -d -o root -g moory -m 750 "$ROOT/config"
 install -o root -g moory -m 640 "$RESTORED" "$PROJECTS_FILE"
-if ! systemctl restart moory.service || ! /usr/local/lib/moory/healthcheck.sh; then
+# Poll the health gate (60s, like update/activation): a single instant
+# check right after restart fails a still-starting healthy service.
+wait_healthy() {
+  local deadline=$((SECONDS + 60)) out=""
+  while (( SECONDS < deadline )); do
+    if out=$(/usr/local/lib/moory/healthcheck.sh 2>&1); then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    systemctl is-failed --quiet moory.service 2>/dev/null && break
+    sleep 1
+  done
+  printf '%s\n' "$out" >&2
+  return 1
+}
+if ! systemctl restart moory.service || ! wait_healthy; then
   echo "Restore health check failed; rolling back registry" >&2
+  install -d -o root -g moory -m 750 "$ROOT/config"
   install -o root -g moory -m 640 "$BACKUP" "$PROJECTS_FILE"
-  systemctl restart moory.service || true
+  if systemctl restart moory.service && wait_healthy; then
+    echo "Rollback complete: previous registry restored and Moory is healthy" >&2
+  else
+    echo "Rollback could not prove Moory healthy. Inspect: journalctl -u moory -n 50 --no-pager" >&2
+  fi
   exit 1
 fi
 trap - EXIT
