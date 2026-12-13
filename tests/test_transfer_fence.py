@@ -99,5 +99,68 @@ class FenceTests(unittest.TestCase):
         self.assertFalse(self.new.p("etc/moory/transfer-age.key").exists())
 
 
+
+
+class FinalAuditRollbackTests(unittest.TestCase):
+    """Final audit, category 3: menu + CLI rollback paths."""
+
+    def setUp(self):
+        FenceTests.setUp(self)
+
+    def full_transfer(self):
+        return FenceTests.full_transfer(self)
+
+    def test_menu_rollback_passes_force_after_confirm(self):
+        root = Path(transfer.__file__).resolve().parent.parent
+        menu = (root / "scripts/moory").read_text(encoding="utf-8")
+        self.assertIn("transfer.py rollback --force", menu)
+        self.assertIn("New server took NO writes", menu)
+
+    def test_rollback_strips_route_and_says_next_step(self):
+        self.full_transfer()
+        backup = self.old.p("etc/moory/moory.caddy.pre-transfer")
+        # Real flow: backup was taken while /t/ route was live.
+        backup.write_text(
+            "https://moory.example.org:443 {\n"
+            "    handle_path /t/* {\n"
+            "        reverse_proxy 127.0.0.1:8799\n    }\n"
+            "    reverse_proxy 127.0.0.1:8787 {\n    }\n}\n")
+        out = transfer.rollback_old(self.old, force=True)
+        site = self.old.p("etc/caddy/conf.d/moory.caddy").read_text()
+        self.assertNotIn("handle_path /t/*", site)
+        self.assertIn("reverse_proxy 127.0.0.1:8787", site)
+        self.assertIn("point", out["next"])
+        self.assertIn("back to THIS server", out["next"])
+
+    def test_rollback_missing_backup_stops_still_fenced(self):
+        self.full_transfer()
+        self.old.p("etc/moory/moory.caddy.pre-transfer").unlink()
+        with self.assertRaisesRegex(transfer.TransferError,
+                                    "still fenced"):
+            transfer.rollback_old(self.old, force=True)
+        self.assertEqual(self.old.transfer_state()["state"], "fenced")
+
+    def test_rollback_reload_failure_stays_fenced_and_retryable(self):
+        self.full_transfer()
+        def runner(cmd, **kwargs):
+            if cmd[:2] == ["systemctl", "reload"]:
+                raise transfer.TransferError("reload boom")
+        with self.assertRaises(transfer.TransferError):
+            transfer.rollback_old(self.old, force=True, runner=runner)
+        self.assertEqual(self.old.transfer_state()["state"], "fenced")
+        site = self.old.p("etc/caddy/conf.d/moory.caddy").read_text()
+        self.assertIn("503", site)  # maintenance restored, not half-live
+        out = transfer.rollback_old(self.old, force=True)
+        self.assertEqual(out["state"], "active")
+
+    def test_rollback_service_start_failure_stays_fenced(self):
+        self.full_transfer()
+        def runner(cmd, **kwargs):
+            if cmd[:3] == ["systemctl", "enable", "--now"]:
+                raise transfer.TransferError("start boom")
+        with self.assertRaises(transfer.TransferError):
+            transfer.rollback_old(self.old, force=True, runner=runner)
+        self.assertEqual(self.old.transfer_state()["state"], "fenced")
+
 if __name__ == "__main__":
     unittest.main()
