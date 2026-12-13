@@ -55,7 +55,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y git ca-certificates
+apt-get install -y git ca-certificates age
 if [[ -d "$INSTALL_DIR/.git" ]]; then
   [[ $(stat -c '%u' "$INSTALL_DIR") -eq 0 ]] || { echo "Unsafe /opt/moory ownership" >&2; exit 1; }
   [[ $(git -C "$INSTALL_DIR" remote get-url origin) == "$REPO_URL" ]] || { echo "Unexpected Moory origin" >&2; exit 1; }

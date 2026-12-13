@@ -45,6 +45,14 @@ class FastUpdateScriptTests(unittest.TestCase):
         self.assertIn('mv "$NEXT_VENV" "$ROOT/venv"', UPDATE)
         self.assertIn("relocate_venv", UPDATE)
 
+    def test_update_and_install_guarantee_age_dependency(self):
+        # Regression: pre-age installs never received age from an
+        # update, so transfer failed at /hello on the new server.
+        self.assertIn("ensure_age_dependency", UPDATE)
+        self.assertIn("apt-get install --no-upgrade -y age", UPDATE)
+        self.assertIn("command -v age-keygen", UPDATE)
+        self.assertRegex(INSTALL, r"apt-get install[^\n]*\bage\b")
+
     def test_rollback_and_health_gate_kept(self):
         self.assertIn("rollback() {", UPDATE)
         self.assertIn("VENV_SWAPPED", UPDATE)
