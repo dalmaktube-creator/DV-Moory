@@ -112,12 +112,44 @@ if [[ -f /etc/moory/test-execution.json ]]; then
     fail "test execution policy is not valid JSON"
   fi
 fi
+# Prove the real client path, not just that root can see a socket:
+# the broker unit creates /run/moory-test-broker as root:root 750
+# (RuntimeDirectory), so a root:moory 660 socket inside it was still
+# unreachable for the moory service user and every run_tests call
+# failed broker_unavailable while this check said "enabled".
+# Self-heal the directory group like the registry above, then ping
+# the broker as moory itself (peer-uid checked broker-side).
+broker_socket=${MOORY_TEST_BROKER_SOCKET:-/run/moory-test-broker/broker.sock}
+broker_dir=$(dirname "$broker_socket")
+if [[ ${EUID} -eq 0 && -d $broker_dir && ! -L $broker_dir ]]; then
+  chown root:moory "$broker_dir" 2>/dev/null || true
+  chmod 750 "$broker_dir" 2>/dev/null || true
+fi
+broker_ping() {
+  local ping_code='import json,socket,sys
+s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(2)
+s.connect(sys.argv[1]); s.sendall(b"{\"action\": \"ping\"}\n")
+data=b""
+while b"\n" not in data:
+    chunk=s.recv(4096)
+    if not chunk: break
+    data+=chunk
+resp=json.loads(data.decode())
+sys.exit(0 if resp.get("ok") is True and resp.get("enabled") is True else 1)'
+  if [[ ${EUID} -eq 0 ]] && command -v runuser >/dev/null && id moory >/dev/null 2>&1; then
+    runuser -u moory -- python3 -c "$ping_code" "$broker_socket" 2>/dev/null
+  elif [[ $(id -un 2>/dev/null) == moory ]]; then
+    python3 -c "$ping_code" "$broker_socket" 2>/dev/null
+  else
+    return 1
+  fi
+}
 if [[ $policy_enabled -eq 1 ]]; then
-  if systemctl is-active --quiet moory-test-broker && test -S /run/moory-test-broker/broker.sock; then
+  if systemctl is-active --quiet moory-test-broker && broker_ping; then
     echo enabled
   else
     echo "enabled but broker unavailable"
-    fail "test broker is enabled but not active"
+    fail "test broker is enabled but not active or not reachable by moory"
   fi
 else
   echo disabled

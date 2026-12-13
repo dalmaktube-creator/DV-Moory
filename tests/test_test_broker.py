@@ -21,6 +21,22 @@ import test_broker as broker_mod  # noqa: E402
 import test_profiles as tp  # noqa: E402
 
 
+class SocketParentTests(unittest.TestCase):
+    def test_socket_parent_group_and_mode(self):
+        # Regression: RuntimeDirectory made /run/moory-test-broker
+        # root:root 750; the root:moory 660 socket inside was
+        # unreachable for moory (no directory traversal), so every
+        # run_tests failed broker_unavailable. The parent must be
+        # group moory (here: our own group) with mode 750.
+        with tempfile.TemporaryDirectory() as tmp:
+            socket_path = Path(tmp) / "run" / "broker.sock"
+            gid = os.getgid()
+            broker_mod._prepare_socket_parent(socket_path, gid)
+            stat = socket_path.parent.stat()
+            self.assertEqual(stat.st_gid, gid)
+            self.assertEqual(stat.st_mode & 0o777, 0o750)
+
+
 class FakeRunner:
     def __init__(self, exit_code=0, output=b"Ran 1 test\nOK\n", delay=0.0):
         self.exit_code = exit_code

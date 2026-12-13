@@ -1039,18 +1039,38 @@ def handle_request(broker: Broker, request: dict[str, Any]) -> dict[str, Any]:
     raise BrokerError("invalid_request", f"unknown action {action!r}")
 
 
+def _prepare_socket_parent(socket_path: Path, gid: int) -> None:
+    """Make the socket directory traversable by the moory group.
+
+    systemd creates RuntimeDirectory=moory-test-broker as root:root
+    750 (the broker unit runs as root), so the root:moory 660 socket
+    inside it was unreachable for the moory service user: it could
+    not even enter the directory, and every run_tests call failed
+    broker_unavailable while health (running as root) saw a socket.
+    The directory stays 750, owned root:moory; the socket itself
+    stays 660 root:moory and the peer uid is still checked.
+    """
+    parent = socket_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    os.chown(parent, -1, gid)
+    os.chmod(parent, 0o750)
+
+
 def serve(policy: Policy) -> int:
     broker = Broker(policy)
     socket_path = Path(policy.socket_path)
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        gid = grp.getgrnam("moory").gr_gid
+    except KeyError as error:
+        raise BrokerError(
+            "invalid_policy",
+            "moory group does not exist; broker socket cannot be "
+            "made reachable for the moory service user") from error
+    _prepare_socket_parent(socket_path, gid)
     socket_path.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(socket_path))
-    try:
-        gid = grp.getgrnam("moory").gr_gid
-        os.chown(socket_path, 0, gid)
-    except (KeyError, OSError):
-        pass
+    os.chown(socket_path, -1, gid)
     os.chmod(socket_path, 0o660)
     server.listen(16)
     allowed_uid = policy.allowed_uid

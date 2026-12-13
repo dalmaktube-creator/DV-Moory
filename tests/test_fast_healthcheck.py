@@ -65,6 +65,19 @@ class FastHealthcheckTests(unittest.TestCase):
         ):
             self.assertIn(marker, HEALTH)
 
+    def test_broker_health_pings_as_moory(self):
+        # Regression: health ran as root and only test -S the socket,
+        # while /run/moory-test-broker was root:root 750, so moory
+        # could not enter it and run_tests always failed
+        # broker_unavailable under a green health check. Health must
+        # connect and ping as the moory user itself.
+        self.assertIn("broker_ping", HEALTH)
+        self.assertIn("runuser -u moory -- python3 -c", HEALTH)
+        self.assertIn('"action": "ping"', HEALTH)
+        self.assertIn("chown root:moory \"$broker_dir\"", HEALTH)
+        self.assertNotIn(
+            "test -S /run/moory-test-broker/broker.sock", HEALTH)
+
 
 if __name__ == "__main__":
     unittest.main()
