@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +104,21 @@ class BrokerFixture(unittest.TestCase):
                 return job
             time.sleep(0.02)
         self.fail(f"job {job_id} never finished: {self.broker.status(job_id)}")
+
+    def run_self_test(self, runner, slice_exists=True, moory_user=True):
+        slice_file = self.root / "moory-tests.slice"
+        if slice_exists:
+            slice_file.write_text("[Slice]\n")
+        def getpwnam(name):
+            if not moory_user:
+                raise KeyError(name)
+            return mock.Mock(pw_uid=1000)
+        with mock.patch.object(broker_mod, "systemd_preflight",
+                               lambda: ""), \
+                mock.patch.object(broker_mod, "SLICE_UNIT_PATH",
+                                  slice_file), \
+                mock.patch.object(broker_mod.pwd, "getpwnam", getpwnam):
+            return broker_mod.escape_self_test(self.policy, runner=runner)
 
 
 class SandboxPropertyTests(BrokerFixture):
@@ -321,16 +337,78 @@ class BrokerBehaviourTests(BrokerFixture):
             self.assertIn("PrivateNetwork=yes", properties)
             checks = {"uid_not_root": True, "network_blocked": True}
             return broker_mod.RunResult(0, (json.dumps(checks) + "\n").encode())
-        # Preflight needs a real systemd host; stub it for the unit test.
-        original = broker_mod.systemd_preflight
-        broker_mod.systemd_preflight = lambda: ""
-        try:
-            report = broker_mod.escape_self_test(self.policy, runner=fake)
-        finally:
-            broker_mod.systemd_preflight = original
+        report = self.run_self_test(fake)
         self.assertTrue(report["ok"])
         self.assertTrue(
             (self.policy.state_dir / "escape-test.json").exists())
+
+    def test_self_test_empty_output_names_the_unit_and_journal(self):
+        # Regression: the first real-server run reported only
+        # checks={} with an empty error when the unit died before
+        # the probe printed anything.
+        report = self.run_self_test(
+            lambda *a: broker_mod.RunResult(1, b""))
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["checks"], {})
+        self.assertIn("produced no output", report["error"])
+        self.assertIn("journalctl -u moory-test-selftest-",
+                      report["error"])
+        self.assertIn(report["unit"], report["error"])
+
+    def test_self_test_garbage_output_shows_tail(self):
+        report = self.run_self_test(
+            lambda *a: broker_mod.RunResult(1, b"Failed to set up mount namespacing\n"))
+        self.assertFalse(report["ok"])
+        self.assertIn("produced no checks", report["error"])
+        self.assertIn("mount namespacing", report["error"])
+
+    def test_self_test_failing_check_is_named(self):
+        checks = {"uid_not_root": True, "network_blocked": False}
+        report = self.run_self_test(
+            lambda *a: broker_mod.RunResult(
+                1, (json.dumps(checks) + "\n").encode()))
+        self.assertFalse(report["ok"])
+        self.assertIn("failing escape checks: network_blocked",
+                      report["error"])
+
+    def test_self_test_provisions_traversal_for_dynamic_user(self):
+        # A strict root umask can leave jobs_dir without other-x, so
+        # the DynamicUser unit dies in CHDIR.  The self-test must
+        # provision traversal (0o711) itself.
+        self.policy.jobs_dir.mkdir(parents=True)
+        os.chmod(self.policy.jobs_dir, 0o700)
+        seen = {}
+
+        def fake(unit, properties, argv, cap, timeout):
+            seen["jobs"] = self.policy.jobs_dir.stat().st_mode & 0o111
+            probe_dir = Path(argv[1]).parent.parent
+            seen["probe"] = probe_dir.stat().st_mode & 0o111
+            checks = {"uid_not_root": True}
+            return broker_mod.RunResult(
+                0, (json.dumps(checks) + "\n").encode())
+
+        report = self.run_self_test(fake)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(seen, {"jobs": 0o111, "probe": 0o111})
+        self.assertEqual(
+            self.policy.jobs_dir.stat().st_mode & 0o777, 0o711)
+
+    def test_self_test_missing_slice_fails_closed_with_cause(self):
+        calls = []
+        report = self.run_self_test(
+            lambda *a: calls.append(a), slice_exists=False)
+        self.assertFalse(report["ok"])
+        self.assertEqual(calls, [])
+        self.assertIn("moory-tests.slice", report["error"])
+        self.assertIn("menu option 5", report["error"])
+
+    def test_self_test_missing_moory_user_fails_closed_with_cause(self):
+        calls = []
+        report = self.run_self_test(
+            lambda *a: calls.append(a), moory_user=False)
+        self.assertFalse(report["ok"])
+        self.assertEqual(calls, [])
+        self.assertIn("'moory' user does not exist", report["error"])
 
 
 class InstallerTests(unittest.TestCase):
