@@ -354,7 +354,11 @@ def sandbox_properties(policy: Policy, profile: dict[str, Any],
         (venv / "pyvenv.cfg").is_file() and not venv.is_symlink()
     # Execute the real install path and bind the venv read-only at
     # that same path; never invent a destination that may not exist.
-    python = str(venv_python) if use_venv else "/usr/bin/python3"
+    # A profile that names an operator venv never falls back to a
+    # different interpreter: missing venv means the job fails closed
+    # (preflight names the fix), not silently wrong dependencies.
+    python = str(venv_python) if use_venv or profile.get("venv") \
+        else "/usr/bin/python3"
     pythonpath = [str(snapshot)] + [
         str(snapshot / entry) for entry in profile.get("pythonpath", [])
         if entry != "."]
