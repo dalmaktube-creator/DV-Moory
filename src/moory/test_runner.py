@@ -25,10 +25,13 @@ except ImportError:
 MAX_SNAPSHOT_FILES = 20_000
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOT_FILE_BYTES = 32 * 1024 * 1024
-SENSITIVE_NAMES = {".env", ".ssh", ".npmrc", ".pypirc", "auth.json",
-                   "credentials", "credentials.json", "id_rsa",
-                   "id_ed25519", "secrets", "service-account.json"}
-SENSITIVE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore")
+SENSITIVE_NAMES = {".env", ".ssh", ".npmrc", ".pypirc", ".netrc",
+                   ".git-credentials", "auth.json", "credentials",
+                   "credentials.json", "id_rsa", "id_ed25519", "secrets",
+                   "service-account.json", "wallet.dat"}
+SENSITIVE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore",
+                      ".db", ".sqlite", ".sqlite3", ".bak", ".backup",
+                      ".dump", ".token")
 JOB_ID_RE = re.compile(r"[a-f0-9]{32}\Z")
 
 
@@ -44,25 +47,16 @@ def _is_sensitive(relative: Path) -> bool:
         relative.name.lower().endswith(SENSITIVE_SUFFIXES)
 
 
-def _fingerprint(root: Path, files: list[str]) -> str:
-    digest = hashlib.sha256()
-    for relative in files:
-        path = root / relative
-        digest.update(relative.encode())
-        digest.update(b"\0")
-        try:
-            with open(path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        except OSError:
-            digest.update(b"<missing>")
-        digest.update(b"\0")
-    return digest.hexdigest()
-
-
 def stage_snapshot(project_root: Path, files: list[str],
                    dest: Path) -> dict[str, Any]:
-    """Copy ``files`` into ``dest``; refuse a tree that changes mid-copy."""
+    """Copy ``files`` into ``dest`` in one pass.
+
+    Content hash is computed while copying (the Bazel-style
+    content-addressed snapshot pattern), so each file is read once,
+    not three times.  A per-file stat guard (inode, size, mtime)
+    refuses a tree that changes mid-copy; the fingerprint always
+    describes the bytes actually staged.
+    """
     clean: list[str] = []
     skipped = 0
     for relative in files:
@@ -78,17 +72,21 @@ def stage_snapshot(project_root: Path, files: list[str],
     clean = sorted(dict.fromkeys(clean))
     if len(clean) > MAX_SNAPSHOT_FILES:
         raise RunnerError("snapshot_too_large", "snapshot exceeds file cap")
-    before = _fingerprint(project_root, clean)
     dest.mkdir(parents=True, mode=0o750)
     total = 0
     copied = 0
+    digest = hashlib.sha256()
     try:
         for relative in clean:
             source = project_root / relative
+            digest.update(relative.encode())
+            digest.update(b"\0")
             if source.is_symlink() or not source.is_file():
                 skipped += 1
+                digest.update(b"<missing>\0")
                 continue
-            size = source.stat().st_size
+            before = source.stat()
+            size = before.st_size
             if size > MAX_SNAPSHOT_FILE_BYTES:
                 raise RunnerError("snapshot_too_large",
                                   f"snapshot file too large: {relative}")
@@ -98,21 +96,29 @@ def stage_snapshot(project_root: Path, files: list[str],
                                   "snapshot exceeds size cap")
             target = dest / relative
             target.parent.mkdir(parents=True, exist_ok=True)
+            written = 0
             with open(source, "rb") as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst, 1024 * 1024)
-            if source.stat().st_mode & 0o111:
+                for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    dst.write(chunk)
+                    written += len(chunk)
+            after = source.stat()
+            if written != size or (before.st_ino, before.st_size,
+                                    before.st_mtime_ns) != (
+                    after.st_ino, after.st_size, after.st_mtime_ns):
+                raise RunnerError(
+                    "tree_changed",
+                    "working tree changed while staging; retry when "
+                    "it is stable")
+            digest.update(b"\0")
+            if before.st_mode & 0o111:
                 target.chmod(0o750)
             copied += 1
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         raise
-    if _fingerprint(project_root, clean) != before:
-        shutil.rmtree(dest, ignore_errors=True)
-        raise RunnerError(
-            "tree_changed",
-            "working tree changed while staging; retry when it is stable")
     return {"files": copied, "bytes": total, "skipped": skipped,
-            "fingerprint": before}
+            "fingerprint": digest.hexdigest()}
 
 
 class BrokerClient:

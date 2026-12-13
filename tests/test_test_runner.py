@@ -82,6 +82,24 @@ class StagingTests(unittest.TestCase):
             self.assertFalse((dest / ".env").exists())
             self.assertEqual(len(info["fingerprint"]), 64)
 
+    def test_stage_excludes_databases_backups_tokens_and_hash_is_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir(parents=True)
+            (root / "test_a.py").write_text("x=1\n")
+            for name in ("app.db", "data.sqlite3", "old.bak",
+                         "dump.dump", "api.token", ".netrc"):
+                (root / name).write_text("secret\n")
+            files = ["test_a.py", "app.db", "data.sqlite3", "old.bak",
+                     "dump.dump", "api.token", ".netrc"]
+            first = runner.stage_snapshot(root, files, Path(tmp) / "s1")
+            second = runner.stage_snapshot(root, files, Path(tmp) / "s2")
+            self.assertEqual(first["files"], 1)
+            self.assertEqual(first["skipped"], 6)
+            self.assertEqual(first["fingerprint"], second["fingerprint"])
+            for name in files[1:]:
+                self.assertFalse((Path(tmp) / "s1" / name).exists())
+
 
 class FakeBroker:
     def __init__(self):
