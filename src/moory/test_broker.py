@@ -76,6 +76,7 @@ SENSITIVE_NAMES = {".env", ".ssh", ".npmrc", ".pypirc", "auth.json",
                    "id_ed25519", "secrets", "service-account.json"}
 SENSITIVE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore")
 TERMINAL = {"passed", "failed", "cancelled", "timeout", "error"}
+SLICE_UNIT_PATH = Path("/etc/systemd/system/moory-tests.slice")
 
 
 class BrokerError(RuntimeError):
@@ -840,23 +841,59 @@ sys.exit(0 if all(checks.values()) else 1)
 
 
 def escape_self_test(policy: Policy, runner: Runner = systemd_runner) -> dict:
-    """Run the escape probe inside the real sandbox; operator-only."""
+    """Run the escape probe inside the real sandbox; operator-only.
+
+    Fail-closed, but never silent: every failure names its real cause.
+    (The first real-server run reported only ``checks: {}`` with an
+    empty error, because a unit that dies before the probe runs
+    produces no JSON and the runner's error field stays empty.)
+    Prerequisites are either provisioned here or reported by name
+    before anything runs; the sandbox properties are unchanged.
+    """
+    def fail(error: str) -> dict:
+        return {"ok": False, "checks": {}, "time": _now(),
+                "exit_code": None, "error": error}
+
     problem = systemd_preflight()
     if problem:
-        return {"ok": False, "error": f"sandbox unavailable: {problem}",
-                "checks": {}}
+        return fail(f"sandbox unavailable: {problem}")
+    if not SLICE_UNIT_PATH.is_file():
+        return fail(
+            f"{SLICE_UNIT_PATH} is not installed, so the aggregate "
+            "CPU/RAM caps would not apply; run the Moory update "
+            "(menu option 5) to install it, then retry")
+    try:
+        moory_uid = pwd.getpwnam("moory").pw_uid
+    except KeyError:
+        return fail("the 'moory' user does not exist on this server; "
+                    "update/reinstall Moory (menu option 5), then retry")
+    venv_python = Path(policy.venv_path) / "bin/python"
+    if venv_python.exists() and not os.access(venv_python, os.X_OK):
+        return fail(f"{venv_python} exists but is not executable; "
+                    "repair it with the Moory update (menu option 5), "
+                    "then retry")
     profile = python_unit_profile(enabled=True)
     probe_dir = policy.jobs_dir / f"selftest-{secrets.token_hex(8)}"
     snapshot = probe_dir / "snapshot"
-    snapshot.mkdir(parents=True, mode=0o711)
     try:
+        try:
+            # The DynamicUser must traverse jobs_dir and probe_dir to
+            # reach the snapshot.  mkdir's mode applies to the leaf
+            # only and a strict root umask (027/077, e.g. after a
+            # transfer) strips traversal from the parents, so the unit
+            # died in CHDIR before the probe could print anything.
+            # 0o711 is traversal only: no listing, contents stay
+            # protected by their own modes.
+            policy.jobs_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(policy.jobs_dir, 0o711)
+            snapshot.mkdir(parents=True, mode=0o711)
+            os.chmod(probe_dir, 0o711)
+        except OSError as error:
+            return fail(f"cannot prepare {policy.jobs_dir} for the "
+                        f"sandbox: {error}")
         (snapshot / "probe.py").write_text(_PROBE, encoding="utf-8")
         (snapshot / "probe.py").chmod(0o444)
         snapshot.chmod(0o555)
-        try:
-            moory_uid = pwd.getpwnam("moory").pw_uid
-        except KeyError:
-            moory_uid = -1
         payload = json.dumps({
             "moory_uid": moory_uid,
             "broker_socket": str(policy.socket_path),
@@ -865,8 +902,8 @@ def escape_self_test(policy: Policy, runner: Runner = systemd_runner) -> dict:
                         "/etc/moory/install.env"],
         })
         properties, python = sandbox_properties(policy, profile, snapshot)
-        result = runner(f"moory-test-selftest-{secrets.token_hex(4)}.service",
-                        properties,
+        unit = f"moory-test-selftest-{secrets.token_hex(4)}.service"
+        result = runner(unit, properties,
                         [python, str(snapshot / "probe.py"), payload],
                         65536, 60)
         checks: dict[str, Any] = {}
@@ -878,14 +915,43 @@ def escape_self_test(policy: Policy, runner: Runner = systemd_runner) -> dict:
             if isinstance(parsed, dict):
                 checks = parsed
         ok = result.exit_code == 0 and bool(checks) and all(checks.values())
+        error = result.error
+        if not ok and not error:
+            if result.timed_out:
+                error = (f"sandbox probe timed out (unit {unit}); "
+                         "test execution stays disabled")
+            elif not checks:
+                tail = result.output.decode(
+                    "utf-8", "replace").strip()[-500:]
+                if tail:
+                    error = (f"sandbox probe produced no checks "
+                             f"(unit {unit} exited {result.exit_code}); "
+                             f"output tail: {tail}")
+                else:
+                    error = (f"sandbox probe produced no output "
+                             f"(unit {unit} exited {result.exit_code}); "
+                             "the unit failed before the probe could "
+                             f"run; inspect with: journalctl -u {unit} "
+                             "--no-pager")
+            else:
+                failing = sorted(name for name, passed in checks.items()
+                                 if not passed)
+                error = "failing escape checks: " + ", ".join(failing)
         report = {"ok": ok, "checks": checks, "time": _now(),
-                  "exit_code": result.exit_code,
-                  "error": result.error}
+                  "exit_code": result.exit_code, "unit": unit,
+                  "error": error}
         if ok:
-            policy.state_dir.mkdir(parents=True, exist_ok=True)
-            marker = policy.state_dir / "escape-test.json"
-            marker.write_text(json.dumps(report), encoding="utf-8")
-            os.chmod(marker, 0o600)
+            try:
+                policy.state_dir.mkdir(parents=True, exist_ok=True)
+                marker = policy.state_dir / "escape-test.json"
+                marker.write_text(json.dumps(report), encoding="utf-8")
+                os.chmod(marker, 0o600)
+            except OSError as marker_error:
+                report["ok"] = False
+                report["error"] = (
+                    "escape checks passed but the pass marker could "
+                    f"not be written in {policy.state_dir}: "
+                    f"{marker_error}")
         return report
     finally:
         _rmtree_force(probe_dir)
@@ -990,6 +1056,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         if os.geteuid() != 0:
             print("self-test must run as root", file=sys.stderr)
+            return 1
+        if not Path(args.config).is_file():
+            print(json.dumps({
+                "ok": False, "checks": {}, "exit_code": None,
+                "error": f"execution policy {args.config} is missing; "
+                         "run the Moory update (menu option 5) to "
+                         "install it, then retry"}, indent=1))
             return 1
         report = escape_self_test(policy)
         print(json.dumps(report, indent=1))
