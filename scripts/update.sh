@@ -99,7 +99,8 @@ render_bar() {
     # stage label, percentage and step count always stay.
     local counts="($done_steps/$total_steps)"
     local budget=$(( $(bar_term_width) - 1 ))
-    local avail=$(( budget - 18 - ${#counts} ))
+    # +2 for the left indent so the whole line still fits.
+    local avail=$(( budget - 20 - ${#counts} ))
     if (( avail < 28 + ${#current} )); then
       bar_width=$(( avail * 2 / 5 ))
       if (( bar_width < 4 )); then bar_width=4; fi
@@ -131,7 +132,10 @@ render_bar() {
     if (( done_steps >= total_steps )); then
       frame='✔'; status_colour='74;222;128'
     fi
-    printf '\r\033[K\033[38;2;%sm%-8s\033[0m \033[38;2;%sm%s\033[38;2;55;60;72m%s\033[0m %3d%% (%d/%d) \033[38;2;%sm%s %s\033[0m' \
+    # Blank line before the bar block, two-space left indent:
+    # the bar must not stick to the window edges.
+    if [[ ${UPDATE_BAR_ACTIVE:-0} != 1 ]]; then printf '\n' >&3; UPDATE_BAR_ACTIVE=1; fi
+    printf '\r\033[K  \033[38;2;%sm%-8s\033[0m \033[38;2;%sm%s\033[38;2;55;60;72m%s\033[0m %3d%% (%d/%d) \033[38;2;%sm%s %s\033[0m' \
       "$colour" "$label" "$colour" "$filled_bar" "$empty_bar" \
       "$pct" "$done_steps" "$total_steps" "$status_colour" "$frame" "$current" >&3
   else
@@ -141,7 +145,13 @@ render_bar() {
   printf '%s %d%% (%d/%d) %s\n' "$label" "$pct" "$done_steps" "$total_steps" "$current"
 }
 
-finish_bar_line() { (( UPDATE_TTY )) && printf '\n' >&3; return 0; }
+finish_bar_line() {
+  # End the bar line plus one blank line after the block.
+  if (( UPDATE_TTY )) && [[ ${UPDATE_BAR_ACTIVE:-0} == 1 ]]; then
+    printf '\n\n' >&3; UPDATE_BAR_ACTIVE=0
+  fi
+  return 0
+}
 
 # Run one named step quietly: output lands in the capped log, the
 # terminal bar animates gently while it runs (terminal only).
