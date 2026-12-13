@@ -24,18 +24,39 @@ class IpTtlTests(unittest.TestCase):
     def test_bootstrap_command_pins_ip_and_certificate(self):
         cmd = transfer.bootstrap_command(
             "moory.example.org", 443, "tok", "203.0.113.7", "abc123=")
-        self.assertIn("--resolve 'moory.example.org:443:203.0.113.7'", cmd)
-        self.assertIn("--pinnedpubkey 'sha256//abc123='", cmd)
-        self.assertIn("https://moory.example.org/moory-transfer/bootstrap/tok",
-                      cmd)
+        self.assertIn("--resolve moory.example.org:443:203.0.113.7", cmd)
+        self.assertIn("--pinnedpubkey sha256//abc123=", cmd)
+        self.assertIn("https://moory.example.org/t/tok", cmd)
+        self.assertNotIn("/moory-transfer/", cmd)
         v6 = transfer.bootstrap_command(
             "moory.example.org", 8443, "tok", "2001:db8::7", "abc123=")
-        self.assertIn("'moory.example.org:8443:[2001:db8::7]'", v6)
+        self.assertIn("[2001:db8::7]", v6)
         plain = transfer.bootstrap_command("moory.example.org", 443, "tok")
         self.assertEqual(
             plain,
-            "curl -fsSL https://moory.example.org"
-            "/moory-transfer/bootstrap/tok | sudo bash")
+            "curl -fsSL https://moory.example.org/t/tok|sudo bash")
+
+    def test_bootstrap_command_is_short_for_long_domain(self):
+        cmd = transfer.bootstrap_command(
+            "moory.pooyangostaremarivan.tr", 443, "x" * 24,
+            "203.0.113.7", "A" * 43 + "=")
+        self.assertIn("--resolve $d:443:203.0.113.7", cmd)
+        self.assertIn("--pinnedpubkey sha256//", cmd)
+        self.assertIn("https://$d/t/", cmd)
+        self.assertLess(len(cmd), 175)
+
+    def test_paint_only_on_terminal(self):
+        class FakeTTY:
+            def isatty(self):
+                return True
+        class FakePipe:
+            def isatty(self):
+                return False
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIn("\033[", transfer._paint("OK", "32", FakeTTY()))
+            self.assertEqual(transfer._paint("OK", "32", FakePipe()), "OK")
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(transfer._paint("OK", "32", FakeTTY()), "OK")
 
     def test_session_and_bootstrap_carry_pinned_endpoint(self):
         with tempfile.TemporaryDirectory() as td:
@@ -102,7 +123,7 @@ class IpTtlTests(unittest.TestCase):
         with mock.patch.object(transfer, "dns_ttl", return_value=None):
             self.assertTrue(transfer.ttl_gate(
                 "moory.example.org", print_fn=out.append))
-            self.assertIn("TTL check failed", " ".join(out))
+            self.assertIn("TTL unknown", " ".join(out))
 
     def test_dns_instructions_give_exact_ip(self):
         text = transfer.dns_instructions(

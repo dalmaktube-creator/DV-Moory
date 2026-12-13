@@ -24,7 +24,7 @@
 ```bash
 sudo moory
 # گزینه‌ی 6) Transfer to new server
-# گزینه‌ی 1) Create one-time transfer link
+# گزینه‌ی 1) Create link
 ```
 
 یا مستقیم:
@@ -36,9 +36,8 @@ sudo moory transfer create-link
 یک دستور یک‌خطی چاپ می‌شود، شبیه:
 
 ```bash
-curl -fsSL --resolve 'moory.example.org:443:203.0.113.7' \
-  --pinnedpubkey 'sha256//<pin>' \
-  https://moory.example.org/moory-transfer/bootstrap/<token> | sudo bash
+d=moory.example.org;curl -fsSL --resolve $d:443:203.0.113.7 \
+  --pinnedpubkey sha256//<pin> https://$d/t/<token>|sudo bash
 ```
 
 دستور مستقیم به **IP سرور فعلی** وصل می‌شود، نه از راه DNS دامنه، و
