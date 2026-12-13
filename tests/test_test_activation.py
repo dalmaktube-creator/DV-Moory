@@ -363,6 +363,40 @@ class ActivationTests(unittest.TestCase):
                     self.assertIn("could not prove", result.stderr)
                     self.assertIn("journalctl", result.stderr)
 
+    def test_menu_reexecs_fresh_code_after_update(self):
+        # Real-server regression: update (option 5) replaced
+        # /usr/local/bin/moory on disk, but the already-running menu
+        # process kept the old code, so option 11 in the same
+        # session ran the pre-fix activation and rolled back with
+        # the same 4 FAILED lines.  The menu must re-exec itself.
+        menu = (ROOT / "scripts/moory").read_text()
+        self.assertIn("5) run_update_and_reexec;;", menu)
+        self.assertNotIn("5) /usr/local/lib/moory/update.sh; pause;;",
+                         menu)
+        function = self._extract_bash_function(
+            menu, "run_update_and_reexec")
+        with tempfile.TemporaryDirectory() as tmp:
+            updater = Path(tmp) / "update.sh"
+            updater.write_text("#!/usr/bin/env bash\necho updated\n")
+            updater.chmod(0o755)
+            fresh_menu = Path(tmp) / "moory"
+            fresh_menu.write_text(
+                "#!/usr/bin/env bash\necho fresh-menu-running\n")
+            fresh_menu.chmod(0o755)
+            script = (
+                f"MOORY_UPDATER={updater}\n"
+                f"MOORY_MENU_BIN={fresh_menu}\n"
+                "pause() { echo paused; }\n"
+                "error() { echo \"ERR $*\" >&2; }\n"
+                + function + "\nrun_update_and_reexec\n"
+                "echo stale-menu-still-running\n")
+            result = subprocess.run(["bash", "-c", script],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("updated", result.stdout)
+            self.assertIn("fresh-menu-running", result.stdout)
+            self.assertNotIn("stale-menu-still-running", result.stdout)
+
     def test_activation_maturity_wiring(self):
         menu = (ROOT / "scripts/moory").read_text()
         # ensure_layout: traversal 711 kept, registry always repaired.
