@@ -92,7 +92,7 @@ printf 'GitHub authentication: '; test -r "$ROOT/config/github-auth.env" && echo
 # py_compiles every module before restart; a .pyc newer than the
 # source proves that exact source compiled, so only compile when
 # the source is newer than every cached bytecode file.
-server_pyc=$(ls -t "$ROOT"/app/__pycache__/server.*.pyc 2>/dev/null | head -n 1)
+server_pyc=$(ls -t "$ROOT"/app/__pycache__/server.*.pyc 2>/dev/null | head -n 1 || true)
 if [[ -n $server_pyc && $server_pyc -nt $ROOT/app/server.py ]]; then
   echo 'Python source: valid'
 elif "$ROOT/venv/bin/python" -m py_compile "$ROOT/app/server.py" 2>/dev/null; then
