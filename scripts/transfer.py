@@ -189,9 +189,10 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def run(cmd: list[str], *, check: bool = True, timeout: int = 120,
-        input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+        input_bytes: bytes | None = None,
+        env: dict | None = None) -> subprocess.CompletedProcess:
     proc = subprocess.run(cmd, input=input_bytes, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=timeout)
+                          stderr=subprocess.PIPE, timeout=timeout, env=env)
     if check and proc.returncode != 0:
         raise TransferError(
             f"command failed ({proc.returncode}): {cmd[0]} "
@@ -200,6 +201,55 @@ def run(cmd: list[str], *, check: bool = True, timeout: int = 120,
 
 
 # ---------------------------------------------------------------- age --
+def ensure_age(layout: "Layout | None" = None, *, which=None,
+               runner=None, euid: int | None = None) -> bool:
+    """Guarantee ``age`` + ``age-keygen`` on the SOURCE server.
+
+    Regression: an older install predated ``age`` joining the install
+    dependencies and updates never installed it, so link creation
+    printed a command and the destination only failed at /hello with
+    "age is not installed".  Link creation now installs it first (the
+    menu runs as root) or stops with a clear message BEFORE any
+    command is shown.  Returns True when it had to install.
+    """
+    if layout is not None and str(layout.prefix) != "/":
+        return False  # test/staged prefix: never apt on the host
+    which = which or shutil.which
+    if which("age") and which("age-keygen"):
+        return False
+    if (os.geteuid() if euid is None else euid) != 0:
+        raise TransferError(
+            "age is not installed on this server and Moory is not "
+            "running as root, so it cannot install it. Run "
+            "'sudo apt-get install -y age', then create the transfer "
+            "link again. No command was created.")
+    if not which("apt-get"):
+        raise TransferError(
+            "age is not installed on this server and apt-get was not "
+            "found. Install the 'age' package, then create the "
+            "transfer link again. No command was created.")
+    print(_info("age is missing on this server; installing it first..."))
+    runner = runner or run
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive",
+               NEEDRESTART_MODE="l")
+    try:
+        runner(["apt-get", "update"], timeout=600, env=env)
+        runner(["apt-get", "install", "--no-upgrade", "-y", "age"],
+               timeout=600, env=env)
+    except TransferError as exc:
+        raise TransferError(
+            f"could not install age automatically ({exc}). Run "
+            "'sudo apt-get install -y age', then create the transfer "
+            "link again. No command was created.") from exc
+    if not (which("age") and which("age-keygen")):
+        raise TransferError(
+            "age is still not available after installing it. Run "
+            "'sudo apt-get install -y age', then create the transfer "
+            "link again. No command was created.")
+    print(_ok("✓ age installed."))
+    return True
+
+
 def age_encrypt(recipient: str, plaintext: bytes) -> bytes:
     if not AGE_RECIPIENT_RE.match(recipient):
         raise TransferError("invalid age recipient")
@@ -875,6 +925,7 @@ def create_session(layout: Layout, *, allow_dirty: bool = False,
                    ttl: int = SESSION_TTL, source_ip: str | None = None,
                    spki_pin: str | None = None,
                    cert_pin: str | None = None) -> dict:
+    ensure_age(layout)
     report = preflight(layout)
     if not report["domain"]:
         raise TransferError("no public domain is configured; configure the "

@@ -334,7 +334,22 @@ else
   "$ROOT/venv/bin/pip" --version >/dev/null \
     || fail_update "Install failed while finalising the environment." $?
 fi
-render_bar Install "$STEP_FILES" "$INSTALL_TOTAL" "installing Moory files"
+# System dependency guarantee: installs from before `age` joined the
+# installer never got it and updates never added it, which broke
+# transfer at /hello. Install only when missing, so a normal fast
+# update stays fast; apt output lands in the capped update log.
+ensure_age_dependency() {
+  if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
+    return 0
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  NEEDRESTART_MODE=l apt-get install --no-upgrade -y age
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1
+}
+run_step Install "$STEP_FILES" "$INSTALL_TOTAL" "installing Moory files" \
+  ensure_age_dependency \
+  || fail_update "Install failed: the age package could not be installed." $?
 # Generic app-module copy (phase 2b): ship every src/moory/*.py and
 # drop stale modules, so the updater can never leave a module behind.
 for stale in "$ROOT"/app/*.py; do

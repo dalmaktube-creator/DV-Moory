@@ -143,6 +143,35 @@ class LinkTests(unittest.TestCase):
             '            # Daemon', source)
         self.assertIn('"systemctl", "stop", "moory-transfer"', source)
 
+    def test_ensure_age_installs_when_missing(self):
+        # Regression: source server without age printed a transfer
+        # command that only failed at /hello on the new server.
+        present = {"apt-get": "/usr/bin/apt-get"}
+        calls = []
+        def which(name):
+            return present.get(name)
+        def runner(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["apt-get", "install"]:
+                present["age"] = "/usr/bin/age"
+                present["age-keygen"] = "/usr/bin/age-keygen"
+        self.assertTrue(transfer.ensure_age(
+            which=which, runner=runner, euid=0))
+        self.assertEqual([c[1] for c in calls], ["update", "install"])
+        self.assertIn("age", calls[1])
+        # Already present: no apt at all.
+        calls.clear()
+        self.assertFalse(transfer.ensure_age(
+            which=which, runner=runner, euid=0))
+        self.assertEqual(calls, [])
+
+    def test_ensure_age_stops_clearly_before_any_command(self):
+        with self.assertRaisesRegex(transfer.TransferError,
+                                    "No command was created"):
+            transfer.ensure_age(which=lambda name: None, euid=1000)
+        source = Path(transfer.__file__).read_text(encoding="utf-8")
+        self.assertIn("ensure_age(layout)", source)
+
     def test_verify_route_raises_when_daemon_down(self):
         layout = transfer.Layout(prefix="/")
         old_port = transfer.TRANSFER_PORT
