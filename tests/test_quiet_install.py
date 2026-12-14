@@ -141,11 +141,16 @@ class NarrowTerminalBarTests(unittest.TestCase):
     def run_bar(self, snippet, call, width):
         env = {**os.environ, "COLUMNS": str(width),
                "TERM": "xterm-256color"}
+        # Bytes, not text=True: universal-newline decoding turns the
+        # bar's \r rewrites into extra \n lines, so the rendered
+        # output looks wrapped/stacked even when the bar is correct.
         result = subprocess.run(
             ["bash", "-c", snippet + "\n" + call],
-            capture_output=True, text=True, env=env, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return ANSI.sub("", result.stdout).replace("\r", "")
+            capture_output=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 0,
+                         result.stderr.decode("utf-8", "replace"))
+        return ANSI.sub(
+            "", result.stdout.decode("utf-8", "replace")).replace("\r", "")
 
     def bars(self):
         mq_call = ("MQ_TTY=1; MQ_SPINNER='|/-\\\\'; MQ_SPIN=0; "
