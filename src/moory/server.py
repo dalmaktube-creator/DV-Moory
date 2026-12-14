@@ -3753,6 +3753,13 @@ _AFFECTED_DYNAMIC_NAMES = {
     "load_entry_point", "runpy",
 }
 _AFFECTED_CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1}
+# Measured 2026-12-14: affected_tests on dv_bot (153 tests) exceeded
+# the 30s proxy limit and even a docs-only change took ~9s, because
+# the import graph was rebuilt on every call.  Cache it keyed by the
+# symbol-index fingerprints + file inventory (Bazel-style content
+# key: any content change changes the key, so no stale graph).
+_AFFECTED_GRAPH_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_AFFECTED_GRAPH_CACHE_MAX = 4
 
 
 def _affected_is_test_path(path: str) -> bool:
@@ -3970,7 +3977,33 @@ def _affected_graph(indexes: list[dict[str, Any]],
             if old is None or _AFFECTED_CONFIDENCE_RANK[meta["confidence"]] > \
                     _AFFECTED_CONFIDENCE_RANK[old["confidence"]]:
                 slot[dependent] = meta
+    reverse_sorted = {node: sorted(deps.items())
+                      for node, deps in reverse.items()}
+    # Dynamic loaders: precompute reachable tests once per graph.
+    # Doing this closure per changed path per loader was quadratic
+    # on large projects and timed out selection.
+    graph_tests = {n for n in nodes if _affected_is_test_path(n)}
+    dynamic_dependents: dict[str, list[tuple[str, list[str]]]] = {}
+    for loader, markers in dynamic.items():
+        if not markers & {"dynamic_import", "plugin_loading"}:
+            continue
+        seen = {loader}
+        queue: deque[tuple[str, list[str]]] = deque([(loader, [loader])])
+        found: list[tuple[str, list[str]]] = []
+        while queue:
+            node, via = queue.popleft()
+            for dependent, _meta in reverse_sorted.get(node, []):
+                if dependent in seen:
+                    continue
+                seen.add(dependent)
+                path = [*via, dependent]
+                if dependent in graph_tests:
+                    found.append((dependent, path))
+                queue.append((dependent, path))
+        dynamic_dependents[loader] = found
     return {"files": files, "nodes": nodes, "edges": edges, "reverse": reverse,
+            "reverse_sorted": reverse_sorted,
+            "dynamic_dependents": dynamic_dependents,
             "dynamic": dynamic, "uncertain": uncertain}
 
 
@@ -3978,13 +4011,29 @@ def _affected_tests_in_indexes(
         base_index: dict[str, Any], head_index: dict[str, Any],
         changed: list[dict[str, Any]],
         base_files: set[str] | None = None, head_files: set[str] | None = None,
-        maximum_chars: int = 20_000, index_incomplete: bool = False) -> dict[str, Any]:
+        maximum_chars: int = 20_000, index_incomplete: bool = False,
+        graph_key: tuple | None = None) -> dict[str, Any]:
     """Pure selector. changed: [{status, path, old_path?}]; statuses follow
     git name-status (A/M/D/R/C/T) or '?' for an explicit path list."""
     base_files = set(base_files) if base_files is not None else set(base_index["files"])
     head_files = set(head_files) if head_files is not None else set(head_index["files"])
-    graph = _affected_graph([base_index, head_index], base_files | head_files)
+    graph = None
+    if graph_key is not None:
+        with SYMBOL_CACHE_LOCK:
+            graph = _AFFECTED_GRAPH_CACHE.get(graph_key)
+            if graph is not None:
+                _AFFECTED_GRAPH_CACHE.move_to_end(graph_key)
+    if graph is None:
+        graph = _affected_graph([base_index, head_index],
+                                base_files | head_files)
+        if graph_key is not None:
+            with SYMBOL_CACHE_LOCK:
+                _AFFECTED_GRAPH_CACHE[graph_key] = graph
+                while len(_AFFECTED_GRAPH_CACHE) > _AFFECTED_GRAPH_CACHE_MAX:
+                    _AFFECTED_GRAPH_CACHE.popitem(last=False)
     reverse, dynamic = graph["reverse"], graph["dynamic"]
+    reverse_sorted = graph.get("reverse_sorted") or {
+        n: sorted(d.items()) for n, d in reverse.items()}
     # Selectable tests exist at head; a changed test missing from the index
     # (untracked) is still selectable, a deleted one is not runnable.
     changed_paths = [c["path"] for c in changed if c.get("path")]
@@ -4020,7 +4069,7 @@ def _affected_tests_in_indexes(
             [(start, [start], "high")])
         while queue:
             node, via, path_conf = queue.popleft()
-            for dependent, meta in sorted(reverse.get(node, {}).items()):
+            for dependent, meta in reverse_sorted.get(node, []):
                 if dependent in seen:
                     continue
                 seen.add(dependent)
@@ -4110,15 +4159,9 @@ def _affected_tests_in_indexes(
                 if loader in test_set:
                     select(loader, path, "dynamic_loader_uncertainty", "low",
                            [path, loader])
-                else:
-                    before = {t: len(r) for t, r in selected.items()}
-                    closure(loader, path)
-                    for test, reasons in selected.items():
-                        if len(reasons) > before.get(test, 0):
-                            reasons[-1] = {**reasons[-1],
-                                           "rule": "dynamic_loader_uncertainty",
-                                           "confidence": "low",
-                                           "via": [path, *reasons[-1]["via"]]}
+                for test, via in graph.get("dynamic_dependents", {}).get(loader, []):
+                    select(test, path, "dynamic_loader_uncertainty", "low",
+                           [path, *via])
             for holder, kinds in sorted(graph["uncertain"].items()) if kind == "python" else []:
                 if holder in test_set:
                     select(holder, path, "unresolved_import_uncertainty", "low",
@@ -4222,7 +4265,10 @@ def _all_tracked_files(project: ProjectName,
         result = run_git(project, ["ls-tree", "-r", "--name-only", "-z",
                                    resolved_ref], output_limit=4_000_000)
     else:
-        result = run_git(project, ["ls-files", "-z"], output_limit=4_000_000)
+        # Working tree: tracked + untracked non-ignored, so a new
+        # module/test is selectable before its first commit.
+        result = run_git(project, ["ls-files", "-co", "--exclude-standard", "-z"],
+                         output_limit=4_000_000)
     if not result.get("ok"):
         return result
     if result.get("truncated"):
@@ -4311,10 +4357,14 @@ def _affected_tests_impl(project: ProjectName, base_ref: str, head_ref: str,
             return inventory
         files, _sensitive = inventory
         changed = [{"status": "?", "path": p} for p in changed_paths]
+        fingerprint = built["meta"].get("index_fingerprint", "")
+        graph_key = (project, fingerprint, fingerprint,
+                     hashlib.sha256("\n".join(sorted(files)).encode()).hexdigest())
         result = _affected_tests_in_indexes(
             built["index"], built["index"], changed, files, files,
             maximum_chars,
-            index_incomplete=bool(built["meta"]["skipped"]["too_large"]))
+            index_incomplete=bool(built["meta"]["skipped"]["too_large"]),
+            graph_key=graph_key if fingerprint else None)
         result.update({"project": project, "mode": "explicit_paths",
                        "index_complete": not built["index"]["parse_errors"]
                        and not built["meta"]["skipped"]["too_large"]})
@@ -4356,9 +4406,14 @@ def _affected_tests_impl(project: ProjectName, base_ref: str, head_ref: str,
         head_files -= {c["path"] for c in changed if c["status"] == "D"}
     incomplete = bool(base_built["meta"]["skipped"]["too_large"]
                       or head_built["meta"]["skipped"]["too_large"])
+    base_fp = base_built["meta"].get("index_fingerprint", "")
+    head_fp = head_built["meta"].get("index_fingerprint", "")
+    graph_key = (project, base_fp, head_fp,
+                 hashlib.sha256("\n".join(sorted(base_files | head_files)).encode()).hexdigest())
     result = _affected_tests_in_indexes(
         base_built["index"], head_built["index"], changed,
-        base_files, head_files, maximum_chars, index_incomplete=incomplete)
+        base_files, head_files, maximum_chars, index_incomplete=incomplete,
+        graph_key=graph_key if base_fp and head_fp else None)
     result.update({
         "project": project, "mode": mode,
         "base_ref": base_resolved, "head_ref": head_resolved or None,
