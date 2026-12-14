@@ -27,6 +27,7 @@ PYTHONPATH="$ROOT/src" python3 -m unittest discover -s "$ROOT/tests" -p "test_te
 python3 "${ROOT}/tests/test_oauth.py"
 python3 "${ROOT}/tests/test_legacy_upgrade.py"
 python3 "${ROOT}/tests/test_unattended_install.py"
+python3 "${ROOT}/tests/test_uninstall.py"
 python3 "${ROOT}/tests/test_transfer_bundle.py"
 python3 "${ROOT}/tests/test_transfer_link.py"
 python3 "${ROOT}/tests/test_transfer_fence.py"
