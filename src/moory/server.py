@@ -4610,7 +4610,8 @@ def _job_identity() -> dict[str, str]:
 
 @mcp.tool()
 def run_tests(project: ProjectName, profile_id: str = "python-unit",
-              selectors: list[str] | None = None) -> dict:
+              selectors: list[str] | None = None,
+              idempotency_key: str = "") -> dict:
     """Queue a sandboxed test job for an operator-enabled profile.
 
     Requires moory:execute.  ``selectors`` are repository-relative
@@ -4620,7 +4621,14 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
     Execution is offline on a read-only snapshot with the operator's
     CPU/RAM allocation (default 1 core/1024MB; menu option 12),
     5 minutes, one job server-wide.  Returns a job_id;
-    poll test_job_status.  Full CI remains the final gate."""
+    poll test_job_status.  Pass a stable idempotency_key (8-128
+    chars) when retrying a submission whose outcome is unknown:
+    the same key+parameters returns the original job instead of
+    creating a duplicate.  Full CI remains the final gate."""
+    if idempotency_key and not re.fullmatch(
+            r"[A-Za-z0-9._-]{8,128}", idempotency_key):
+        return _err("invalid_argument", "invalid idempotency_key",
+                    stage="execution")
     config = PROJECTS.get(project)
     if config is None:
         return _err("unknown_project", "Unknown project")
@@ -4675,10 +4683,17 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
                 raise RunnerError("execution_unavailable",
                                   "test execution modules are missing")
             snapshot = stage_snapshot(config["path"], files, staging_dir)
+            fingerprint = hashlib.sha256(json.dumps({
+                "project": project, "profile_id": profile_id,
+                "selectors": clean_selectors,
+                "snapshot": snapshot.get("fingerprint", ""),
+            }, sort_keys=True).encode()).hexdigest()
             response = _broker_client().request({
                 "action": "submit", "project": project,
                 "profile_id": profile_id, "selectors": clean_selectors,
                 "staging_id": staging_id, "identity": _job_identity(),
+                "idempotency_key": idempotency_key,
+                "request_fingerprint": fingerprint if idempotency_key else "",
             })
     except RunnerError as error:
         audit("run_tests", project, False,

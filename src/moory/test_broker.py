@@ -656,6 +656,8 @@ class Job:
     error: str = ""
     snapshot: dict[str, int] = field(default_factory=dict)
     cancel_requested: bool = False
+    idempotency_key: str = ""
+    request_fingerprint: str = ""
 
     def public(self, output: str = "") -> dict[str, Any]:
         return {
@@ -665,6 +667,8 @@ class Job:
             "started_at": self.started_at, "finished_at": self.finished_at,
             "exit_code": self.exit_code, "error": self.error,
             "snapshot": dict(self.snapshot),
+            "idempotency_key": self.idempotency_key,
+            "request_fingerprint": self.request_fingerprint,
             "identity": dict(self.identity), "output": output,
         }
 
@@ -715,7 +719,9 @@ class Broker:
                           finished_at=raw.get("finished_at", ""),
                           exit_code=raw.get("exit_code"),
                           error=raw.get("error", ""),
-                          snapshot=raw.get("snapshot", {}))
+                          snapshot=raw.get("snapshot", {}),
+                          idempotency_key=raw.get("idempotency_key", ""),
+                          request_fingerprint=raw.get("request_fingerprint", ""))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             if job.status not in TERMINAL:
@@ -758,7 +764,8 @@ class Broker:
             raise BrokerError("execution_disabled",
                               "test execution is disabled by operator policy")
         allowed = {"action", "project", "profile_id", "selectors",
-                   "staging_id", "identity"}
+                   "staging_id", "identity", "idempotency_key",
+                   "request_fingerprint"}
         if set(request) - allowed:
             raise BrokerError("invalid_request",
                               "unexpected fields; argv/env/resources are "
@@ -776,8 +783,31 @@ class Broker:
         identity_raw = request.get("identity") or {}
         identity = {key: str(identity_raw.get(key, ""))[:120] for key in
                     ("agent_id", "auth_method", "token_id", "client_id")}
+        # Idempotency (Stripe-style): same agent + key + fingerprint
+        # returns the original job instead of creating a duplicate;
+        # same key with different parameters is a conflict.
+        idempotency_key = str(request.get("idempotency_key", "") or "")
+        request_fingerprint = str(request.get("request_fingerprint", "") or "")
+        if idempotency_key and not re.fullmatch(
+                r"[A-Za-z0-9._-]{8,128}", idempotency_key):
+            raise BrokerError("invalid_request", "invalid idempotency_key")
+        if idempotency_key and not re.fullmatch(
+                r"[a-f0-9]{64}", request_fingerprint):
+            raise BrokerError("invalid_request",
+                              "idempotency_key needs a request fingerprint")
         with self._condition:
             self._prune()
+            if idempotency_key:
+                for existing in self._jobs.values():
+                    if (existing.idempotency_key == idempotency_key
+                            and existing.identity.get("agent_id")
+                            == identity.get("agent_id")):
+                        if existing.request_fingerprint != request_fingerprint:
+                            raise BrokerError(
+                                "idempotency_conflict",
+                                "idempotency_key was already used with "
+                                "different parameters; use a new key")
+                        return {**existing.public(), "deduplicated": True}
             active = [j for j in self._jobs.values()
                       if j.status in {"queued", "running", "cancelling"}]
             if any(j.project == project for j in active):
@@ -811,7 +841,9 @@ class Broker:
                 raise
             job = Job(job_id=job_id, project=project, profile_id=profile_id,
                       selectors=selectors, identity=identity,
-                      snapshot=snapshot_info)
+                      snapshot=snapshot_info,
+                      idempotency_key=idempotency_key,
+                      request_fingerprint=request_fingerprint)
             self._jobs[job_id] = job
             self._queue.append(job_id)
             self._save(job)
