@@ -3835,6 +3835,11 @@ def _affected_checkpoint() -> None:
                 raise _AffectedTimeout from None
             # Not an anyio worker thread (direct/test calls): the
             # deadline above is the cancellation mechanism there.
+        except BaseException as error:  # CancelledError is one
+            if type(error).__name__ in {"CancelledError",
+                                        "CancelScopeCancelled"}:
+                raise _AffectedTimeout from None
+            raise
 
 
 def _parse_affected_file(text: str) -> dict[str, Any]:
