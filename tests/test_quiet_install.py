@@ -146,7 +146,8 @@ class NarrowTerminalBarTests(unittest.TestCase):
         # output looks wrapped/stacked even when the bar is correct.
         result = subprocess.run(
             ["bash", "-c", snippet + "\n" + call],
-            capture_output=True, env=env, timeout=30)
+            capture_output=True, env=env, timeout=30,
+            stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0,
                          result.stderr.decode("utf-8", "replace"))
         return ANSI.sub(
@@ -256,7 +257,9 @@ class NarrowTerminalBarTests(unittest.TestCase):
             self.assertNotIn("\n\n", visible[:-1], repr(visible))
             self.assertTrue(visible.endswith("\n\n"), repr(visible))
             lines = visible.splitlines()
-            self.assertEqual(len(lines), 3, repr(visible))
+            # Leading blank, Download, Install, trailing blank:
+            # no blank line between the two bars themselves.
+            self.assertEqual(len(lines), 4, repr(visible))
             self.assertIn("Install", lines[2])
         update = (ROOT / "scripts/update.sh").read_text(
             encoding="utf-8")
