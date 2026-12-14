@@ -4,11 +4,15 @@ Run: PYTHONPATH=src python3 -m unittest tests.test_affected_tests
 No repository code is executed; fixtures are in-memory texts.
 """
 import asyncio
+import os
 import threading
 import time
 import unittest
 from unittest import mock
 
+# Importing moory.server must not stat the live install registry
+# (inaccessible inside the sandbox, PermissionError at import).
+os.environ.setdefault("MOORY_ROOT", "/tmp/moory-test-root")
 from moory import server
 
 BASE = {
