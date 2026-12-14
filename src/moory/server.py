@@ -3538,7 +3538,9 @@ def _symbol_cache_put(key: tuple[str, str], record: dict[str, Any]) -> None:
     while len(_SYMBOL_FILE_CACHE) > SYMBOL_FILE_CACHE_MAX_ENTRIES \
             or _SYMBOL_FILE_CACHE_RECORDS > SYMBOL_FILE_CACHE_MAX_RECORDS:
         _, evicted = _SYMBOL_FILE_CACHE.popitem(last=False)
-        _SYMBOL_FILE_CACHE_RECORDS -= len(evicted["defs"]) + len(evicted["refs"]) + len(evicted["imports"])
+        _SYMBOL_FILE_CACHE_RECORDS -= (
+            len(evicted["defs"]) + len(evicted["refs"])
+            + len(evicted["imports"]) + len(evicted.get("literals", [])))
 
 
 def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
@@ -3588,10 +3590,16 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
             misses = [e for e in entries
                       if (e["content_key"], e["language"]) not in _SYMBOL_FILE_CACHE]
             hits = len(entries) - len(misses)
+            # Snapshot hit records now: inserting this batch's misses
+            # can evict older entries (a 300-file project exceeds the
+            # record cap), and the build must not then KeyError on a
+            # record it already had.
+            hit_records = {}
             for entry in entries:
                 key = (entry["content_key"], entry["language"])
                 if key in _SYMBOL_FILE_CACHE:
                     _SYMBOL_FILE_CACHE.move_to_end(key)
+                    hit_records[entry["path"]] = _SYMBOL_FILE_CACHE[key]
         try:
             blob_bytes: dict[str, bytes] = {}
             if resolved_ref and misses:
@@ -3617,7 +3625,7 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
             for entry in misses:
                 _symbol_cache_put((entry["content_key"], entry["language"]), parsed[entry["path"]])
             for entry in entries:
-                entry["record"] = _SYMBOL_FILE_CACHE[(entry["content_key"], entry["language"])]
+                entry["record"] = parsed.get(entry["path"]) or hit_records[entry["path"]]
             index = _assemble_symbol_index(entries)
             _SYMBOL_INDEX_CACHE[cache_key] = index
             while len(_SYMBOL_INDEX_CACHE) > SYMBOL_INDEX_CACHE_MAX:
@@ -3760,6 +3768,365 @@ _AFFECTED_CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1}
 # key: any content change changes the key, so no stale graph).
 _AFFECTED_GRAPH_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
 _AFFECTED_GRAPH_CACHE_MAX = 4
+
+# Lightweight affected-only index.  Measured 2026-12-14 on a
+# dv_bot-sized fixture (308 Python files, 153 tests, ~4.6 MB):
+# the full symbol parse (defs/refs/scopes for find_references)
+# costs ~5.8s CPU locally vs ~2.6s for the imports/literals/
+# dynamic-marker record below, and moory.service runs with
+# CPUQuota=25%, so the cold full parse alone exceeded the 30s
+# proxy limit and every retry restarted from zero because the
+# file cache was only populated after the whole batch parsed.
+# The light record is cached per content key in memory and on
+# disk (state/affected-cache, content-addressed like the graph
+# cache), written as each file is parsed, so a cancelled or
+# timed-out call still leaves progress and a post-update cold
+# process reuses it.  Selection semantics are unchanged: the
+# graph only ever read imports, string refs, literals and
+# dynamic markers from the full record.
+_AFFECTED_FILE_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_AFFECTED_FILE_CACHE_MAX = 4_096
+_AFFECTED_INDEX_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_AFFECTED_INDEX_CACHE_MAX = 8
+_AFFECTED_LITERAL_SUFFIXES = {
+    ".py", ".json", ".yaml", ".yml", ".toml", ".sql", ".sh",
+    ".md", ".txt", ".html", ".css", ".js",
+}
+
+
+def _parse_affected_file(text: str) -> dict[str, Any]:
+    """Imports + path literals + string/dynamic refs only.
+
+    Same shapes the graph reads from a full symbol record, without
+    defs, scopes or per-name references.  Docstrings are prose,
+    not references, exactly as in _parse_python_symbols.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError) as error:
+        return {"imports": [], "literals": [], "refs": [],
+                "error": {"line": getattr(error, "lineno", None),
+                          "error": str(error)[:300]}}
+    imports: list[dict[str, Any]] = []
+    literals: list[dict[str, Any]] = []
+    refs: list[dict[str, Any]] = []
+    docstrings: set[int] = set()
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind in (ast.Module, ast.ClassDef, ast.FunctionDef,
+                    ast.AsyncFunctionDef):
+            body = node.body  # type: ignore[attr-defined]
+            if body and isinstance(body[0], ast.Expr) \
+                    and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                docstrings.add(id(body[0].value))
+        elif kind is ast.Import:
+            for alias in node.names:  # type: ignore[attr-defined]
+                imports.append({"module": alias.name, "imported": "",
+                                "level": 0})
+            continue
+        elif kind is ast.ImportFrom:
+            for alias in node.names:  # type: ignore[attr-defined]
+                imports.append({
+                    "module": node.module or "",  # type: ignore[attr-defined]
+                    "imported": alias.name,
+                    "level": node.level})  # type: ignore[attr-defined]
+            continue
+        elif kind is ast.Constant:
+            value = node.value  # type: ignore[attr-defined]
+            if isinstance(value, str) and len(value) <= 300 \
+                    and id(node) not in docstrings:
+                suffix = "." + value.rsplit(".", 1)[-1].lower() \
+                    if "." in value else ""
+                if ("/" in value or "\\" in value
+                        or suffix in _AFFECTED_LITERAL_SUFFIXES) \
+                        and len(literals) < 2_000:
+                    literals.append({"value": value})
+                if len(value) <= 200 and _SYMBOL_DOTTED_RE.match(value):
+                    parts = value.split(".")
+                    refs.append({"name": parts[-1], "kind": "string",
+                                 "chain": parts})
+            continue
+        elif kind is ast.Name:
+            if node.id in _AFFECTED_DYNAMIC_NAMES \
+                    or node.id == "subprocess":  # type: ignore[attr-defined]
+                refs.append({"name": node.id, "kind": "name",  # type: ignore[attr-defined]
+                             "chain": [node.id]})  # type: ignore[attr-defined]
+            continue
+        elif kind is ast.Attribute:
+            if node.attr in _AFFECTED_DYNAMIC_NAMES:  # type: ignore[attr-defined]
+                refs.append({"name": node.attr, "kind": "name",  # type: ignore[attr-defined]
+                             "chain": [node.attr]})  # type: ignore[attr-defined]
+        for field in node._fields:
+            child = getattr(node, field)
+            if type(child) is list:
+                for item in child:
+                    if isinstance(item, ast.AST):
+                        stack.append(item)
+            elif isinstance(child, ast.AST):
+                stack.append(child)
+    return {"imports": imports, "literals": literals, "refs": refs,
+            "error": None}
+
+
+def _affected_record_clean(raw: Any) -> dict[str, Any] | None:
+    """Validate a disk-cached record; anything off-shape is a miss."""
+    if not isinstance(raw, dict):
+        return None
+    imports, literals, refs = (raw.get("imports"), raw.get("literals"),
+                               raw.get("refs"))
+    if not (isinstance(imports, list) and len(imports) <= 10_000
+            and isinstance(literals, list) and len(literals) <= 2_000
+            and isinstance(refs, list) and len(refs) <= 10_000):
+        return None
+    clean_imports = []
+    for imp in imports:
+        if not isinstance(imp, dict) \
+                or not isinstance(imp.get("module"), str) \
+                or len(imp["module"]) > 300 \
+                or not isinstance(imp.get("imported"), str) \
+                or len(imp["imported"]) > 200 \
+                or not isinstance(imp.get("level"), int) \
+                or not 0 <= imp["level"] <= 20:
+            return None
+        clean_imports.append({"module": imp["module"],
+                              "imported": imp["imported"],
+                              "level": imp["level"]})
+    clean_literals = []
+    for literal in literals:
+        if not isinstance(literal, dict) \
+                or not isinstance(literal.get("value"), str) \
+                or len(literal["value"]) > 300:
+            return None
+        clean_literals.append({"value": literal["value"]})
+    clean_refs = []
+    for ref in refs:
+        chain = ref.get("chain") if isinstance(ref, dict) else None
+        if not isinstance(ref, dict) \
+                or not isinstance(ref.get("name"), str) \
+                or len(ref["name"]) > 200 \
+                or ref.get("kind") not in {"string", "name"} \
+                or not isinstance(chain, list) or len(chain) > 20 \
+                or any(not isinstance(part, str) or len(part) > 200
+                       for part in chain):
+            return None
+        clean_refs.append({"name": ref["name"], "kind": ref["kind"],
+                           "chain": list(chain)})
+    error = raw.get("error")
+    if error is not None:
+        if not isinstance(error, dict):
+            return None
+        error = {"line": error.get("line")
+                 if isinstance(error.get("line"), int) else None,
+                 "error": str(error.get("error", ""))[:300]}
+    return {"imports": clean_imports, "literals": clean_literals,
+            "refs": clean_refs, "error": error}
+
+
+def _affected_cache_dir() -> Path:
+    return ROOT / "state/affected-cache"
+
+
+def _affected_disk_get(content_key: str) -> dict[str, Any] | None:
+    if not re.fullmatch(r"[0-9a-f]{40,64}", content_key or ""):
+        return None
+    try:
+        path = _affected_cache_dir() / f"{content_key}.json"
+        if path.is_symlink() or path.stat().st_size > 512_000:
+            return None
+        return _affected_record_clean(
+            json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+
+
+def _affected_disk_put(content_key: str, record: dict[str, Any]) -> None:
+    """Best-effort atomic write; a cache failure never fails selection."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", content_key or ""):
+        return
+    try:
+        directory = _affected_cache_dir()
+        if directory.is_symlink():
+            return
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        payload = json.dumps(record, ensure_ascii=False)
+        if len(payload) > 512_000:
+            return
+        tmp = directory / f".{content_key}.{os.getpid()}." \
+                          f"{threading.get_ident()}.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, directory / f"{content_key}.json")
+    except OSError:
+        pass
+
+
+def _affected_disk_prune() -> None:
+    try:
+        directory = _affected_cache_dir()
+        entries = [entry for entry in directory.iterdir()
+                   if entry.name.endswith(".json") and not entry.is_symlink()]
+        excess = len(entries) - _AFFECTED_FILE_CACHE_MAX
+        if excess > 0:
+            entries.sort(key=lambda entry: entry.stat().st_mtime)
+            for entry in entries[:excess]:
+                entry.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
+    """Light {index, meta} for affected_tests; see _parse_affected_file.
+
+    Mirrors _get_symbol_index inventory/fingerprint/re-check rules,
+    but Python-only and with per-file disk caching so cold starts
+    after an update do not re-parse the whole project.
+    """
+    if PROJECTS.get(project) is None:
+        return {"error": "Unknown project", "error_code": "unknown_project"}
+    ref_ok, resolved_ref = resolve_read_ref(project, ref)
+    if not ref_ok:
+        return {"error": resolved_ref, "error_code": "unknown_ref"}
+    for _attempt in range(2):
+        inventory = _symbol_inventory(project, resolved_ref)
+        if "error" in inventory:
+            return {"error": inventory["error"],
+                    "error_code": "inventory_incomplete",
+                    "truncated": bool(inventory.get("truncated"))}
+        entries = [entry for entry in inventory["entries"]
+                   if entry["language"] == "python"]
+        dirty_bytes: dict[str, bytes] = {}
+        try:
+            for entry in entries:
+                if entry["dirty"]:
+                    data = _symbol_worktree_bytes(project, entry["path"])
+                    dirty_bytes[entry["path"]] = data
+                    entry["content_key"] = _git_blob_key(
+                        data, len(entry["oid"]))
+                    entry["size"] = len(data)
+        except (ValueError, OSError) as error:
+            return {"error": redact_github_text(str(error))[:500],
+                    "error_code": "source_unavailable"}
+        fingerprint = hashlib.sha256("\n".join(
+            f"{e['path']}\t{e['mode']}\t{e['content_key']}"
+            for e in entries).encode()).hexdigest()
+        cache_key = (project, resolved_ref, fingerprint)
+        with SYMBOL_CACHE_LOCK:
+            cached = _AFFECTED_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                _AFFECTED_INDEX_CACHE.move_to_end(cache_key)
+        meta = {"resolved_ref": resolved_ref or None,
+                "scope": "ref" if resolved_ref else "working_tree_tracked",
+                "index_fingerprint": fingerprint,
+                "files_indexed": len(entries),
+                "skipped": inventory["skipped"]}
+        if cached is not None:
+            return {"index": cached, "meta": {**meta, "cache": {
+                "index_hit": True, "file_hits": len(entries),
+                "file_misses": 0}}}
+        records: dict[str, dict[str, Any]] = {}
+        misses: list[dict[str, Any]] = []
+        disk_hits = 0
+        with SYMBOL_CACHE_LOCK:
+            for entry in entries:
+                record = _AFFECTED_FILE_CACHE.get(entry["content_key"])
+                if record is not None:
+                    _AFFECTED_FILE_CACHE.move_to_end(entry["content_key"])
+                    records[entry["path"]] = record
+        for entry in entries:
+            if entry["path"] in records:
+                continue
+            record = _affected_disk_get(entry["content_key"])
+            if record is None:
+                misses.append(entry)
+            else:
+                disk_hits += 1
+                records[entry["path"]] = record
+                with SYMBOL_CACHE_LOCK:
+                    _AFFECTED_FILE_CACHE[entry["content_key"]] = record
+                    while len(_AFFECTED_FILE_CACHE) > _AFFECTED_FILE_CACHE_MAX:
+                        _AFFECTED_FILE_CACHE.popitem(last=False)
+        if misses:
+            _affected_disk_prune()
+        try:
+            blob_bytes: dict[str, bytes] = {}
+            if resolved_ref and misses:
+                blob_bytes = _symbol_blob_bytes(
+                    project, [entry["oid"] for entry in misses])
+            fetched_bytes = 0
+            for entry in misses:
+                if resolved_ref:
+                    data = blob_bytes[entry["oid"]]
+                elif entry["path"] in dirty_bytes:
+                    data = dirty_bytes[entry["path"]]
+                else:
+                    data = _symbol_worktree_bytes(project, entry["path"])
+                fetched_bytes += len(data)
+                if fetched_bytes > SYMBOL_MAX_TOTAL_BYTES:
+                    return {"error": "Source tree too large to index",
+                            "error_code": "index_too_large",
+                            "truncated": True}
+                record = _parse_affected_file(data.decode("utf-8", "replace"))
+                records[entry["path"]] = record
+                # Cache immediately, not after the batch: if the
+                # proxy gives up mid-build, the next call resumes
+                # from here instead of re-parsing everything.
+                with SYMBOL_CACHE_LOCK:
+                    _AFFECTED_FILE_CACHE[entry["content_key"]] = record
+                    while len(_AFFECTED_FILE_CACHE) > _AFFECTED_FILE_CACHE_MAX:
+                        _AFFECTED_FILE_CACHE.popitem(last=False)
+                _affected_disk_put(entry["content_key"], record)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            return {"error": redact_github_text(str(error))[:500],
+                    "error_code": "source_unavailable"}
+        files: dict[str, Any] = {}
+        parse_errors: list[dict[str, Any]] = []
+        for entry in entries:
+            record = records[entry["path"]]
+            if record.get("error"):
+                parse_errors.append({"path": entry["path"],
+                                     **record["error"]})
+            files[entry["path"]] = {
+                "path": entry["path"], "language": "python",
+                "module": _symbol_module(entry["path"]),
+                "is_init": Path(entry["path"]).name == "__init__.py",
+                "content_key": entry["content_key"], "record": record,
+            }
+        index = {"files": files, "parse_errors": parse_errors}
+        with SYMBOL_CACHE_LOCK:
+            _AFFECTED_INDEX_CACHE[cache_key] = index
+            while len(_AFFECTED_INDEX_CACHE) > _AFFECTED_INDEX_CACHE_MAX:
+                _AFFECTED_INDEX_CACHE.popitem(last=False)
+        cache_meta = {"index_hit": False,
+                      "file_hits": len(entries) - len(misses),
+                      "file_misses": len(misses), "disk_hits": disk_hits}
+        if resolved_ref:
+            return {"index": index, "meta": {**meta, "cache": cache_meta}}
+        check = _symbol_inventory(project, "")
+        if "error" not in check:
+            check_entries = [entry for entry in check["entries"]
+                             if entry["language"] == "python"]
+            try:
+                for entry in check_entries:
+                    if entry["dirty"]:
+                        entry["content_key"] = _git_blob_key(
+                            _symbol_worktree_bytes(project, entry["path"]),
+                            len(entry["oid"]))
+            except (ValueError, OSError):
+                check_entries = []
+            check_fingerprint = hashlib.sha256("\n".join(
+                f"{e['path']}\t{e['mode']}\t{e['content_key']}"
+                for e in check_entries).encode()).hexdigest()
+            if check_fingerprint == fingerprint:
+                return {"index": index,
+                        "meta": {**meta, "cache": cache_meta}}
+        with SYMBOL_CACHE_LOCK:
+            _AFFECTED_INDEX_CACHE.pop(cache_key, None)
+    return {"error": "Working tree changed during indexing; retry",
+            "error_code": "source_changed", "retryable": True}
+
+
 
 
 def _affected_is_test_path(path: str) -> bool:
@@ -4246,8 +4613,15 @@ def _affected_tests_in_indexes(
             result["budget_truncated"] = True
             continue
         if len(rendered) > 1:
-            rendered.pop()
-            result["omitted_selected"] += 1
+            # Pop a batch sized by the measured excess instead of
+            # re-serializing the whole result per omitted test
+            # (153 selected tests meant ~70 full dumps per call).
+            current = len(json.dumps(result, ensure_ascii=False)) + 40
+            per_item = max(1, current // max(1, len(rendered)))
+            drop = min(len(rendered) - 1,
+                       max(1, (current - budget + per_item - 1) // per_item))
+            del rendered[len(rendered) - drop:]
+            result["omitted_selected"] += drop
             result["truncated"] = True
             result["budget_truncated"] = True
             continue
@@ -4349,7 +4723,7 @@ def _affected_tests_impl(project: ProjectName, base_ref: str, head_ref: str,
                 not p or len(p) > 500 or Path(p).is_absolute()
                 or ".." in Path(p).parts or "\x00" in p for p in changed_paths):
             return _err("invalid_argument", "Invalid changed_paths")
-        built = _get_symbol_index(project, "")
+        built = _get_affected_index(project, "")
         if "error" in built:
             return {"ok": False, **{k: v for k, v in built.items() if k != "index"}}
         inventory = _all_tracked_files(project, "")
@@ -4387,10 +4761,10 @@ def _affected_tests_impl(project: ProjectName, base_ref: str, head_ref: str,
         mode = "working_tree"
     if isinstance(changed, dict):
         return changed
-    base_built = _get_symbol_index(project, base_resolved)
+    base_built = _get_affected_index(project, base_resolved)
     if "error" in base_built:
         return {"ok": False, **{k: v for k, v in base_built.items() if k != "index"}}
-    head_built = _get_symbol_index(project, head_resolved)
+    head_built = _get_affected_index(project, head_resolved)
     if "error" in head_built:
         return {"ok": False, **{k: v for k, v in head_built.items() if k != "index"}}
     base_inventory = _all_tracked_files(project, base_resolved)
@@ -4608,6 +4982,142 @@ def _job_identity() -> dict[str, str]:
             "client_id": identity.client_id}
 
 
+def _tree_fingerprint(project: ProjectName,
+                      config: dict[str, Any]) -> tuple[str, list[str]] | dict:
+    """Cheap content fingerprint of the working tree, without copying it.
+
+    Tracked clean files contribute their index blob OID; only
+    dirty/untracked files are read and hashed.  This is the
+    idempotency fingerprint input, so dedupe can happen before
+    any snapshot work (2026-12-14: staging first, deduping after,
+    made every retry pay the full snapshot and still time out).
+    Returns (fingerprint, files) or an error dict.
+    """
+    listed = run_git(project, ["ls-files", "-s", "-z"],
+                     output_limit=4_000_000)
+    if not listed["ok"] or listed.get("truncated"):
+        return _err("snapshot_failed", "could not list working-tree files",
+                    stage="execution")
+    status = run_git(project,
+                     ["status", "--porcelain=v1", "-z",
+                      "--untracked-files=all"],
+                     output_limit=4_000_000)
+    if not status["ok"] or status.get("truncated"):
+        return _err("snapshot_failed", "could not read working-tree status",
+                    stage="execution")
+    tracked: dict[str, tuple[str, str]] = {}
+    for record in listed["output"].split("\x00"):
+        if not record or "\t" not in record:
+            continue
+        meta, path = record.split("\t", 1)
+        parts = meta.split()
+        if len(parts) == 3:
+            tracked[path] = (parts[0], parts[1])
+    dirty: set[str] = set()
+    deleted: set[str] = set()
+    untracked: set[str] = set()
+    fields = [field for field in status["output"].split("\x00") if field]
+    index = 0
+    while index < len(fields):
+        record = fields[index]
+        index += 1
+        if len(record) < 4:
+            continue
+        code, path = record[:2], record[3:]
+        if "R" in code or "C" in code:
+            index += 1  # -z rename/copy: next field is the original path
+        if code == "??":
+            untracked.add(path)
+        elif "D" in code:
+            deleted.add(path)
+        elif code.strip():
+            dirty.add(path)
+    files = sorted((set(tracked) - deleted) | untracked)
+    digest = hashlib.sha256()
+    root = config["path"]
+    for path in files:
+        digest.update(path.encode())
+        digest.update(b"\0")
+        if path in tracked and path not in dirty and path not in untracked:
+            mode, oid = tracked[path]
+            digest.update(f"{mode}:{oid}".encode())
+        elif is_sensitive_path(path):
+            # Snapshot excludes sensitive files; never read them here.
+            digest.update(b"<sensitive>")
+        else:
+            candidate = root / path
+            try:
+                if candidate.is_symlink() or not candidate.is_file():
+                    digest.update(b"<missing>")
+                elif candidate.stat().st_size > 32 * 1024 * 1024:
+                    return _err("snapshot_too_large",
+                                f"snapshot file too large: {path}",
+                                stage="execution")
+                else:
+                    digest.update(hashlib.sha256(
+                        candidate.read_bytes()).hexdigest().encode())
+            except OSError:
+                digest.update(b"<missing>")
+        digest.update(b"\0")
+    return digest.hexdigest(), files
+
+
+def _stage_and_attach(project: ProjectName, config_path: Path, job_id: str,
+                      staging_id: str, selectors: list[str],
+                      profile_id: str) -> None:
+    """Background half of run_tests: stage, then broker-attach.
+
+    Runs off the request path so submit returns the job_id at
+    once; any failure marks the reserved job as error in the
+    broker instead of leaving it staging forever.
+    """
+    staging_dir = ROOT / "state/test-staging" / staging_id
+    try:
+        with project_lock(project):
+            listing = run_git(
+                project, ["ls-files", "-co", "--exclude-standard", "-z"],
+                output_limit=4_000_000)
+            if not listing["ok"]:
+                raise RunnerError("snapshot_failed",
+                                  "could not list working-tree files")
+            files = [item for item in listing["output"].split("\x00") if item]
+            missing = [s for s in selectors if s not in set(files)]
+            if missing:
+                raise RunnerError(
+                    "invalid_selector",
+                    f"selector(s) not in the working tree: "
+                    f"{', '.join(missing[:5])}")
+            snapshot = stage_snapshot(config_path, files, staging_dir)
+        _broker_client().request(
+            {"action": "attach", "job_id": job_id,
+             "staging_id": staging_id}, timeout=180.0)
+        audit("run_tests", project, True,
+              f"profile={profile_id} job={job_id} attached "
+              f"files={snapshot['files']}")
+    except Exception as error:  # never leave a job staging forever
+        code = getattr(error, "code", type(error).__name__)
+        try:
+            _broker_client().request(
+                {"action": "fail", "job_id": job_id,
+                 "error": f"{code}: {error}"[:500]})
+        except Exception:
+            pass
+        audit("run_tests", project, False,
+              f"profile={profile_id} job={job_id} staging code={code}")
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _start_staging_thread(project: ProjectName, config_path: Path,
+                          job_id: str, staging_id: str,
+                          selectors: list[str], profile_id: str) -> None:
+    threading.Thread(
+        target=_stage_and_attach,
+        args=(project, config_path, job_id, staging_id, selectors,
+              profile_id),
+        daemon=True, name=f"moory-stage-{job_id[:8]}").start()
+
+
 @mcp.tool()
 def run_tests(project: ProjectName, profile_id: str = "python-unit",
               selectors: list[str] | None = None,
@@ -4620,8 +5130,9 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
     tree).  No command, argv, env or resource choice is accepted.
     Execution is offline on a read-only snapshot with the operator's
     CPU/RAM allocation (default 1 core/1024MB; menu option 12),
-    5 minutes, one job server-wide.  Returns a job_id;
-    poll test_job_status.  Pass a stable idempotency_key (8-128
+    5 minutes, one job server-wide.  Returns a job_id at once
+    (status "staging" while the snapshot is copied in the
+    background, then "queued"); poll test_job_status.  Pass a stable idempotency_key (8-128
     chars) when retrying a submission whose outcome is unknown:
     the same key+parameters returns the original job instead of
     creating a duplicate.  Full CI remains the final gate."""
@@ -4655,62 +5166,58 @@ def run_tests(project: ProjectName, profile_id: str = "python-unit",
             "test selectors (full-suite discover is disabled for it); "
             "use affected_tests selector_chunks",
             stage="execution")
+    if stage_snapshot is None:
+        return _err("execution_unavailable",
+                    "test execution modules are missing; update Moory",
+                    stage="execution")
+    # Dedupe before heavy work: fingerprint from git OIDs (dirty
+    # files hashed), reserve in the broker, return the job_id,
+    # and stage/attach in the background.  Staging inside the
+    # request exceeded the 30s proxy limit under load, so the
+    # caller never learned the job_id and every retry re-staged
+    # the whole tree before the broker could deduplicate it.
+    tree = _tree_fingerprint(project, config)
+    if isinstance(tree, dict):
+        return tree
+    tree_fingerprint, files = tree
+    # Fail fast, before reserving: a selector that is not in the
+    # tree would otherwise fail late inside the sandbox.
+    missing = [s for s in clean_selectors if s not in set(files)]
+    if missing:
+        return _err(
+            "invalid_selector",
+            f"selector(s) not in the working tree: "
+            f"{', '.join(missing[:5])}",
+            stage="execution")
+    fingerprint = hashlib.sha256(json.dumps({
+        "project": project, "profile_id": profile_id,
+        "selectors": clean_selectors, "tree": tree_fingerprint,
+    }, sort_keys=True).encode()).hexdigest()
     staging_id = hashlib.sha256(
         f"{project}:{time.time_ns()}:{os.getpid()}".encode()).hexdigest()[:32]
-    staging_dir = ROOT / "state/test-staging" / staging_id
     try:
-        with project_lock(project):
-            listing = run_git(
-                project,
-                ["ls-files", "-co", "--exclude-standard", "-z"],
-                output_limit=4_000_000)
-            if not listing["ok"]:
-                return _err("snapshot_failed",
-                            "could not list working-tree files",
-                            stage="execution")
-            files = [item for item in listing["output"].split("\x00") if item]
-            # Fail fast, before staging a whole snapshot: a selector
-            # that is not in the tree would otherwise be skipped
-            # silently and fail late inside the sandbox.
-            missing = [s for s in clean_selectors if s not in set(files)]
-            if missing:
-                return _err(
-                    "invalid_selector",
-                    f"selector(s) not in the working tree: "
-                    f"{', '.join(missing[:5])}",
-                    stage="execution")
-            if stage_snapshot is None:
-                raise RunnerError("execution_unavailable",
-                                  "test execution modules are missing")
-            snapshot = stage_snapshot(config["path"], files, staging_dir)
-            fingerprint = hashlib.sha256(json.dumps({
-                "project": project, "profile_id": profile_id,
-                "selectors": clean_selectors,
-                "snapshot": snapshot.get("fingerprint", ""),
-            }, sort_keys=True).encode()).hexdigest()
-            response = _broker_client().request({
-                "action": "submit", "project": project,
-                "profile_id": profile_id, "selectors": clean_selectors,
-                "staging_id": staging_id, "identity": _job_identity(),
-                "idempotency_key": idempotency_key,
-                "request_fingerprint": fingerprint if idempotency_key else "",
-            })
+        response = _broker_client().request({
+            "action": "reserve", "project": project,
+            "profile_id": profile_id, "selectors": clean_selectors,
+            "staging_id": staging_id, "identity": _job_identity(),
+            "idempotency_key": idempotency_key,
+            "request_fingerprint": fingerprint if idempotency_key else "",
+        })
     except RunnerError as error:
         audit("run_tests", project, False,
               f"profile={profile_id} code={error.code}")
         return _err(error.code, str(error), stage="execution")
-    finally:
-        # The broker copied the snapshot synchronously on submit.
-        shutil.rmtree(staging_dir, ignore_errors=True)
     job = response.get("job") or {}
     audit("run_tests", project, True,
           f"profile={profile_id} selectors={len(clean_selectors)} "
-          f"job={job.get('job_id', '')}")
+          f"job={job.get('job_id', '')} status={job.get('status', '')}"
+          f"{' deduplicated' if job.get('deduplicated') else ''}")
+    if not job.get("deduplicated") and job.get("job_id"):
+        _start_staging_thread(project, config["path"], job["job_id"],
+                              staging_id, clean_selectors, profile_id)
     result = format_job(job, detail="summary")
-    result["snapshot_fingerprint"] = snapshot["fingerprint"]
-    result["staged_files"] = snapshot["files"]
+    result["tree_fingerprint"] = tree_fingerprint
     return result
-
 
 @mcp.tool()
 def test_job_status(job_id: str,

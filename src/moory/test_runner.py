@@ -128,10 +128,15 @@ class BrokerClient:
         self.socket_path = str(socket_path)
         self.timeout = timeout
 
-    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def request(self, payload: dict[str, Any],
+                timeout: float | None = None) -> dict[str, Any]:
+        # Attach copies a whole snapshot broker-side and runs in a
+        # background thread, so it gets a long timeout; reserve /
+        # status / cancel stay on the short default so a wedged
+        # broker fails fast in the request path.
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                conn.settimeout(self.timeout)
+                conn.settimeout(self.timeout if timeout is None else timeout)
                 conn.connect(self.socket_path)
                 conn.sendall((json.dumps(payload) + "\n").encode())
                 data = b""
@@ -239,7 +244,7 @@ def human_summary(job: dict[str, Any],
     selectors = job.get("selectors") or []
     scope = (f"{len(selectors)} test file(s)" if selectors
              else "all tests")
-    if status in {"queued", "running", "cancelling"}:
+    if status in {"staging", "queued", "running", "cancelling"}:
         return f"◌ {status} — {project}, {scope}"
     if status == "cancelled":
         return f"■ cancelled — {project}, {scope}"
@@ -297,6 +302,6 @@ def format_job(job: dict[str, Any], detail: str = "summary",
         "output_chars": len(output),
         "detail": detail,
         "next_action": ("poll test_job_status" if job.get("status") in
-                        {"queued", "running", "cancelling"} else
+                        {"staging", "queued", "running", "cancelling"} else
                         "full CI remains the final gate"),
     }

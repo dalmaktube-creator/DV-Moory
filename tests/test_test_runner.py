@@ -78,6 +78,9 @@ class ParserTests(unittest.TestCase):
         self.assertIn("first:", failed["summary"])
         queued = runner.format_job({**base, "status": "queued"})
         self.assertIn("queued", queued["summary"])
+        staging = runner.format_job({**base, "status": "staging"})
+        self.assertIn("staging", staging["summary"])
+        self.assertEqual(staging["next_action"], "poll test_job_status")
         error = runner.format_job(
             {**base, "status": "error", "error": "broker down"})
         self.assertIn("broker down", error["summary"])
@@ -121,6 +124,16 @@ class StagingTests(unittest.TestCase):
                 self.assertFalse((Path(tmp) / "s1" / name).exists())
 
 
+
+def fake_run_git(project, args, **kw):
+    if args[0] == "status":
+        return {"ok": True, "output": "", "error": ""}
+    if "-s" in args:
+        return {"ok": True,
+                "output": "100644 " + "a" * 40 + " 0\ttests/test_a.py\x00",
+                "error": ""}
+    return {"ok": True, "output": "tests/test_a.py\x00", "error": ""}
+
 class FakeBroker:
     def __init__(self):
         self.requests = []
@@ -129,10 +142,17 @@ class FakeBroker:
                     "selectors": ["tests/test_a.py"], "status": "passed",
                     "exit_code": 0, "output": SAMPLE, "snapshot": {"files": 2}}
 
-    def request(self, payload):
+    def request(self, payload, timeout=None):
         self.requests.append(payload)
         if payload["action"] == "cancel":
             return {"ok": True, "job": {**self.job, "status": "cancelled"}}
+        if payload["action"] == "reserve":
+            job = {**self.job, "status": "staging"}
+            if getattr(self, "deduplicated", False):
+                job["deduplicated"] = True
+            return {"ok": True, "job": job}
+        if payload["action"] == "attach":
+            return {"ok": True, "job": {**self.job, "status": "queued"}}
         return {"ok": True, "job": self.job}
 
 
@@ -179,18 +199,31 @@ class ToolTests(unittest.TestCase):
     def test_run_status_cancel_flow_and_audit(self):
         # git ls-files needs a repo; stub run_git for the listing only.
         original = self.m.run_git
-        self.m.run_git = lambda project, args, **kw: {
-            "ok": True, "output": "tests/test_a.py\x00", "error": ""}
+        self.m.run_git = fake_run_git
+        started = []
+        original_start = self.m._start_staging_thread
+        self.m._start_staging_thread = lambda *args: started.append(args)
         try:
             result = self.m.run_tests("demo", "python-unit",
                                       ["tests/test_a.py"])
         finally:
             self.m.run_git = original
-        self.assertEqual(result["status"], "passed")
+            self.m._start_staging_thread = original_start
+        # Submit returns at once with the job_id; staging is background.
+        self.assertEqual(result["status"], "staging")
         self.assertEqual(result["job_id"], "b" * 32)
+        self.assertEqual(len(started), 1)
         submit = self.fake.requests[0]
+        self.assertEqual(submit["action"], "reserve")
         self.assertEqual(submit["identity"]["agent_id"], "muse")
         self.assertNotIn("argv", submit)
+        # Running the background half stages and attaches.
+        self.m.run_git = fake_run_git
+        try:
+            self.m._stage_and_attach(*started[0])
+        finally:
+            self.m.run_git = original
+        self.assertEqual(self.fake.requests[-1]["action"], "attach")
         # Staging was cleaned after the broker copied it.
         staging = self.root / "state/test-staging"
         self.assertEqual(list(staging.iterdir()) if staging.exists() else [], [])
@@ -202,6 +235,30 @@ class ToolTests(unittest.TestCase):
         self.assertIn('"action": "run_tests"', audit)
         self.assertIn('"agent_id": "muse"', audit)
         self.assertIn('"action": "cancel_test_job"', audit)
+
+
+    def test_deduplicated_reserve_starts_no_staging(self):
+        # Retry with the same idempotency key: the broker returns
+        # the original job and no snapshot work happens at all.
+        self.fake.deduplicated = True
+        original = self.m.run_git
+        self.m.run_git = fake_run_git
+        started = []
+        original_start = self.m._start_staging_thread
+        self.m._start_staging_thread = lambda *args: started.append(args)
+        try:
+            result = self.m.run_tests(
+                "demo", "python-unit", ["tests/test_a.py"],
+                idempotency_key="retry-key-1")
+        finally:
+            self.m.run_git = original
+            self.m._start_staging_thread = original_start
+            self.fake.deduplicated = False
+        self.assertTrue(result["deduplicated"])
+        self.assertEqual(started, [])
+        reserve = self.fake.requests[0]
+        self.assertEqual(reserve["action"], "reserve")
+        self.assertEqual(len(reserve["request_fingerprint"]), 64)
 
     def test_disabled_profile_and_bad_selector_and_unknown_job(self):
         self.m.PROJECTS["demo"]["test_profiles"]["python-unit"]["enabled"] = False
@@ -219,8 +276,7 @@ class ToolTests(unittest.TestCase):
 
     def test_missing_selector_and_selectors_required_fail_fast(self):
         original = self.m.run_git
-        self.m.run_git = lambda project, args, **kw: {
-            "ok": True, "output": "tests/test_a.py\x00", "error": ""}
+        self.m.run_git = fake_run_git
         try:
             result = self.m.run_tests("demo", "python-unit",
                                       ["tests/test_missing.py"])
