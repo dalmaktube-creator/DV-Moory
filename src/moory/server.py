@@ -3821,7 +3821,12 @@ def _affected_checkpoint() -> None:
     deadline = getattr(_AFFECTED_LOCAL, "deadline", None)
     if deadline is not None and time.monotonic() >= deadline:
         raise _AffectedTimeout
-    if _anyio_from_thread is not None:
+    # Only inside a gated selection on a worker thread: calling
+    # check_cancelled from the main thread (direct/test calls)
+    # blocks in anyio 4.16 and hung CI for the full 15 minutes.
+    if (deadline is not None and _anyio_from_thread is not None
+            and threading.current_thread()
+            is not threading.main_thread()):
         try:
             _anyio_from_thread.check_cancelled()
         except Exception as error:  # noqa: BLE001 - classify below
