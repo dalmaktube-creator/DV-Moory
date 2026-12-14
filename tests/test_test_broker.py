@@ -454,6 +454,114 @@ class BrokerBehaviourTests(BrokerFixture):
         third = self.submit(**key)
         self.assertEqual(third["job_id"], first["job_id"])
 
+
+    def reserve(self, **overrides):
+        request = {"action": "reserve", "project": "demo",
+                   "profile_id": "python-unit",
+                   "selectors": ["tests/test_a.py"],
+                   "staging_id": "c" * 32,
+                   "identity": {"agent_id": "muse",
+                                "auth_method": "static_token",
+                                "token_id": "tok1"}}
+        request.update(overrides)
+        return self.broker.reserve(request)
+
+    def test_reserve_dedupes_before_snapshot_and_attach_queues(self):
+        # Reserve is the dedupe point: a retry returns the original
+        # staging job without any snapshot existing yet.
+        key = {"idempotency_key": "retry-key-2",
+               "request_fingerprint": "a" * 64}
+        first = self.reserve(**key)
+        self.assertEqual(first["status"], "staging")
+        again = self.reserve(**key)
+        self.assertEqual(again["job_id"], first["job_id"])
+        self.assertTrue(again["deduplicated"])
+        # A different job for the same project is still busy.
+        with self.assertRaises(broker_mod.BrokerError) as ctx:
+            self.reserve()
+        self.assertEqual(ctx.exception.code, "project_busy")
+        staging_id = self.stage()
+        # staging_id is bound at reserve time.
+        with self.assertRaises(broker_mod.BrokerError):
+            self.broker.attach({"job_id": first["job_id"],
+                                "staging_id": staging_id})
+        # Stage under the reserved id and attach for real.
+        import shutil as _shutil
+        _shutil.copytree(self.staging / staging_id,
+                         self.staging / ("c" * 32))
+        attached = self.broker.attach({"job_id": first["job_id"],
+                                       "staging_id": "c" * 32})
+        self.assertIn(attached["status"], {"queued", "running", "passed"})
+        self.assertEqual(self.wait_terminal(first["job_id"])["status"],
+                         "passed")
+
+    def test_cancel_staging_never_runs_and_fail_marks_error(self):
+        job = self.reserve()
+        cancelled = self.broker.cancel(job["job_id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        with self.assertRaises(broker_mod.BrokerError):
+            self.broker.attach({"job_id": job["job_id"],
+                                "staging_id": "c" * 32})
+        self.assertEqual(self.runner.calls, [])
+        job2 = self.reserve()
+        failed = self.broker.fail({"job_id": job2["job_id"],
+                                   "error": "snapshot_failed: boom"})
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("boom", failed["error"])
+        # Project is free again after terminal staging outcomes.
+        job3 = self.reserve()
+        self.broker.cancel(job3["job_id"])
+
+    def test_staging_expiry_frees_project(self):
+        job = self.reserve()
+        stored = self.broker._jobs[job["job_id"]]
+        stored.created_at = "2000-01-01T00:00:00+00:00"
+        status = self.broker.status(job["job_id"])
+        self.assertEqual(status["status"], "error")
+        self.assertIn("staging timed out", status["error"])
+        job2 = self.reserve()
+        self.broker.cancel(job2["job_id"])
+
+    def test_attach_copy_does_not_block_status_or_cancel(self):
+        # The snapshot copy runs outside the broker lock: status
+        # and cancel stay responsive while it is in flight, and a
+        # job cancelled mid-copy is never queued or run.
+        job = self.reserve()
+        staging_id = self.stage()
+        import shutil as _shutil
+        _shutil.copytree(self.staging / staging_id,
+                         self.staging / ("c" * 32))
+        real_copy = broker_mod.copy_snapshot
+        entered = threading.Event()
+        release = threading.Event()
+        def slow_copy(source, dest):
+            entered.set()
+            release.wait(timeout=10)
+            return real_copy(source, dest)
+        errors = []
+        def do_attach():
+            try:
+                self.broker.attach({"job_id": job["job_id"],
+                                    "staging_id": "c" * 32})
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+        with mock.patch.object(broker_mod, "copy_snapshot", slow_copy):
+            thread = threading.Thread(target=do_attach)
+            thread.start()
+            self.assertTrue(entered.wait(timeout=5))
+            self.assertEqual(self.broker.status(job["job_id"])["status"],
+                             "staging")
+            cancelled = self.broker.cancel(job["job_id"])
+            self.assertEqual(cancelled["status"], "cancelled")
+            release.set()
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.broker.status(job["job_id"])["status"],
+                         "cancelled")
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse((self.policy.jobs_dir / job["job_id"]).exists())
+
     def test_one_active_job_per_project_and_cancel_queued(self):
         self.runner.delay = 1
         first = self.submit()

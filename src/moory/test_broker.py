@@ -79,6 +79,10 @@ SENSITIVE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore",
                       ".db", ".sqlite", ".sqlite3", ".bak", ".backup",
                       ".dump", ".token")
 TERMINAL = {"passed", "failed", "cancelled", "timeout", "error"}
+ACTIVE = {"staging", "queued", "running", "cancelling"}
+# A reserved job whose snapshot never attaches (caller died)
+# fails after this long instead of blocking its project.
+STAGING_TIMEOUT_SECONDS = 600
 SLICE_UNIT_PATH = Path("/etc/systemd/system/moory-tests.slice")
 
 
@@ -658,6 +662,8 @@ class Job:
     cancel_requested: bool = False
     idempotency_key: str = ""
     request_fingerprint: str = ""
+    staging_id: str = ""
+    attaching: bool = False
 
     def public(self, output: str = "") -> dict[str, Any]:
         return {
@@ -759,7 +765,38 @@ class Broker:
                     pass
 
     # API
-    def submit(self, request: dict[str, Any]) -> dict[str, Any]:
+    # Submit is split into reserve + attach (2026-12-14): staging and
+    # copying a whole snapshot inside the request made run_tests
+    # exceed the 30s proxy limit on a contended 25%-CPU-quota
+    # server, so the caller never learned the job_id and retries
+    # re-staged everything before the broker could deduplicate.
+    # Reserve is the dedupe point and returns immediately with a
+    # "staging" job; the snapshot copy happens in attach, outside
+    # the broker lock, and only then does the job queue.  The
+    # sandbox, caps and profile re-validation are unchanged.
+    def _expire_staging(self) -> None:
+        """Fail staging jobs whose snapshot never arrived.
+
+        Caller holds the condition lock.  Without this a caller
+        that died after reserve would block its project forever.
+        """
+        now = datetime.now(timezone.utc)
+        for job in self._jobs.values():
+            if job.status != "staging" or job.attaching:
+                continue
+            try:
+                created = datetime.fromisoformat(job.created_at)
+            except ValueError:
+                continue
+            if (now - created).total_seconds() > STAGING_TIMEOUT_SECONDS:
+                job.status = "error"
+                job.error = "snapshot staging timed out; resubmit"
+                job.finished_at = _now()
+                self._cleanup_snapshot(job)
+                self._save(job)
+                self._audit(job, "staging_timeout")
+
+    def reserve(self, request: dict[str, Any]) -> dict[str, Any]:
         if not self.policy.enabled:
             raise BrokerError("execution_disabled",
                               "test execution is disabled by operator policy")
@@ -779,13 +816,14 @@ class Broker:
             selectors = validate_selectors(request.get("selectors", []))
         except ProfileError as error:
             raise BrokerError("invalid_selector", str(error)) from error
-        profile = load_registry_profile(self.policy, project, profile_id)
+        load_registry_profile(self.policy, project, profile_id)
         identity_raw = request.get("identity") or {}
         identity = {key: str(identity_raw.get(key, ""))[:120] for key in
                     ("agent_id", "auth_method", "token_id", "client_id")}
         # Idempotency (Stripe-style): same agent + key + fingerprint
         # returns the original job instead of creating a duplicate;
-        # same key with different parameters is a conflict.
+        # same key with different parameters is a conflict.  This
+        # check now runs before any snapshot work.
         idempotency_key = str(request.get("idempotency_key", "") or "")
         request_fingerprint = str(request.get("request_fingerprint", "") or "")
         if idempotency_key and not re.fullmatch(
@@ -793,10 +831,12 @@ class Broker:
             raise BrokerError("invalid_request", "invalid idempotency_key")
         if idempotency_key and not re.fullmatch(
                 r"[a-f0-9]{64}", request_fingerprint):
-            raise BrokerError("invalid_request",
-                              "idempotency_key needs a request fingerprint")
+            raise BrokerError(
+                "invalid_request",
+                "idempotency_key needs a request fingerprint")
         with self._condition:
             self._prune()
+            self._expire_staging()
             if idempotency_key:
                 for existing in self._jobs.values():
                     if (existing.idempotency_key == idempotency_key
@@ -809,11 +849,13 @@ class Broker:
                                 "different parameters; use a new key")
                         return {**existing.public(), "deduplicated": True}
             active = [j for j in self._jobs.values()
-                      if j.status in {"queued", "running", "cancelling"}]
+                      if j.status in ACTIVE]
             if any(j.project == project for j in active):
                 raise BrokerError("project_busy",
                                   f"a test job for {project} is already active")
-            if len(self._queue) >= self.policy.max_queued:
+            waiting = [j for j in active
+                       if j.status in {"staging", "queued"}]
+            if len(waiting) >= self.policy.max_queued:
                 raise BrokerError("queue_full", "test job queue is full")
             job_id = secrets.token_hex(16)
             job_dir = self.policy.jobs_dir / job_id
@@ -826,25 +868,81 @@ class Broker:
             # 0o711 is traversal only: no listing.
             os.chmod(self.policy.jobs_dir, 0o711)
             os.chmod(job_dir, 0o711)
-            try:
-                snapshot_info = copy_snapshot(
-                    Path(self.policy.staging_dir) / staging_id,
-                    job_dir / "snapshot")
-                for selector in selectors:
-                    candidate = job_dir / "snapshot" / selector
-                    if candidate.is_symlink() or not candidate.is_file():
-                        raise BrokerError(
-                            "invalid_selector",
-                            f"selector not in snapshot: {selector}")
-            except BrokerError:
-                _rmtree_force(job_dir)
-                raise
             job = Job(job_id=job_id, project=project, profile_id=profile_id,
                       selectors=selectors, identity=identity,
-                      snapshot=snapshot_info,
+                      status="staging", staging_id=staging_id,
                       idempotency_key=idempotency_key,
                       request_fingerprint=request_fingerprint)
             self._jobs[job_id] = job
+            self._save(job)
+            self._audit(job, "reserved")
+            return job.public()
+
+    def attach(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Copy the staged snapshot into a reserved job and queue it.
+
+        The copy runs outside the broker lock so status, cancel and
+        idempotent retries stay responsive while it happens.
+        """
+        if set(request) - {"action", "job_id", "staging_id"}:
+            raise BrokerError("invalid_request", "unexpected fields")
+        job_id = str(request.get("job_id", ""))
+        staging_id = str(request.get("staging_id", ""))
+        if not JOB_ID_RE.fullmatch(job_id) \
+                or not JOB_ID_RE.fullmatch(staging_id):
+            raise BrokerError("invalid_request", "invalid job/staging id")
+        with self._condition:
+            self._expire_staging()
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise BrokerError("unknown_job", "unknown test job")
+            if job.status != "staging" or job.attaching:
+                raise BrokerError(
+                    "invalid_state",
+                    f"job is {job.status}, not awaiting a snapshot")
+            if job.staging_id != staging_id:
+                raise BrokerError("invalid_request",
+                                  "staging_id does not match the reservation")
+            # Re-validate at attach: disabling a profile or the
+            # whole policy after reserve must stop the job.
+            if not self.policy.enabled:
+                raise BrokerError("execution_disabled",
+                                  "test execution is disabled by operator policy")
+            load_registry_profile(self.policy, job.project, job.profile_id)
+            job.attaching = True
+            selectors = list(job.selectors)
+        job_dir = self.policy.jobs_dir / job_id
+        try:
+            snapshot_info = copy_snapshot(
+                Path(self.policy.staging_dir) / staging_id,
+                job_dir / "snapshot")
+            for selector in selectors:
+                candidate = job_dir / "snapshot" / selector
+                if candidate.is_symlink() or not candidate.is_file():
+                    raise BrokerError(
+                        "invalid_selector",
+                        f"selector not in snapshot: {selector}")
+        except BaseException as error:
+            with self._condition:
+                job.attaching = False
+                if job.status == "staging":
+                    job.status = "error"
+                    job.error = str(error)[:500] \
+                        if isinstance(error, BrokerError) \
+                        else f"{type(error).__name__}: {error}"[:500]
+                    job.finished_at = _now()
+                    self._save(job)
+                    self._audit(job, "attach_failed")
+                self._cleanup_snapshot(job)
+            raise
+        with self._condition:
+            job.attaching = False
+            if job.status != "staging":
+                # Cancelled while copying: never queue it.
+                self._cleanup_snapshot(job)
+                return job.public()
+            job.snapshot = snapshot_info
+            job.status = "queued"
             self._queue.append(job_id)
             self._save(job)
             self._audit(job, "submitted")
@@ -852,10 +950,40 @@ class Broker:
             self._condition.notify_all()
             return job.public()
 
+    def fail(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Mark a staging job failed (snapshot could not be staged)."""
+        if set(request) - {"action", "job_id", "error"}:
+            raise BrokerError("invalid_request", "unexpected fields")
+        job_id = str(request.get("job_id", ""))
+        if not JOB_ID_RE.fullmatch(job_id):
+            raise BrokerError("invalid_request", "invalid job_id")
+        with self._condition:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise BrokerError("unknown_job", "unknown test job")
+            if job.status == "staging" and not job.attaching:
+                job.status = "error"
+                job.error = str(request.get("error", ""))[:500] \
+                    or "snapshot staging failed"
+                job.finished_at = _now()
+                self._cleanup_snapshot(job)
+                self._save(job)
+                self._audit(job, "staging_failed")
+            return job.public()
+
+    def submit(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Synchronous reserve+attach, kept for existing callers."""
+        job = self.reserve(request)
+        if job.get("deduplicated"):
+            return job
+        return self.attach({"job_id": job["job_id"],
+                            "staging_id": str(request.get("staging_id", ""))})
+
     def status(self, job_id: str) -> dict[str, Any]:
         if not JOB_ID_RE.fullmatch(job_id or ""):
             raise BrokerError("invalid_request", "invalid job_id")
         with self._condition:
+            self._expire_staging()
             job = self._jobs.get(job_id)
             if job is None:
                 raise BrokerError("unknown_job", "unknown test job")
@@ -871,17 +999,21 @@ class Broker:
         if not JOB_ID_RE.fullmatch(job_id or ""):
             raise BrokerError("invalid_request", "invalid job_id")
         with self._condition:
+            self._expire_staging()
             job = self._jobs.get(job_id)
             if job is None:
                 raise BrokerError("unknown_job", "unknown test job")
             if job.status in TERMINAL:
                 return job.public()
             job.cancel_requested = True
-            if job.status == "queued":
+            if job.status in {"staging", "queued"}:
                 self._queue = [item for item in self._queue if item != job_id]
                 job.status = "cancelled"
                 job.finished_at = _now()
-                self._cleanup_snapshot(job)
+                if not job.attaching:
+                    # If a copy is in flight, attach() cleans up
+                    # when it sees the cancelled status.
+                    self._cleanup_snapshot(job)
                 self._save(job)
                 self._audit(job, "cancelled")
                 return job.public()
@@ -1181,6 +1313,12 @@ def handle_request(broker: Broker, request: dict[str, Any]) -> dict[str, Any]:
     action = request.get("action")
     if action == "submit":
         return {"ok": True, "job": broker.submit(request)}
+    if action == "reserve":
+        return {"ok": True, "job": broker.reserve(request)}
+    if action == "attach":
+        return {"ok": True, "job": broker.attach(request)}
+    if action == "fail":
+        return {"ok": True, "job": broker.fail(request)}
     if action == "status":
         return {"ok": True, "job": broker.status(str(request.get("job_id", "")))}
     if action == "cancel":

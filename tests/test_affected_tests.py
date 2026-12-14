@@ -241,6 +241,95 @@ class UntrackedAndCacheTests(unittest.TestCase):
         server._AFFECTED_GRAPH_CACHE.clear()
 
 
+
+class LightIndexTests(unittest.TestCase):
+    """The light record must select exactly what the full index did."""
+
+    def light_index(self, texts):
+        files, errors = {}, []
+        for path, text in texts.items():
+            if not path.endswith(".py"):
+                continue
+            record = server._parse_affected_file(text)
+            if record.get("error"):
+                errors.append({"path": path, **record["error"]})
+            files[path] = {
+                "path": path, "language": "python",
+                "module": server._symbol_module(path),
+                "is_init": path.endswith("__init__.py"),
+                "content_key": "x", "record": record}
+        return {"files": files, "parse_errors": errors}
+
+    def test_light_matches_full_selection(self):
+        for changed in ("pkg/a.py", "pkg/__init__.py", "README.md",
+                        "data.json", "pyproject.toml", "tests/conftest.py",
+                        "other.py", "pkg/b.py"):
+            full, _ = server._index_from_texts(BASE)
+            expected = server._affected_tests_in_indexes(
+                full, full, [{"status": "M", "path": changed}],
+                set(BASE), set(BASE))
+            light = self.light_index(BASE)
+            actual = server._affected_tests_in_indexes(
+                light, light, [{"status": "M", "path": changed}],
+                set(BASE), set(BASE))
+            self.assertEqual(paths(actual), paths(expected), changed)
+            self.assertEqual(actual["selected_count"],
+                             expected["selected_count"], changed)
+
+    def test_light_record_dynamic_and_string_refs(self):
+        record = server._parse_affected_file(
+            "import importlib, subprocess\n"
+            "m = importlib.import_module('pkg.a')\n"
+            "subprocess.run(['x'])\n"
+            "spec = spec_from_file_location('a', 'pkg/a.py')\n")
+        markers = server._affected_dynamic_markers({"record": record})
+        self.assertIn("dynamic_import", markers)
+        self.assertIn("subprocess", markers)
+        self.assertIn("pkg/a.py",
+                      [lit["value"] for lit in record["literals"]])
+        broken = server._parse_affected_file("def broken(:\n")
+        self.assertIsNotNone(broken["error"])
+
+    def test_disk_cache_roundtrip_and_corrupt_is_miss(self):
+        import tempfile
+        from pathlib import Path as _Path
+        key = "a" * 40
+        record = server._parse_affected_file("import pkg.a\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(server, "ROOT", _Path(tmp)):
+                server._affected_disk_put(key, record)
+                self.assertEqual(server._affected_disk_get(key), record)
+                cache_file = (_Path(tmp) / "state/affected-cache"
+                              / f"{key}.json")
+                cache_file.write_text("{not json")
+                self.assertIsNone(server._affected_disk_get(key))
+                cache_file.write_text('{"imports": "nope"}')
+                self.assertIsNone(server._affected_disk_get(key))
+        self.assertIsNone(server._affected_disk_get("../escape"))
+
+    def test_symbol_cache_eviction_accounting(self):
+        # A dv_bot-sized project exceeds the record cap; eviction
+        # must keep the counter exact (literals included) so the
+        # cache does not evict itself empty.
+        server._SYMBOL_FILE_CACHE.clear()
+        server._SYMBOL_FILE_CACHE_RECORDS = 0
+        record = {"defs": [{}], "refs": [{}, {}], "imports": [{}],
+                  "literals": [{}, {}, {}]}
+        try:
+            with mock.patch.object(server,
+                                   "SYMBOL_FILE_CACHE_MAX_RECORDS", 10):
+                for i in range(5):
+                    server._symbol_cache_put((f"key{i}", "python"), record)
+            total = sum(len(r["defs"]) + len(r["refs"]) + len(r["imports"])
+                        + len(r.get("literals", []))
+                        for r in server._SYMBOL_FILE_CACHE.values())
+            self.assertEqual(server._SYMBOL_FILE_CACHE_RECORDS, total)
+            self.assertLessEqual(total, 10)
+        finally:
+            server._SYMBOL_FILE_CACHE.clear()
+            server._SYMBOL_FILE_CACHE_RECORDS = 0
+
+
 class ToolLayerTests(unittest.TestCase):
     def test_registration_read_scope_discoverability(self):
         self.assertIn("affected_tests", server.LOCAL_READ_TOOLS)
@@ -257,7 +346,7 @@ class ToolLayerTests(unittest.TestCase):
         projects = {"demo": {"path": server.Path("/nonexistent"),
                              "repo": "x/y", "branch": "main"}}
         with mock.patch.object(server, "PROJECTS", projects), \
-                mock.patch.object(server, "_get_symbol_index",
+                mock.patch.object(server, "_get_affected_index",
                                   lambda p, r: built), \
                 mock.patch.object(server, "_all_tracked_files",
                                   lambda p, r: (set(BASE), 0)):
@@ -337,7 +426,7 @@ class ShadowTests(unittest.TestCase):
                              "repo": "x/y", "branch": "main"}}
         recorded = []
         with mock.patch.object(server, "PROJECTS", projects), \
-                mock.patch.object(server, "_get_symbol_index",
+                mock.patch.object(server, "_get_affected_index",
                                   lambda p, r: built), \
                 mock.patch.object(server, "_all_tracked_files",
                                   lambda p, r: (set(BASE), 0)), \
