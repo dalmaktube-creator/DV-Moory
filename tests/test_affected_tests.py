@@ -3,6 +3,7 @@
 Run: PYTHONPATH=src python3 -m unittest tests.test_affected_tests
 No repository code is executed; fixtures are in-memory texts.
 """
+import asyncio
 import time
 import unittest
 from unittest import mock
@@ -494,6 +495,76 @@ class LargeProjectSelectionSpeedTests(unittest.TestCase):
             r for item in result["selected_tests"] for r in item["reasons"]
             if r["rule"] == "dynamic_loader_uncertainty"]
         self.assertEqual(len(dynamic_reasons), tests)
+
+
+class SelectionGateDeadlineTests(unittest.TestCase):
+    """2026-12-14 CPU incident: timed-out selections kept running
+    server-side and piled up. One at a time, busy is retryable,
+    deadline/cancellation stops cooperatively and frees the gate."""
+
+    def _mocked_impl(self, deadline_seconds):
+        index, _ = server._index_from_texts(BASE)
+        built = {"index": index,
+                 "meta": {"skipped": {"too_large": 0},
+                          "index_fingerprint": "f" * 64}}
+        projects = {"demo": {"path": server.Path("/nonexistent"),
+                             "repo": "x/y", "branch": "main"}}
+        return mock.patch.multiple(
+            server, PROJECTS=projects,
+            _AFFECTED_DEADLINE_SECONDS=deadline_seconds,
+            _get_affected_index=lambda p, r: built,
+            _all_tracked_files=lambda p, r: (set(BASE), 0))
+
+    def test_busy_rejected_retryable_not_queued(self):
+        self.assertTrue(server._AFFECTED_GATE.acquire(blocking=False))
+        try:
+            started = time.monotonic()
+            result = server._affected_tests_impl(
+                "demo", "", "", ["pkg/a.py"], 20_000)
+            self.assertLess(time.monotonic() - started, 2.0)
+        finally:
+            server._AFFECTED_GATE.release()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_code"], "affected_busy")
+        self.assertTrue(result["retryable"])
+
+    def test_deadline_stops_and_gate_is_released(self):
+        with self._mocked_impl(-1.0):
+            result = server._affected_tests_impl(
+                "demo", "", "", ["pkg/a.py"], 20_000)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error_code"], "affected_timeout")
+            self.assertTrue(result["retryable"])
+            # Gate freed and deadline cleared: the retry runs.
+            with mock.patch.object(server, "_AFFECTED_DEADLINE_SECONDS",
+                                   60.0):
+                retry = server._affected_tests_impl(
+                    "demo", "", "", ["pkg/a.py"], 20_000)
+            self.assertTrue(retry["ok"], retry)
+        self.assertIsNone(
+            getattr(server._AFFECTED_LOCAL, "deadline", None))
+
+    def test_checkpoint_honours_anyio_cancellation(self):
+        fake = mock.Mock()
+        fake.check_cancelled.side_effect = asyncio.CancelledError
+        with mock.patch.object(server, "_anyio_from_thread", fake):
+            with self.assertRaises(server._AffectedTimeout):
+                server._affected_checkpoint()
+        # Outside an anyio worker thread it is a no-op, not a crash.
+        fake.check_cancelled.side_effect = RuntimeError("no worker")
+        with mock.patch.object(server, "_anyio_from_thread", fake):
+            server._affected_checkpoint()
+
+    def test_past_deadline_aborts_selector(self):
+        index, _ = server._index_from_texts(BASE)
+        server._AFFECTED_LOCAL.deadline = time.monotonic() - 1
+        try:
+            with self.assertRaises(server._AffectedTimeout):
+                server._affected_tests_in_indexes(
+                    index, index, [{"status": "M", "path": "pkg/a.py"}],
+                    set(BASE), set(BASE))
+        finally:
+            server._AFFECTED_LOCAL.deadline = None
 
 
 if __name__ == "__main__":

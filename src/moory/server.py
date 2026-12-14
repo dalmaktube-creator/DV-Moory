@@ -29,6 +29,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import jwt
+try:
+    import anyio.from_thread as _anyio_from_thread
+except ImportError:  # anyio ships with the mcp dependency
+    _anyio_from_thread = None  # type: ignore[assignment]
 from mcp.server import MCPServer
 
 # identity/oauth are required siblings; test_profiles is optional at
@@ -3793,6 +3797,40 @@ _AFFECTED_LITERAL_SUFFIXES = {
     ".md", ".txt", ".html", ".css", ".js",
 }
 
+# Admission + deadline for heavy selection.  Measured 2026-12-14:
+# repeated affected_tests calls that hit the 30s proxy cap kept
+# running server-side (sync tool threads cannot be killed, and
+# stateless/json MCP transport delivers no cancellation), piled up
+# in the threadpool and burned the whole CPUQuota for ~14 CPU-min.
+# One selection at a time (the service has a 25% CPU quota on a
+# 2-core box), extra callers get a retryable busy error instead of
+# queueing duplicate work, and every heavy loop checkpoints a
+# 20s deadline plus anyio cancellation so a timed-out or cancelled
+# call stops cooperatively and frees the gate.  Per-file cache
+# progress is kept, so a retry after timeout resumes warm.
+_AFFECTED_GATE = threading.BoundedSemaphore(1)
+_AFFECTED_DEADLINE_SECONDS = 20.0
+_AFFECTED_LOCAL = threading.local()
+
+
+class _AffectedTimeout(Exception):
+    """Selection exceeded its deadline or the caller cancelled."""
+
+
+def _affected_checkpoint() -> None:
+    deadline = getattr(_AFFECTED_LOCAL, "deadline", None)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _AffectedTimeout
+    if _anyio_from_thread is not None:
+        try:
+            _anyio_from_thread.check_cancelled()
+        except Exception as error:  # noqa: BLE001 - classify below
+            if type(error).__name__ in {"CancelledError",
+                                        "CancelScopeCancelled"}:
+                raise _AffectedTimeout from None
+            # Not an anyio worker thread (direct/test calls): the
+            # deadline above is the cancellation mechanism there.
+
 
 def _parse_affected_file(text: str) -> dict[str, Any]:
     """Imports + path literals + string/dynamic refs only.
@@ -3812,8 +3850,12 @@ def _parse_affected_file(text: str) -> dict[str, Any]:
     refs: list[dict[str, Any]] = []
     docstrings: set[int] = set()
     stack: list[ast.AST] = [tree]
+    visited = 0
     while stack:
         node = stack.pop()
+        visited += 1
+        if visited % 4096 == 0:
+            _affected_checkpoint()
         kind = type(node)
         if kind in (ast.Module, ast.ClassDef, ast.FunctionDef,
                     ast.AsyncFunctionDef):
@@ -3989,6 +4031,7 @@ def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
     if not ref_ok:
         return {"error": resolved_ref, "error_code": "unknown_ref"}
     for _attempt in range(2):
+        _affected_checkpoint()
         inventory = _symbol_inventory(project, resolved_ref)
         if "error" in inventory:
             return {"error": inventory["error"],
@@ -4035,6 +4078,7 @@ def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
                     _AFFECTED_FILE_CACHE.move_to_end(entry["content_key"])
                     records[entry["path"]] = record
         for entry in entries:
+            _affected_checkpoint()
             if entry["path"] in records:
                 continue
             record = _affected_disk_get(entry["content_key"])
@@ -4056,6 +4100,7 @@ def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
                     project, [entry["oid"] for entry in misses])
             fetched_bytes = 0
             for entry in misses:
+                _affected_checkpoint()
                 if resolved_ref:
                     data = blob_bytes[entry["oid"]]
                 elif entry["path"] in dirty_bytes:
@@ -4246,6 +4291,7 @@ def _affected_graph(indexes: list[dict[str, Any]],
     dynamic: dict[str, set[str]] = {}
     root_modules = {m.split(".")[0] for m in module_paths}
     for path, file_records in records.items():
+        _affected_checkpoint()
         for file in file_records:
             markers = _affected_dynamic_markers(file)
             if markers:
@@ -4369,6 +4415,7 @@ def _affected_graph(indexes: list[dict[str, Any]],
             queue.append(loader)
     while queue:
         node = queue.popleft()
+        _affected_checkpoint()
         for dependent, _meta in reverse_sorted.get(node, []):
             if dependent in parent:
                 continue
@@ -4478,6 +4525,7 @@ def _affected_tests_in_indexes(
         queue: deque[str] = deque([start])
         while queue:
             node = queue.popleft()
+            _affected_checkpoint()
             path_conf = conf_of[node]
             for dependent, meta in reverse_sorted.get(node, []):
                 if dependent in parent:
@@ -4524,6 +4572,7 @@ def _affected_tests_in_indexes(
         for path in [entry.get("old_path"), entry.get("path")]:
             if not path:
                 continue
+            _affected_checkpoint()
             if is_sensitive_path(path):
                 select_all("[sensitive]", "sensitive_path")
                 continue
@@ -4591,6 +4640,7 @@ def _affected_tests_in_indexes(
             # above already selected that test.
             if kind == "python":
                 for test, loader, via in dynamic_union:
+                    _affected_checkpoint()
                     if loader == path:
                         continue
                     select(test, path, "dynamic_loader_uncertainty", "low",
@@ -4667,6 +4717,7 @@ def _affected_tests_in_indexes(
     budget = max(1_000, min(maximum_chars or 20_000, 60_000))
     result["maximum_chars"] = budget
     while len(json.dumps(result, ensure_ascii=False)) + 40 > budget:
+        _affected_checkpoint()
         if any(len(item["reasons"]) > 1 for item in rendered):
             for item in rendered:
                 item["reasons"] = item["reasons"][:1]
@@ -4775,6 +4826,36 @@ def _working_tree_changes(project: ProjectName) -> list[dict[str, Any]] | dict:
 
 
 def _affected_tests_impl(project: ProjectName, base_ref: str, head_ref: str,
+                         changed_paths: list[str],
+                         maximum_chars: int) -> dict:
+    """Gate + deadline around the heavy selector (see _AFFECTED_GATE)."""
+    if not _AFFECTED_GATE.acquire(blocking=False):
+        return _err("affected_busy",
+                    "Another affected_tests selection is already "
+                    "running; retry shortly instead of queueing "
+                    "duplicate heavy work",
+                    retryable=True, stage="selection",
+                    retry_after_seconds=5)
+    _AFFECTED_LOCAL.deadline = \
+        time.monotonic() + _AFFECTED_DEADLINE_SECONDS
+    try:
+        return _affected_tests_impl_inner(
+            project, base_ref, head_ref, changed_paths, maximum_chars)
+    except _AffectedTimeout:
+        return _err("affected_timeout",
+                    "Affected-test selection exceeded its "
+                    f"{_AFFECTED_DEADLINE_SECONDS:.0f}s deadline and "
+                    "was stopped; per-file cache progress is kept, "
+                    "retry to resume warm",
+                    retryable=True, stage="selection",
+                    retry_after_seconds=5)
+    finally:
+        _AFFECTED_LOCAL.deadline = None
+        _AFFECTED_GATE.release()
+
+
+def _affected_tests_impl_inner(project: ProjectName, base_ref: str,
+                               head_ref: str,
                          changed_paths: list[str],
                          maximum_chars: int) -> dict:
     if PROJECTS.get(project) is None:
