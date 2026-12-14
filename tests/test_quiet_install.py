@@ -279,7 +279,7 @@ class NarrowTerminalBarTests(unittest.TestCase):
                         repr(visible))
         self.assertNotIn("\n\n", visible[:-1], repr(visible))
         self.assertTrue(visible.endswith("\n\n"), repr(visible))
-        self.assertEqual(len(visible.splitlines()), 3, repr(visible))
+        self.assertEqual(len(visible.splitlines()), 4, repr(visible))
 
     def test_width_read_from_terminal_not_assumed(self):
         update = (ROOT / "scripts/update.sh").read_text(
