@@ -486,7 +486,9 @@ class LargeProjectSelectionSpeedTests(unittest.TestCase):
         started = time.monotonic()
         result = server._affected_tests_in_indexes(
             index, index, [{"status": "M", "path": "bot.py"}],
-            set(texts), set(texts))
+            # Full budget: default 20k trims rendered tests, which
+            # is budget behaviour, not selection completeness.
+            set(texts), set(texts), maximum_chars=60_000)
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 10.0, f"selection took {elapsed:.1f}s")
         self.assertEqual(result["selected_count"], tests)
