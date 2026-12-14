@@ -3425,6 +3425,7 @@ def _symbol_inventory(project: ProjectName, resolved_ref: str) -> dict[str, Any]
             return {"error": status.get("error") or "Could not read status"}
         dirty: set[str] = set()
         deleted: set[str] = set()
+        untracked: set[str] = set()
         fields = [f for f in status["output"].split("\x00") if f]
         index = 0
         while index < len(fields):
@@ -3435,7 +3436,9 @@ def _symbol_inventory(project: ProjectName, resolved_ref: str) -> dict[str, Any]
             code, path = record[:2], record[3:]
             if "R" in code or "C" in code:
                 index += 1  # -z rename/copy: next field is the original path
-            if "D" in code:
+            if code == "??":
+                untracked.add(path)
+            elif "D" in code:
                 deleted.add(path)
             elif code.strip():
                 dirty.add(path)
@@ -3452,6 +3455,16 @@ def _symbol_inventory(project: ProjectName, resolved_ref: str) -> dict[str, Any]
             accept(path, parts[0], parts[1], None)
             if entries and entries[-1]["path"] == path and path in dirty:
                 entries[-1]["dirty"] = True
+        # Untracked (non-ignored) source files have no index OID yet:
+        # key them by content hash like dirty tracked files so a new
+        # module/test is indexed before its first commit.  Placeholder
+        # OID only sets hash length; accept() applies language/sensitive
+        # rules and reading re-checks symlink/size.
+        for path in sorted(untracked):
+            accept(path, "100644", "0" * 40, None)
+            if entries and entries[-1]["path"] == path:
+                entries[-1]["dirty"] = True
+                entries[-1]["untracked"] = True
     if len(entries) > SYMBOL_MAX_FILES:
         return {"error": f"Too many source files to index ({len(entries)} > {SYMBOL_MAX_FILES})",
                 "truncated": True}
