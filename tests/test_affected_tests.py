@@ -3,9 +3,16 @@
 Run: PYTHONPATH=src python3 -m unittest tests.test_affected_tests
 No repository code is executed; fixtures are in-memory texts.
 """
+import asyncio
+import os
+import threading
+import time
 import unittest
 from unittest import mock
 
+# Importing moory.server must not stat the live install registry
+# (inaccessible inside the sandbox, PermissionError at import).
+os.environ.setdefault("MOORY_ROOT", "/tmp/moory-test-root")
 from moory import server
 
 BASE = {
@@ -448,6 +455,138 @@ class ShadowTests(unittest.TestCase):
         bad = server.affected_tests_shadow(
             "demo", changed_paths=["pkg/a.py"], ci_failed_tests=["../x.py"])
         self.assertFalse(bad["ok"])
+
+
+class LargeProjectSelectionSpeedTests(unittest.TestCase):
+    """dv_bot-shaped regression: many dynamic loaders in a deep import
+    chain, many tests depending on the chain head. The old selector
+    re-walked every loader's dependents per changed path, copied a
+    via list per closure node, and deduped reasons by comparing whole
+    dicts -- bot.py selection hit the 30s proxy cap. Selection must
+    stay complete (uncertainty expands) while reasons stay deduped
+    by (changed_path, rule) with shortened via paths."""
+
+    def test_many_dynamic_loaders_deep_chain_selects_fast(self):
+        modules, tests = 300, 150
+        texts = {"pkg/__init__.py": ""}
+        for i in range(modules):
+            nxt = f"import pkg.m{i + 1}\n" if i + 1 < modules else ""
+            texts[f"pkg/m{i}.py"] = (
+                "import importlib\n"
+                "importlib.import_module(name)\n" + nxt)
+        texts["bot.py"] = "import pkg.m0\n"
+        for i in range(tests):
+            texts[f"tests/test_{i:03d}.py"] = (
+                "import pkg.m0\ndef test_x():\n    pass\n")
+        index, _ = server._index_from_texts(texts)
+        graph = server._affected_graph([index], set(texts))
+        # Union once in the graph: one entry per test, not
+        # loaders x tests.
+        self.assertEqual(len(graph["dynamic_union"]), tests)
+        started = time.monotonic()
+        result = server._affected_tests_in_indexes(
+            index, index, [{"status": "M", "path": "bot.py"}],
+            # Full budget: default 20k trims rendered tests, which
+            # is budget behaviour, not selection completeness.
+            set(texts), set(texts), maximum_chars=60_000)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 10.0, f"selection took {elapsed:.1f}s")
+        self.assertEqual(result["selected_count"], tests)
+        for item in result["selected_tests"]:
+            keys = [(r["changed_path"], r["rule"])
+                    for r in item["reasons"]]
+            self.assertEqual(len(keys), len(set(keys)), item)
+            for reason in item["reasons"]:
+                self.assertLessEqual(len(reason["via"]), 5, reason)
+        dynamic_reasons = [
+            r for item in result["selected_tests"] for r in item["reasons"]
+            if r["rule"] == "dynamic_loader_uncertainty"]
+        self.assertEqual(len(dynamic_reasons), tests)
+
+
+class SelectionGateDeadlineTests(unittest.TestCase):
+    """2026-12-14 CPU incident: timed-out selections kept running
+    server-side and piled up. One at a time, busy is retryable,
+    deadline/cancellation stops cooperatively and frees the gate."""
+
+    def _mocked_impl(self, deadline_seconds):
+        index, _ = server._index_from_texts(BASE)
+        built = {"index": index,
+                 "meta": {"skipped": {"too_large": 0},
+                          "index_fingerprint": "f" * 64}}
+        projects = {"demo": {"path": server.Path("/nonexistent"),
+                             "repo": "x/y", "branch": "main"}}
+        return mock.patch.multiple(
+            server, PROJECTS=projects,
+            _AFFECTED_DEADLINE_SECONDS=deadline_seconds,
+            _get_affected_index=lambda p, r: built,
+            _all_tracked_files=lambda p, r: (set(BASE), 0))
+
+    def test_busy_rejected_retryable_not_queued(self):
+        self.assertTrue(server._AFFECTED_GATE.acquire(blocking=False))
+        try:
+            started = time.monotonic()
+            result = server._affected_tests_impl(
+                "demo", "", "", ["pkg/a.py"], 20_000)
+            self.assertLess(time.monotonic() - started, 2.0)
+        finally:
+            server._AFFECTED_GATE.release()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_code"], "affected_busy")
+        self.assertTrue(result["retryable"])
+
+    def test_deadline_stops_and_gate_is_released(self):
+        with self._mocked_impl(-1.0):
+            result = server._affected_tests_impl(
+                "demo", "", "", ["pkg/a.py"], 20_000)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error_code"], "affected_timeout")
+            self.assertTrue(result["retryable"])
+            # Gate freed and deadline cleared: the retry runs.
+            with mock.patch.object(server, "_AFFECTED_DEADLINE_SECONDS",
+                                   60.0):
+                retry = server._affected_tests_impl(
+                    "demo", "", "", ["pkg/a.py"], 20_000)
+            self.assertTrue(retry["ok"], retry)
+        self.assertIsNone(
+            getattr(server._AFFECTED_LOCAL, "deadline", None))
+
+    def test_checkpoint_honours_anyio_cancellation(self):
+        fake = mock.Mock()
+        fake.check_cancelled.side_effect = asyncio.CancelledError
+        # Checkpoint only asks anyio inside a gated selection on
+        # a worker thread (main-thread check_cancelled blocks).
+        def run_checkpoint():
+            server._AFFECTED_LOCAL.deadline = time.monotonic() + 60
+            try:
+                server._affected_checkpoint()
+            finally:
+                server._AFFECTED_LOCAL.deadline = None
+        with mock.patch.object(server, "_anyio_from_thread", fake):
+            errors = []
+            def capture():
+                try:
+                    run_checkpoint()
+                except BaseException as error:  # noqa: BLE001
+                    errors.append(error)
+            thread = threading.Thread(target=capture)
+            thread.start(); thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], server._AffectedTimeout)
+        # On the main thread it is a no-op, not a hang or crash.
+        server._affected_checkpoint()
+
+    def test_past_deadline_aborts_selector(self):
+        index, _ = server._index_from_texts(BASE)
+        server._AFFECTED_LOCAL.deadline = time.monotonic() - 1
+        try:
+            with self.assertRaises(server._AffectedTimeout):
+                server._affected_tests_in_indexes(
+                    index, index, [{"status": "M", "path": "pkg/a.py"}],
+                    set(BASE), set(BASE))
+        finally:
+            server._AFFECTED_LOCAL.deadline = None
 
 
 if __name__ == "__main__":

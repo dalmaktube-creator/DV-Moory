@@ -141,11 +141,17 @@ class NarrowTerminalBarTests(unittest.TestCase):
     def run_bar(self, snippet, call, width):
         env = {**os.environ, "COLUMNS": str(width),
                "TERM": "xterm-256color"}
+        # Bytes, not text=True: universal-newline decoding turns the
+        # bar's \r rewrites into extra \n lines, so the rendered
+        # output looks wrapped/stacked even when the bar is correct.
         result = subprocess.run(
             ["bash", "-c", snippet + "\n" + call],
-            capture_output=True, text=True, env=env, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return ANSI.sub("", result.stdout).replace("\r", "")
+            capture_output=True, env=env, timeout=30,
+            stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0,
+                         result.stderr.decode("utf-8", "replace"))
+        return ANSI.sub(
+            "", result.stdout.decode("utf-8", "replace")).replace("\r", "")
 
     def bars(self):
         mq_call = ("MQ_TTY=1; MQ_SPINNER='|/-\\\\'; MQ_SPIN=0; "
@@ -251,7 +257,9 @@ class NarrowTerminalBarTests(unittest.TestCase):
             self.assertNotIn("\n\n", visible[:-1], repr(visible))
             self.assertTrue(visible.endswith("\n\n"), repr(visible))
             lines = visible.splitlines()
-            self.assertEqual(len(lines), 3, repr(visible))
+            # Leading blank, Download, Install, trailing blank:
+            # no blank line between the two bars themselves.
+            self.assertEqual(len(lines), 4, repr(visible))
             self.assertIn("Install", lines[2])
         update = (ROOT / "scripts/update.sh").read_text(
             encoding="utf-8")
@@ -271,7 +279,7 @@ class NarrowTerminalBarTests(unittest.TestCase):
                         repr(visible))
         self.assertNotIn("\n\n", visible[:-1], repr(visible))
         self.assertTrue(visible.endswith("\n\n"), repr(visible))
-        self.assertEqual(len(visible.splitlines()), 3, repr(visible))
+        self.assertEqual(len(visible.splitlines()), 4, repr(visible))
 
     def test_width_read_from_terminal_not_assumed(self):
         update = (ROOT / "scripts/update.sh").read_text(

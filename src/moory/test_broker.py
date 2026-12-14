@@ -375,6 +375,11 @@ def sandbox_properties(policy: Policy, profile: dict[str, Any],
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
         **{k: v for k, v in profile.get("env", {}).items()},
+        # Never let sandboxed code resolve the live install root:
+        # importing moory.server must see an empty registry, not
+        # stat /srv/moory/config/projects.json (inaccessible here,
+        # which raised PermissionError at import time).
+        "MOORY_ROOT": "/tmp/moory-sandbox-root",
     }
     # Lowest of profile, operator allocation and server capacity: a
     # transferred allocation larger than this server is clamped here.
