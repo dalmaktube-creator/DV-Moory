@@ -4,6 +4,7 @@ Run: PYTHONPATH=src python3 -m unittest tests.test_affected_tests
 No repository code is executed; fixtures are in-memory texts.
 """
 import asyncio
+import threading
 import time
 import unittest
 from unittest import mock
@@ -547,13 +548,28 @@ class SelectionGateDeadlineTests(unittest.TestCase):
     def test_checkpoint_honours_anyio_cancellation(self):
         fake = mock.Mock()
         fake.check_cancelled.side_effect = asyncio.CancelledError
-        with mock.patch.object(server, "_anyio_from_thread", fake):
-            with self.assertRaises(server._AffectedTimeout):
+        # Checkpoint only asks anyio inside a gated selection on
+        # a worker thread (main-thread check_cancelled blocks).
+        def run_checkpoint():
+            server._AFFECTED_LOCAL.deadline = time.monotonic() + 60
+            try:
                 server._affected_checkpoint()
-        # Outside an anyio worker thread it is a no-op, not a crash.
-        fake.check_cancelled.side_effect = RuntimeError("no worker")
+            finally:
+                server._AFFECTED_LOCAL.deadline = None
         with mock.patch.object(server, "_anyio_from_thread", fake):
-            server._affected_checkpoint()
+            errors = []
+            def capture():
+                try:
+                    run_checkpoint()
+                except BaseException as error:  # noqa: BLE001
+                    errors.append(error)
+            thread = threading.Thread(target=capture)
+            thread.start(); thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], server._AffectedTimeout)
+        # On the main thread it is a no-op, not a hang or crash.
+        server._affected_checkpoint()
 
     def test_past_deadline_aborts_selector(self):
         index, _ = server._index_from_texts(BASE)
