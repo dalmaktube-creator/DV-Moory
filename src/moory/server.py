@@ -4728,10 +4728,13 @@ def _affected_tests_in_indexes(
                 item["reasons"] = item["reasons"][:1]
             result["budget_truncated"] = True
             continue
-        if any(len(item["reasons"][0]["via"]) > 2 for item in rendered):
+        # Shortened via is [first, "...", last] (len 3); only
+        # trim longer ones or this loop never makes progress.
+        if any(len(item["reasons"][0]["via"]) > 3 for item in rendered):
             for item in rendered:
                 via = item["reasons"][0]["via"]
-                item["reasons"][0]["via"] = [via[0], "...", via[-1]]
+                if len(via) > 3:
+                    item["reasons"][0]["via"] = [via[0], "...", via[-1]]
             result["budget_truncated"] = True
             continue
         if len(rendered) > 1:
