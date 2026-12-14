@@ -435,6 +435,25 @@ class BrokerBehaviourTests(BrokerFixture):
         done = self.wait_terminal(job["job_id"])
         self.assertEqual(done["snapshot"]["skipped_sensitive"], 1)
 
+    def test_idempotent_submit_returns_original_job(self):
+        key = {"idempotency_key": "retry-key-1",
+               "request_fingerprint": "a" * 64}
+        first = self.submit(**key)
+        self.wait_terminal(first["job_id"])
+        again = self.submit(**key)
+        self.assertEqual(again["job_id"], first["job_id"])
+        self.assertTrue(again["deduplicated"])
+        with self.assertRaises(broker_mod.BrokerError) as ctx:
+            self.submit(idempotency_key="retry-key-1",
+                        request_fingerprint="b" * 64)
+        self.assertEqual(ctx.exception.code, "idempotency_conflict")
+        # Persisted: a fresh broker still deduplicates.
+        broker2 = broker_mod.Broker(self.policy, runner=self.runner,
+                                    canceller=self.runner.cancel)
+        self.broker = broker2
+        third = self.submit(**key)
+        self.assertEqual(third["job_id"], first["job_id"])
+
     def test_one_active_job_per_project_and_cancel_queued(self):
         self.runner.delay = 1
         first = self.submit()
