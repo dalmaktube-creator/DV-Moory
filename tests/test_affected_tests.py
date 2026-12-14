@@ -198,6 +198,49 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(item["confidence"], "low")
 
 
+class UntrackedAndCacheTests(unittest.TestCase):
+    def test_untracked_module_and_test_are_selectable(self):
+        texts = dict(BASE)
+        texts["pkg/newmod.py"] = "def fresh():\n    return 1\n"
+        texts["tests/test_newmod.py"] = (
+            "from pkg.newmod import fresh\n"
+            "def test_f():\n    assert fresh()\n")
+        result = select(BASE, texts,
+                        [{"status": "A", "path": "pkg/newmod.py"}])
+        self.assertIn("tests/test_newmod.py", paths(result))
+
+    def test_symbol_inventory_includes_untracked_nonignored(self):
+        listed = "100644 " + "a" * 40 + " 0\tpkg/a.py\x00"
+        status = "?? pkg/newmod.py\x00?? tests/test_newmod.py\x00"
+        def fake_run_git(project, args, **kw):
+            output = listed if args[0] == "ls-files" else status
+            return {"ok": True, "output": output, "truncated": False}
+        with mock.patch.object(server, "run_git", fake_run_git):
+            inventory = server._symbol_inventory("demo", "")
+        by_path = {e["path"]: e for e in inventory["entries"]}
+        self.assertIn("pkg/newmod.py", by_path)
+        self.assertTrue(by_path["pkg/newmod.py"]["untracked"])
+        self.assertTrue(by_path["pkg/newmod.py"]["dirty"])
+        self.assertIn("tests/test_newmod.py", by_path)
+
+    def test_graph_cache_reused_for_same_key(self):
+        index, _ = server._index_from_texts(BASE)
+        calls = []
+        real = server._affected_graph
+        def counting(indexes, files):
+            calls.append(1)
+            return real(indexes, files)
+        server._AFFECTED_GRAPH_CACHE.clear()
+        with mock.patch.object(server, "_affected_graph", counting):
+            for _ in range(2):
+                result = server._affected_tests_in_indexes(
+                    index, index, [{"status": "M", "path": "pkg/a.py"}],
+                    set(BASE), set(BASE), graph_key=("demo", "fp", "fp", "inv"))
+                self.assertIn("tests/test_a.py", paths(result))
+        self.assertEqual(len(calls), 1)
+        server._AFFECTED_GRAPH_CACHE.clear()
+
+
 class ToolLayerTests(unittest.TestCase):
     def test_registration_read_scope_discoverability(self):
         self.assertIn("affected_tests", server.LOCAL_READ_TOOLS)
