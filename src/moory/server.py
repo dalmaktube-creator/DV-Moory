@@ -3419,7 +3419,7 @@ def _symbol_inventory(project: ProjectName, resolved_ref: str) -> dict[str, Any]
             return {"error": listed.get("error") or "Could not list tracked files"}
         if listed.get("truncated"):
             return {"error": "Tracked-file inventory is incomplete", "truncated": True}
-        status = run_git(project, ["status", "--porcelain=v1", "-z", "--untracked-files=no"],
+        status = run_git(project, ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
                          output_limit=4_000_000)
         if not status.get("ok"):
             return {"error": status.get("error") or "Could not read status"}
