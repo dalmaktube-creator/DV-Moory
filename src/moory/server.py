@@ -4346,31 +4346,49 @@ def _affected_graph(indexes: list[dict[str, Any]],
                 slot[dependent] = meta
     reverse_sorted = {node: sorted(deps.items())
                       for node, deps in reverse.items()}
-    # Dynamic loaders: precompute reachable tests once per graph.
-    # Doing this closure per changed path per loader was quadratic
-    # on large projects and timed out selection.
+    # Dynamic loaders: ONE multi-source BFS for the union of tests
+    # reachable from any loader, with parent pointers. The old
+    # per-loader BFS copied a via list per node per loader, and the
+    # selector then re-walked every loader's dependents for every
+    # changed path: quadratic on large projects (dv_bot bot.py
+    # selection hit the 30s proxy cap). Each union test keeps one
+    # representative loader (nearest); if that loader is the changed
+    # path itself the selector skips the dynamic reason, because
+    # closure(changed) already selects that test -- so the selected
+    # set is exactly the old per-loader union, never narrower.
     graph_tests = {n for n in nodes if _affected_is_test_path(n)}
-    dynamic_dependents: dict[str, list[tuple[str, list[str]]]] = {}
-    for loader, markers in dynamic.items():
-        if not markers & {"dynamic_import", "plugin_loading"}:
-            continue
-        seen = {loader}
-        queue: deque[tuple[str, list[str]]] = deque([(loader, [loader])])
-        found: list[tuple[str, list[str]]] = []
-        while queue:
-            node, via = queue.popleft()
-            for dependent, _meta in reverse_sorted.get(node, []):
-                if dependent in seen:
-                    continue
-                seen.add(dependent)
-                path = [*via, dependent]
-                if dependent in graph_tests:
-                    found.append((dependent, path))
-                queue.append((dependent, path))
-        dynamic_dependents[loader] = found
+    loaders = sorted(loader for loader, markers in dynamic.items()
+                     if markers & {"dynamic_import", "plugin_loading"})
+    parent: dict[str, str | None] = {}
+    source: dict[str, str] = {}
+    queue: deque[str] = deque()
+    for loader in loaders:
+        if loader not in parent:
+            parent[loader] = None
+            source[loader] = loader
+            queue.append(loader)
+    while queue:
+        node = queue.popleft()
+        for dependent, _meta in reverse_sorted.get(node, []):
+            if dependent in parent:
+                continue
+            parent[dependent] = node
+            source[dependent] = source[node]
+            queue.append(dependent)
+    dynamic_union: list[tuple[str, str, list[str]]] = []
+    for test in sorted(t for t in graph_tests if t in parent):
+        via: list[str] = []
+        node: str | None = test
+        while node is not None:
+            via.append(node)
+            node = parent[node]
+        via.reverse()
+        if len(via) > 4:
+            via = [via[0], via[1], "...", via[-1]]
+        dynamic_union.append((test, source[test], via))
     return {"files": files, "nodes": nodes, "edges": edges, "reverse": reverse,
             "reverse_sorted": reverse_sorted,
-            "dynamic_dependents": dynamic_dependents,
+            "dynamic_union": dynamic_union,
             "dynamic": dynamic, "uncertain": uncertain}
 
 
@@ -4410,6 +4428,12 @@ def _affected_tests_in_indexes(
                       if _affected_is_test_path(p) and p not in deleted})
     test_set = set(tests)
     selected: dict[str, list[dict[str, Any]]] = {}
+    # Dedupe reasons by (changed_path, rule) in O(1): comparing whole
+    # reason dicts (with long via lists) per select() call was a
+    # quadratic hotspot when hundreds of dynamic loaders each
+    # re-selected the same tests. A repeat with higher confidence
+    # upgrades the stored reason, so confidence never drops.
+    reason_index: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
     expansions: list[dict[str, Any]] = []
     uncertainties: list[dict[str, Any]] = []
 
@@ -4417,11 +4441,24 @@ def _affected_tests_in_indexes(
                via: list[str]) -> None:
         if test not in test_set:
             return
+        if len(via) > 5:
+            via = [via[0], via[1], "...", via[-1]]
+        key = (changed_path, rule)
+        known = reason_index.setdefault(test, {})
+        old = known.get(key)
+        if old is not None:
+            if _AFFECTED_CONFIDENCE_RANK[confidence] > \
+                    _AFFECTED_CONFIDENCE_RANK[old["confidence"]]:
+                old["confidence"] = confidence
+                old["via"] = via
+            return
         reasons = selected.setdefault(test, [])
+        if len(reasons) >= 5:
+            return
         reason = {"changed_path": changed_path, "rule": rule,
                   "confidence": confidence, "via": via}
-        if reason not in reasons and len(reasons) < 5:
-            reasons.append(reason)
+        reasons.append(reason)
+        known[key] = reason
 
     def select_all(changed_path: str, rule: str, confidence: str = "low") -> None:
         expansions.append({"changed_path": changed_path, "rule": rule,
@@ -4430,28 +4467,57 @@ def _affected_tests_in_indexes(
             select(test, changed_path, rule, confidence, [changed_path, test])
 
     def closure(start: str, changed_path: str) -> None:
-        """Reverse transitive dependents of start, shortest path as reason."""
-        seen = {start}
-        queue: deque[tuple[str, list[str], str]] = deque(
-            [(start, [start], "high")])
+        """Reverse transitive dependents of start, shortest path as reason.
+
+        Parent pointers, not a copied via list per node: copying made
+        closure O(nodes x path length) on deep/dense graphs. The via
+        is rebuilt only for test nodes (and shortened in select()).
+        """
+        parent: dict[str, str | None] = {start: None}
+        conf_of: dict[str, str] = {start: "high"}
+        queue: deque[str] = deque([start])
         while queue:
-            node, via, path_conf = queue.popleft()
+            node = queue.popleft()
+            path_conf = conf_of[node]
             for dependent, meta in reverse_sorted.get(node, []):
-                if dependent in seen:
+                if dependent in parent:
                     continue
-                seen.add(dependent)
-                path = [*via, dependent]
+                parent[dependent] = node
                 # Confidence is the weakest edge on the path, not
                 # just the last one (testmon/Bazel blast-radius
                 # honesty: a low edge anywhere taints the reason).
                 conf = meta["confidence"] if \
                     _AFFECTED_CONFIDENCE_RANK[meta["confidence"]] < \
                     _AFFECTED_CONFIDENCE_RANK[path_conf] else path_conf
+                conf_of[dependent] = conf
                 if dependent in test_set:
+                    via: list[str] = []
+                    cursor: str | None = dependent
+                    while cursor is not None:
+                        via.append(cursor)
+                        cursor = parent[cursor]
+                    via.reverse()
                     select(dependent, changed_path, meta["rule"],
-                           conf, path)
-                queue.append((dependent, path, conf))
+                           conf, via)
+                queue.append(dependent)
 
+    # Dynamic-loader union precomputed once in the graph; fall back
+    # to deriving it from a pre-union cached graph shape.
+    dynamic_union = graph.get("dynamic_union")
+    if dynamic_union is None:
+        seen_tests: set[str] = set()
+        dynamic_union = []
+        for loader in sorted(graph.get("dynamic_dependents", {})):
+            if loader in test_set and loader not in seen_tests:
+                seen_tests.add(loader)
+                dynamic_union.append((loader, loader, [loader]))
+            for test, via in graph["dynamic_dependents"][loader]:
+                if test not in seen_tests:
+                    seen_tests.add(test)
+                    dynamic_union.append((test, loader, via))
+    uncertain_tests = [(holder, kinds)
+                       for holder, kinds in sorted(graph["uncertain"].items())
+                       if holder in test_set]
     parse_error_paths = {e["path"] for index in (base_index, head_index)
                          for e in index.get("parse_errors", [])}
     for entry in changed:
@@ -4518,22 +4584,22 @@ def _affected_tests_in_indexes(
                 uncertainties.append({"path": path, "kind": sorted(markers)})
             # Files that load code dynamically may load this module through
             # a computed name the graph cannot see: they (and their test
-            # dependents) are affected by any Python change.
-            for loader, loader_markers in sorted(dynamic.items()) if kind == "python" else []:
-                if loader == path or not loader_markers & {"dynamic_import",
-                                                           "plugin_loading"}:
-                    continue
-                if loader in test_set:
-                    select(loader, path, "dynamic_loader_uncertainty", "low",
-                           [path, loader])
-                for test, via in graph.get("dynamic_dependents", {}).get(loader, []):
+            # dependents) are affected by any Python change. Walk the
+            # graph's precomputed union once, not every loader's
+            # dependents per changed path. Skipping the entry whose
+            # representative loader is this path is safe: closure(path)
+            # above already selected that test.
+            if kind == "python":
+                for test, loader, via in dynamic_union:
+                    if loader == path:
+                        continue
                     select(test, path, "dynamic_loader_uncertainty", "low",
                            [path, *via])
-            for holder, kinds in sorted(graph["uncertain"].items()) if kind == "python" else []:
-                if holder in test_set:
-                    select(holder, path, "unresolved_import_uncertainty", "low",
-                           [path, holder])
-                    uncertainties.append({"path": holder, "kind": sorted(kinds)})
+                for holder, kinds in uncertain_tests:
+                    select(holder, path, "unresolved_import_uncertainty",
+                           "low", [path, holder])
+                    uncertainties.append({"path": holder,
+                                          "kind": sorted(kinds)})
     if index_incomplete and any(_affected_classify(p) in {"python", "test"}
                                 for p in changed_paths):
         select_all("[index]", "index_incomplete_expands")

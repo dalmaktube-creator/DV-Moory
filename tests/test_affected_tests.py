@@ -3,6 +3,7 @@
 Run: PYTHONPATH=src python3 -m unittest tests.test_affected_tests
 No repository code is executed; fixtures are in-memory texts.
 """
+import time
 import unittest
 from unittest import mock
 
@@ -448,6 +449,51 @@ class ShadowTests(unittest.TestCase):
         bad = server.affected_tests_shadow(
             "demo", changed_paths=["pkg/a.py"], ci_failed_tests=["../x.py"])
         self.assertFalse(bad["ok"])
+
+
+class LargeProjectSelectionSpeedTests(unittest.TestCase):
+    """dv_bot-shaped regression: many dynamic loaders in a deep import
+    chain, many tests depending on the chain head. The old selector
+    re-walked every loader's dependents per changed path, copied a
+    via list per closure node, and deduped reasons by comparing whole
+    dicts -- bot.py selection hit the 30s proxy cap. Selection must
+    stay complete (uncertainty expands) while reasons stay deduped
+    by (changed_path, rule) with shortened via paths."""
+
+    def test_many_dynamic_loaders_deep_chain_selects_fast(self):
+        modules, tests = 300, 150
+        texts = {"pkg/__init__.py": ""}
+        for i in range(modules):
+            nxt = f"import pkg.m{i + 1}\n" if i + 1 < modules else ""
+            texts[f"pkg/m{i}.py"] = (
+                "import importlib\n"
+                "importlib.import_module(name)\n" + nxt)
+        texts["bot.py"] = "import pkg.m0\n"
+        for i in range(tests):
+            texts[f"tests/test_{i:03d}.py"] = (
+                "import pkg.m0\ndef test_x():\n    pass\n")
+        index, _ = server._index_from_texts(texts)
+        graph = server._affected_graph([index], set(texts))
+        # Union once in the graph: one entry per test, not
+        # loaders x tests.
+        self.assertEqual(len(graph["dynamic_union"]), tests)
+        started = time.monotonic()
+        result = server._affected_tests_in_indexes(
+            index, index, [{"status": "M", "path": "bot.py"}],
+            set(texts), set(texts))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 10.0, f"selection took {elapsed:.1f}s")
+        self.assertEqual(result["selected_count"], tests)
+        for item in result["selected_tests"]:
+            keys = [(r["changed_path"], r["rule"])
+                    for r in item["reasons"]]
+            self.assertEqual(len(keys), len(set(keys)), item)
+            for reason in item["reasons"]:
+                self.assertLessEqual(len(reason["via"]), 5, reason)
+        dynamic_reasons = [
+            r for item in result["selected_tests"] for r in item["reasons"]
+            if r["rule"] == "dynamic_loader_uncertainty"]
+        self.assertEqual(len(dynamic_reasons), tests)
 
 
 if __name__ == "__main__":
