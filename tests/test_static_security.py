@@ -159,7 +159,10 @@ assert "https://raw.githubusercontent.com/dalmaktube-creator/DV-Moory/main/insta
 assert "Project name is already registered" in menu
 assert 'source "$INSTALL_CONFIG"' in update
 assert 'sed "s|@MOORY_ROOT@|$ROOT|g"' in update
-assert 'rm -rf --one-file-system "$ROOT"' in uninstall
+assert 'rm -rf --one-file-system -- "$target"' in uninstall
+assert 'moory-lab-mcp.service' in uninstall
+assert 'moory-test-broker.service' in uninstall
+assert 'source "$INSTALL_CONFIG"' not in uninstall
 assert 'Domain, port & HTTPS' in menu
 assert 'Backup & restore' in menu
 assert '-C "$ROOT" config/projects.json' in menu
