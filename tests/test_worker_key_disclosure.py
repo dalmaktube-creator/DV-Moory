@@ -47,11 +47,11 @@ class WorkerKeyDisclosureTests(unittest.TestCase):
             os.close(master)
 
     def test_worker_key_needs_tty_and_its_own_confirmation(self):
-        redirected = self.noninteractive('\nconfirm() { return 0; }; show_connection\n')
+        redirected = self.noninteractive('\nconfirm() { return 0; }; show_connection_details\n')
         self.assertNotIn('worker-placeholder', redirected)
-        hidden = self.interactive('\nconfirm() { return 1; }; show_connection\n')
+        hidden = self.interactive('\nconfirm() { return 1; }; show_connection_details\n')
         self.assertNotIn('worker-placeholder', hidden)
-        revealed = self.interactive('\nconfirm() { [[ "$1" == *"VM worker key"* ]]; }; show_connection\n')
+        revealed = self.interactive('\nconfirm() { [[ "$1" == *"VM worker key"* ]]; }; show_connection_details\n')
         self.assertIn('worker-placeholder', revealed)
 
 if __name__ == '__main__':

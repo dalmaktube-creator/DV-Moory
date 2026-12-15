@@ -42,7 +42,7 @@ class MenuUITests(unittest.TestCase):
                   9:'Remove repository', 10:'Safe repository fetch',
                   11:'Turn on / off', 12:'Allocate CPU & RAM',
                   13:'Execution status', 14:'Recent test jobs',
-                  15:'GitHub authentication', 16:'Connect an AI',
+                  15:'GitHub authentication', 16:'Connection info',
                   17:'Rotate Bearer token', 18:'Domain, port & HTTPS',
                   19:'Install isolated lab', 20:'Enable lab HTTPS',
                   21:'Full uninstall', 0:'Exit'}
@@ -180,22 +180,49 @@ class MenuUITests(unittest.TestCase):
         self.assertIn(b'\x1b[', render(False))
         self.assertNotIn(b'\x1b[', render(True))
 
+    def test_connection_info_submenu_manages_ai_connections(self):
+        # Option 16 stays Connection info inside CONNECTION &
+        # SECURITY; its submenu owns connect/status/revoke/details.
+        answers = iter(['1', '2', '3', '1', 'client-1', '0'])
+        # Drive ask() from a file so the sequence survives subshells.
+        queue = Path(self.tmp.name) / 'answers'
+        queue.write_text('\n'.join(answers) + '\n')
+        out = self.run_shell(
+            f"\nask() {{ local v; IFS= read -r v < {queue}; "
+            f"tail -n +2 {queue} > {queue}.next; mv {queue}.next {queue}; "
+            "printf '%s' \"$v\"; }; "
+            "confirm() { return 0; }; pause() { :; }; header() { :; }; "
+            "auth_cli() { echo AUTH:$*; }; connection_menu\n")
+        self.assertIn('CONNECTION INFO / CONNECT AN AI', out)
+        self.assertIn('https://moory.example.org/mcp', out)
+        self.assertIn('https://moory.example.org/connect', out)
+        self.assertIn('1) Connect an AI (one-time approval code)', out)
+        self.assertIn('2) Connected AIs', out)
+        self.assertIn('3) Revoke an AI connection', out)
+        self.assertIn('4) Connection details & tokens', out)
+        self.assertIn('AUTH:oauth.py approve-code', out)
+        self.assertIn('AUTH:oauth.py list-clients', out)
+        self.assertIn('AUTH:identity.py list', out)
+        self.assertIn('AUTH:oauth.py revoke-client client-1', out)
+        self.assertIn("16) connection_menu", SOURCE)
+        self.assertIn("connection) connection_menu", SOURCE)
+
     def test_tokens_hidden_until_separately_confirmed(self):
-        hidden = self.run_shell('\nconfirm() { return 1; }; show_connection\n')
+        hidden = self.run_shell('\nconfirm() { return 1; }; show_connection_details\n')
         self.assertIn('https://moory.example.org/mcp',hidden)
         self.assertIn('https://lab.example.org/mcp',hidden)
         self.assertNotIn('old-placeholder',hidden)
         self.assertNotIn('lab-placeholder',hidden)
-        lab_only = self.run_shell('\nconfirm() { [[ "$1" == *"lab token"* ]]; }; show_connection\n')
+        lab_only = self.run_shell('\nconfirm() { [[ "$1" == *"lab token"* ]]; }; show_connection_details\n')
         self.assertNotIn('old-placeholder',lab_only)
         self.assertIn('lab-placeholder',lab_only)
-        old_only = self.run_shell('\nconfirm() { [[ "$1" == *"Moory token"* ]]; }; show_connection\n')
+        old_only = self.run_shell('\nconfirm() { [[ "$1" == *"Moory token"* ]]; }; show_connection_details\n')
         self.assertIn('old-placeholder',old_only)
         self.assertNotIn('lab-placeholder',old_only)
 
     def test_without_lab_is_graceful(self):
         self.lab.unlink()
-        out = self.run_shell('\nconfirm() { return 1; }; show_connection\n')
+        out = self.run_shell('\nconfirm() { return 1; }; show_connection_details\n')
         self.assertIn('Laptop lab is not installed',out)
         self.assertNotIn('lab-placeholder',out)
 
