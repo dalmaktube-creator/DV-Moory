@@ -76,6 +76,128 @@ class AdmissionCacheTests(unittest.TestCase):
         finally:
             lock.release()
 
+    def test_global_gate_sheds_and_releases_on_error(self):
+        acquired = [self.m._GLOBAL_GATE.acquire(blocking=False)
+                    for _ in range(16)]
+        self.assertTrue(all(acquired))
+        try:
+            result = asyncio.run(self.m.mcp.call_tool(
+                "list_projects", {}))
+            self.assertTrue(result.is_error)
+            payload = json.loads(result.content[0].text)
+            self.assertEqual(payload["error_code"], "tool_busy")
+            self.assertTrue(payload["retryable"])
+        finally:
+            for _ in acquired:
+                self.m._GLOBAL_GATE.release()
+        # After release the light tool works again: no leaked slot.
+        result = asyncio.run(self.m.mcp.call_tool("list_projects", {}))
+        self.assertFalse(result.is_error)
+
+    def test_mask_cache_counts_spans_and_is_concurrent_safe(self):
+        secret = "moory_" + "a1b2c3d4_" + "x" * 43
+        text = (secret + "\n") * 200  # >4k chars, 200 spans
+        masked, spans = self.m._mask_sensitive_text_cached(text)
+        self.assertNotIn(secret, masked)
+        self.assertEqual(len(spans), 200)
+        self.assertGreater(
+            self.m._mask_cache_entry_size(masked, spans),
+            len(masked.encode()) + 10_000)
+        self.assertLessEqual(self.m._MASK_CACHE_BYTES,
+                             self.m._MASK_CACHE_MAX_BYTES)
+        errors = []
+        def hammer(n):
+            try:
+                for i in range(30):
+                    t = ("line %d %d ordinary\n" % (n, i)) * 300
+                    got = self.m._mask_sensitive_text_cached(t)
+                    assert got == self.m._mask_sensitive_text(t)
+            except AssertionError as e:
+                errors.append(e)
+        threads = [threading.Thread(target=hammer, args=(n,))
+                   for n in range(8)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(errors, [])
+        self.assertLessEqual(self.m._MASK_CACHE_BYTES,
+                             self.m._MASK_CACHE_MAX_BYTES)
+
+    def test_symbol_waiter_deadline_starts_after_wait(self):
+        # Regression: deadline included queueing time, so a waiter
+        # behind a near-deadline build timed out instead of using
+        # the finished cache.
+        import time as _time
+        seen = {}
+        def fake_inner(project, ref, deadline):
+            seen["remaining"] = deadline - _time.monotonic()
+            return {"index": {}, "meta": {}}
+        with self.m._SYMBOL_BUILD_LOCKS_GUARD:
+            lock = self.m._SYMBOL_BUILD_LOCKS.setdefault(
+                "dv-moory", threading.Lock())
+        lock.acquire()
+        timer = threading.Timer(0.25, lock.release)
+        try:
+            with patch.object(self.m, "_SYMBOL_DEADLINE_SECONDS", 0.4), \
+                    patch.object(self.m, "_get_symbol_index_inner",
+                                 fake_inner):
+                timer.start()
+                result = self.m._get_symbol_index("dv-moory", "")
+            self.assertIn("index", result)
+            self.assertGreater(seen["remaining"], 0.3)
+        finally:
+            timer.cancel()
+            if lock.locked():
+                lock.release()
+
+    def test_fingerprint_and_search_dirty_staged_untracked(self):
+        import subprocess
+        repo = Path(self.tmp.name) / "repo2"
+        repo.mkdir()
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args],
+                           check=True, capture_output=True)
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t"); git("config", "user.name", "t")
+        (repo / "a.py").write_text("needle = 1\n")
+        (repo / "b.py").write_text("needle = 2\n")
+        git("add", "."); git("commit", "-qm", "init")
+        self.m.PROJECTS["dv-moory"] = {"path": repo}
+        clean = self.m._repo_fingerprint("dv-moory", "")
+        found = self.m.search_tracked_code("dv-moory", "needle")
+        self.assertEqual(found["total_safe_matches"], 2)
+        # Untracked files are not in the tracked result set and
+        # must not invalidate pagination.
+        (repo / "new.py").write_text("needle = 3\n")
+        self.assertEqual(self.m._repo_fingerprint("dv-moory", ""), clean)
+        # Unstaged edit changes fingerprint and search output.
+        (repo / "a.py").write_text("needle = 10\n")
+        dirty = self.m._repo_fingerprint("dv-moory", "")
+        self.assertNotEqual(dirty, clean)
+        found = self.m.search_tracked_code("dv-moory", "needle = 10")
+        self.assertEqual(found["total_safe_matches"], 1)
+        # Staging it changes the fingerprint again.
+        git("add", "a.py")
+        self.assertNotEqual(self.m._repo_fingerprint("dv-moory", ""), dirty)
+        # Ref search sees committed content, not the worktree.
+        found = self.m.search_tracked_code(
+            "dv-moory", "needle = 1", ref="main")
+        self.assertEqual(found["total_safe_matches"], 1)
+        # Preverify batch is actually used for worktree previews:
+        # many candidate files, one ls-files total in preverify.
+        for i in range(6):
+            (repo / f"f{i}.py").write_text("needle = 9\n")
+        git("add", "."); git("commit", "-qm", "more")
+        calls = []
+        real_run_git = self.m.run_git
+        def counting(project, args, **kw):
+            calls.append(args[0])
+            return real_run_git(project, args, **kw)
+        with patch.object(self.m, "run_git", counting):
+            found = self.m.search_tracked_code(
+                "dv-moory", "needle", maximum_results=50)
+        self.assertGreaterEqual(found["total_safe_matches"], 8)
+        self.assertEqual(calls.count("ls-files"), 1, calls)
+
     def test_preverify_batch(self):
         import subprocess
         repo = Path(self.tmp.name) / "repo"
