@@ -82,7 +82,7 @@ class AdmissionCacheTests(unittest.TestCase):
         self.assertTrue(all(acquired))
         try:
             result = asyncio.run(self.m.mcp.call_tool(
-                "list_projects", {}))
+                "moory_capabilities", {}))
             self.assertTrue(result.is_error)
             payload = json.loads(result.content[0].text)
             self.assertEqual(payload["error_code"], "tool_busy")
@@ -91,8 +91,9 @@ class AdmissionCacheTests(unittest.TestCase):
             for _ in acquired:
                 self.m._GLOBAL_GATE.release()
         # After release the light tool works again: no leaked slot.
-        result = asyncio.run(self.m.mcp.call_tool("list_projects", {}))
-        self.assertFalse(result.is_error)
+        result = asyncio.run(self.m.mcp.call_tool(
+            "moory_capabilities", {}))
+        self.assertFalse(result.is_error, result.content[0].text[:300])
 
     def test_mask_cache_counts_spans_and_is_concurrent_safe(self):
         secret = "moory_" + "a1b2c3d4_" + "x" * 43

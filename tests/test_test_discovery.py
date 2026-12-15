@@ -27,7 +27,7 @@ def contributes_tests(path: Path) -> bool:
         if isinstance(node, ast.ClassDef):
             bases = [ast.unparse(b) for b in node.bases]
             if any("TestCase" in b for b in bases):
-                if any(isinstance(n, ast.FunctionDef)
+                if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                        and n.name.startswith("test_")
                        for n in node.body):
                     return True
