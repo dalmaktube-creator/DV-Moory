@@ -34,26 +34,6 @@ loaded only into the two dedicated `moory-lab-*` services, and accepted
 nowhere in main Moory; main-Moory/OAuth/GitHub credentials are likewise not
 accepted by the Desktop endpoint, whose only tools are the bounded
 `lab_submit` / `lab_result` / `lab_execute_signed` queue operations. The
-preview is nevertheless **single-user, single-worker, single-queue**: anyone
-holding the Desktop token controls that one worker and can read its job
-results, so the token must not be shared with another person today.
-
-## Roadmap: Ubuntu Desktop worker (not implemented)
-
-Ubuntu Desktop is not supported yet. Planned, in order:
-
-1. **Linux worker, no screen control:** files, tests and commands inside an
-   explicitly shared workspace only, outbound-only connection, same
-   isolation rules as the Windows VM worker.
-2. **Screen viewing and input:** view/click/type only with the user's
-   explicit per-session permission and a visible stop control — through the
-   Wayland remote-desktop portal on Wayland, or an explicitly enabled X11
-   session; never silently and never outside the approved session.
-
-Multi-user relaying is a prerequisite for sharing, not an add-on: each
-person gets a separate identity and token bound to only their own worker
-and queue, with independent revocation/expiry and audit. A Desktop token
-must never reach main Moory, the owner's repositories or GitHub credentials,
-and one user's jobs/results must never be visible to or runnable by
-another user. Until that is implemented and tested, the relay stays
-single-user.
+preview is **single-worker, single-queue**: anyone holding the Desktop
+token controls that one worker and can read its job results, so the token
+itself must be kept private.

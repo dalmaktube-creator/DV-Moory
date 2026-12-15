@@ -8,14 +8,10 @@
   separate DV-Lab project. Internal names (services, paths, protocol,
   `lab-install`/`lab-enable` commands) are unchanged.
 
-- **Moory Desktop roadmap and token boundary documented.** Ubuntu Desktop
-  support is roadmap only (phase 1: Linux worker for files/tests/commands;
-  phase 2: screen view/click with per-session user permission on
-  Wayland/X11) and is not claimed as supported. The Desktop token/worker
-  key are separate from main Moory and grant no main-Moory, repository or
-  GitHub access; the preview remains single-user/single-worker, and
-  per-user identities bound to each person's own worker/queue are a
-  prerequisite for any sharing. A regression test guards the separation.
+- **Moory Desktop token boundary documented and regression-tested.** The
+  Desktop token/worker key are separate from main Moory and grant no
+  main-Moory, repository or GitHub access; a foreign (main-Moory-style)
+  token is rejected by the Desktop endpoint without touching its queue.
 
 - **Debian and Ubuntu 22.04 support.** Moory now installs on Ubuntu 22.04,
   Ubuntu 24.04, Debian 12 and Debian 13, using each distribution's own
