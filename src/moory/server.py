@@ -1762,21 +1762,24 @@ def list_tracked_files(
     offset, error = _decode_cursor(cursor, "list_tracked_files", project, fingerprint, query)
     if error:
         return error
-    arguments = ["ls-tree", "-r", "--name-only", resolved_ref] if resolved_ref else ["ls-files"]
+    arguments = ["ls-tree", "-r", "--name-only", "-z", resolved_ref] if resolved_ref else ["ls-files", "-z"]
     files: list[str] = []
     total = 0
     filtered = 0
 
-    def sink(line: str, _chars: int, _truncated: bool) -> None:
+    def sink(raw: str, _chars: int, _truncated: bool) -> None:
         nonlocal total, filtered
-        if query_text and query_text not in line.lower():
-            return
-        if is_sensitive_path(line):
-            filtered += 1
-            return
-        if offset <= total < offset + safe_limit:
-            files.append(line)
-        total += 1
+        for line in raw.split("\x00"):
+            if not line:
+                continue
+            if query_text and query_text not in line.lower():
+                continue
+            if is_sensitive_path(line):
+                filtered += 1
+                continue
+            if offset <= total < offset + safe_limit:
+                files.append(line)
+            total += 1
 
     result = run_git(project, arguments, output_limit=0, line_sink=sink)
     if not result["ok"]:
@@ -1810,9 +1813,9 @@ def _tracked_file_bytes(project: ProjectName, path: str, ref: str, _preverified:
         if isinstance(_preverified, dict) and path in _preverified:
             mode, kind, oid = _preverified[path]
         else:
-            entry = run_git(project, ["ls-tree", resolved_ref, "--",
+            entry = run_git(project, ["ls-tree", "-z", resolved_ref, "--",
                                       f":(literal){path}"])
-            fields = entry.get("output", "").rstrip("\n").split("\t", 1)
+            fields = entry.get("output", "").rstrip("\x00").split("\t", 1)
             if not entry.get("ok") or len(fields) != 2 or fields[1] != path:
                 raise ValueError("File is not tracked on that ref")
             mode, kind, oid = fields[0].split()
@@ -1952,23 +1955,23 @@ def _preverify_tracked(project, paths, ref):
     # silently truncate tail entries out of the verified set.
     limit = max(200_000, sum(len(p) + 64 for p in unique))
     if ref:
-        result = run_git(project, ["ls-tree", ref, "--", *literal],
+        result = run_git(project, ["ls-tree", "-z", ref, "--", *literal],
                          output_limit=limit)
         if not result.get("ok") or result.get("output_truncated"):
             return None  # caller falls back to per-file checks
         verified = {}
-        for line in result.get("output", "").splitlines():
+        for line in result.get("output", "").split("\x00"):
             fields = line.split("\t", 1)
             if len(fields) == 2:
                 parts = fields[0].split()
                 if len(parts) == 3:
                     verified[fields[1]] = tuple(parts)
         return verified
-    result = run_git(project, ["ls-files", "--", *literal],
+    result = run_git(project, ["ls-files", "-z", "--", *literal],
                      output_limit=limit)
     if not result.get("ok") or result.get("output_truncated"):
         return None  # caller falls back to per-file checks
-    return set(result.get("output", "").splitlines())
+    return {p for p in result.get("output", "").split("\x00") if p}
 
 
 def _masked_search_source(project, path, ref, cache):
@@ -1991,12 +1994,26 @@ def _masked_search_source(project, path, ref, cache):
 
 def _search_grep_args(text: str, regex: bool, ignore_case: bool) -> list[str]:
     """Build bounded git-grep arguments for fixed-text or extended-regex search."""
-    args = ["grep", "-n", "-I"]
+    args = ["grep", "-z", "-n", "-I"]
     if ignore_case:
         args.append("-i")
     args.append("-E" if regex else "--fixed-strings")
     args.extend(["-e", text])
     return args
+
+
+def _parse_grep_sink(raw: str, resolved_ref: str = "") -> tuple[str, int] | None:
+    """Parse one `git grep -z` record: path NUL line NUL content.
+
+    Without -z git quotes non-ASCII/tab paths and a colon in the
+    filename is misparsed as the line separator.
+    """
+    if resolved_ref:
+        raw = raw.removeprefix(resolved_ref + ":")
+    parts = raw.split("\x00", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        return None
+    return parts[0], int(parts[1])
 
 
 def _valid_path_contains(path_contains: str) -> bool:
@@ -2064,7 +2081,12 @@ def _repo_fingerprint(project: ProjectName, resolved_ref: str = "", *, content: 
                     and line[3] != ".":
                 unstaged.append(1)
 
-        status = run_git(project, ["status", "--porcelain=v2", "--branch",
+        # No --branch: upstream/ahead-behind lines made a plain
+        # fetch (or checkout of another branch at the same commit)
+        # stale every cursor although the result set is identical.
+        head = run_git(project, ["rev-parse", "HEAD"], output_limit=200)
+        parts.append(head.get("output", "").strip())
+        status = run_git(project, ["status", "--porcelain=v2",
                                    "--untracked-files=no"],
                          output_limit=0, hash_output=True, line_sink=_sink)
         parts.append(status.get("output_sha256", ""))
@@ -2092,7 +2114,7 @@ def search_tracked_code(
     (repository changed) fails explicitly. maximum_chars budgets the page.
     For context use worker_context operation=search (summary/evidence/full).
     """
-    if not text or len(text) > 200:
+    if not text or len(text) > 200 or "\n" in text or "\r" in text:
         return _err("invalid_argument", "Search text must be 1 to 200 characters")
     if not _valid_path_contains(path_contains):
         return _err("invalid_argument", "path_contains must be at most 200 characters without newlines")
@@ -2117,16 +2139,14 @@ def search_tracked_code(
 
     def sink(raw: str, _chars: int, _truncated: bool) -> None:
         nonlocal total, filtered
-        if resolved_ref:
-            raw = raw.removeprefix(resolved_ref + ":")
-        match = re.match(r"^(.+?):(\d+):", raw)
-        if not match or is_sensitive_path(match.group(1)):
+        parsed = _parse_grep_sink(raw, resolved_ref)
+        if parsed is None or is_sensitive_path(parsed[0]):
             filtered += 1
             return
-        if path_contains and path_contains not in match.group(1):
+        if path_contains and path_contains not in parsed[0]:
             return
         if offset <= total < offset + safe_limit:
-            candidates.append((match.group(1), int(match.group(2))))
+            candidates.append(parsed)
         total += 1
 
     result = run_git(project, args, output_limit=0, line_sink=sink)
@@ -2390,29 +2410,34 @@ def worker_context(
     if operation not in {"overview", "search"} or detail not in {"summary", "evidence", "full"}:
         return _err("invalid_argument", "Invalid worker operation or detail level")
 
-    head_result = run_git(project, ["rev-parse", "HEAD"])
-    if not head_result["ok"]:
-        return head_result
-    head_sha = head_result["output"].strip()
-    inventory = run_git(project, ["ls-files", "-z"], output_limit=2_000_000)
-    if not inventory.get("ok"):
-        return inventory
-    if inventory.get("truncated"):
-        return _err("inventory_incomplete", "Tracked-file inventory is incomplete", retryable=True, stage="preflight", truncated=True)
-    inventory_sha = hashlib.sha256(inventory["output"].encode("utf-8")).hexdigest()
-    cache_key = (project, head_sha, inventory_sha)
-    with CONTEXT_CACHE_LOCK:
-        cached = CONTEXT_CACHE.get(cache_key)
-    if cached is None:
-        files = [path for path in inventory["output"].split("\x00") if path]
+    # Search needs neither HEAD nor the inventory; requiring them
+    # made worker search fail on empty/huge repos that
+    # search_tracked_code handles fine.
+    files: list[str] = []
+    cache_hit = False
+    if operation == "overview":
+        head_result = run_git(project, ["rev-parse", "HEAD"])
+        if not head_result["ok"]:
+            return head_result
+        head_sha = head_result["output"].strip()
+        inventory = run_git(project, ["ls-files", "-z"], output_limit=2_000_000)
+        if not inventory.get("ok"):
+            return inventory
+        if inventory.get("truncated"):
+            return _err("inventory_incomplete", "Tracked-file inventory is incomplete", retryable=True, stage="preflight", truncated=True)
+        inventory_sha = hashlib.sha256(inventory["output"].encode("utf-8")).hexdigest()
+        cache_key = (project, head_sha, inventory_sha)
         with CONTEXT_CACHE_LOCK:
-            if len(CONTEXT_CACHE) >= MAX_CONTEXT_CACHE_ENTRIES:
-                CONTEXT_CACHE.pop(next(iter(CONTEXT_CACHE)))
-            CONTEXT_CACHE[cache_key] = {"files": list(files)}
-        cache_hit = False
-    else:
-        files = list(cached["files"])
-        cache_hit = True
+            cached = CONTEXT_CACHE.get(cache_key)
+        if cached is None:
+            files = [path for path in inventory["output"].split("\x00") if path]
+            with CONTEXT_CACHE_LOCK:
+                if len(CONTEXT_CACHE) >= MAX_CONTEXT_CACHE_ENTRIES:
+                    CONTEXT_CACHE.pop(next(iter(CONTEXT_CACHE)))
+                CONTEXT_CACHE[cache_key] = {"files": list(files)}
+        else:
+            files = list(cached["files"])
+            cache_hit = True
 
     if operation == "overview":
         status = run_git(project, ["status", "--short", "--branch"])
@@ -2452,7 +2477,7 @@ def worker_context(
             result["truncated"] = len(files) > 500
         return result
 
-    if not query or len(query) > 200:
+    if not query or len(query) > 200 or "\n" in query or "\r" in query:
         return _err("invalid_argument", "Search query must be 1 to 200 characters")
     if not _valid_path_contains(path_contains):
         return _err("invalid_argument", "path_contains must be at most 200 characters without newlines")
@@ -2472,14 +2497,14 @@ def worker_context(
 
     def sink(raw: str, _chars: int, _truncated: bool) -> None:
         nonlocal total_matches, filtered_sensitive_matches
-        parsed = re.match(r"^(.+?):(\d+):", raw)
-        if not parsed or safe_search_candidate(project, parsed.group(1)) is None:
+        parsed = _parse_grep_sink(raw)
+        if parsed is None or safe_search_candidate(project, parsed[0]) is None:
             filtered_sensitive_matches += 1
             return
-        if path_contains and path_contains not in parsed.group(1):
+        if path_contains and path_contains not in parsed[0]:
             return
         if offset <= total_matches < offset + safe_limit:
-            window.append((parsed.group(1), int(parsed.group(2))))
+            window.append(parsed)
         total_matches += 1
 
     grep = run_git(project, _search_grep_args(query, regex, ignore_case), output_limit=0, line_sink=sink)
