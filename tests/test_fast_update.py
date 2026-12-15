@@ -159,10 +159,12 @@ class ReuseDecisionTests(unittest.TestCase):
                 encoding="utf-8")
             self.assertTrue(self.can_reuse("abc", "abc"))
         else:
-            # On Python 3.10 tomli is required at the pinned version.
+            # On Python 3.10 the marker applies, so a wrong pinned
+            # version must take the full path (the CI venv really
+            # has tomli 2.2.1 installed from the lock).
             self.lock.write_text(
                 'demo-pkg==1.2.3\n'
-                'tomli==2.2.1; python_version < "3.11"\n',
+                'tomli==9.9.9; python_version < "3.11"\n',
                 encoding="utf-8")
             self.assertFalse(self.can_reuse("abc", "abc"))
         # Unknown marker forms fail closed to the full path.
