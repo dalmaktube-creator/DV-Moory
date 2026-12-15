@@ -93,6 +93,26 @@ class ScopeTableTests(unittest.TestCase):
         self.assertEqual(masked, text)
         self.assertEqual(spans, [])
 
+    def test_secret_variants_and_false_positives(self):
+        body = "Ab3_-xY9" * 6  # 48 urlsafe chars, like token_urlsafe(32)+
+        token = "moory_" + "a1b2c3d4_" + body
+        for wrapped in (f'"{token}"', f"'{token}'", f"({token})",
+                        f"Authorization: Bearer {token}\n",
+                        f"https://x.test/?t={token}&y=1"):
+            masked, spans = self.m._mask_sensitive_text(wrapped)
+            self.assertNotIn(token, masked, wrapped[:24])
+            self.assertTrue(spans)
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "s" * 43
+        masked, _ = self.m._mask_sensitive_text(f"jwt={jwt}")
+        self.assertNotIn(jwt, masked)
+        # Ordinary code/text must not be masked: short eyJ words,
+        # dotted versions, tool names, placeholder-ish identifiers.
+        ordinary = ("eyJ is a prefix; version 2.2.0; moory_desktop_token "
+                    "and moory_oauth_flow are names; a.b.c.d")
+        masked, spans = self.m._mask_sensitive_text(ordinary)
+        self.assertEqual(masked, ordinary)
+        self.assertEqual(spans, [])
+
 
 if __name__ == "__main__":
     unittest.main()

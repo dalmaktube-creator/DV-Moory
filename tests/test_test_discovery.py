@@ -4,11 +4,34 @@ Regression: scripts/test.sh hand-listed files and silently orphaned
 8 of them (95 tests: update, healthcheck, lab queue, repo ownership
 and transfer gates). Discovery is the contract now; this test fails
 if test.sh goes back to a manual list or a test file is excluded.
+
+Double-check hardening: discovery alone is not proof a file runs
+anything -- a test_*.py with no TestCase and no top-level asserts
+imports cleanly and contributes zero tests. Every file must either
+define TestCase test methods or be an explicit script-style file
+(top-level asserts executed at import). Test files outside tests/
+must be enumerated here with their CI entry point.
 """
+import ast
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_STYLE = {"test_runtime_security.py", "test_static_security.py"}
+OUTSIDE_TESTS = {"desktop-worker/tests/test_signed_exec.py"}
+
+
+def contributes_tests(path: Path) -> bool:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            bases = [ast.unparse(b) for b in node.bases]
+            if any("TestCase" in b for b in bases):
+                if any(isinstance(n, ast.FunctionDef)
+                       and n.name.startswith("test_")
+                       for n in node.body):
+                    return True
+    return path.name in SCRIPT_STYLE
 
 
 class TestDiscoveryTests(unittest.TestCase):
@@ -27,6 +50,37 @@ class TestDiscoveryTests(unittest.TestCase):
         self.assertGreaterEqual(len(files), 40)
         for path in files:
             self.assertTrue(path.name.startswith("test_"), path)
+
+    def test_every_test_file_contributes_tests(self):
+        for path in sorted((ROOT / "tests").glob("test_*.py")):
+            self.assertTrue(
+                contributes_tests(path),
+                f"{path.name} would import but run zero tests")
+
+    def test_guard_rejects_empty_test_file(self):
+        # Negative probe: the guard itself must fail on an orphan.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            orphan = Path(tmp) / "test_orphan_probe.py"
+            orphan.write_text("def helper():\n    assert False\n")
+            self.assertFalse(contributes_tests(orphan))
+            real = Path(tmp) / "test_real_probe.py"
+            real.write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_x(self):\n        pass\n")
+            self.assertTrue(contributes_tests(real))
+
+    def test_no_unlisted_test_files_outside_tests_dir(self):
+        found = set()
+        for path in ROOT.rglob("test_*.py"):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith(("tests/", "src/")):
+                continue
+            found.add(rel)
+        self.assertEqual(found, OUTSIDE_TESTS)
+        workflow = (ROOT / ".github/workflows/lab-worker-windows.yml")
+        self.assertIn("desktop-worker/tests", workflow.read_text())
 
 
 if __name__ == "__main__":
