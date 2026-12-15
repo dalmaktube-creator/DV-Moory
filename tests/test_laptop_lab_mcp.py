@@ -22,6 +22,32 @@ class MCPAuthTests(unittest.IsolatedAsyncioTestCase):
             headers=[(b'authorization',b'Bearer '+b'a'*43)]*2
             await app({'type':'http','headers':headers,'path':'/mcp','method':'POST'},receive,send)
             self.assertEqual(messages[0]['status'],401)
+    async def test_foreign_token_rejected_without_queue_mutation(self):
+        # A main-Moory-style (or any foreign) token must not authenticate
+        # to the Desktop endpoint or create/claim queue work.
+        from moory.lab_queue import LabQueue
+        with tempfile.TemporaryDirectory() as tmp:
+            db=Path(tmp)/'lab.sqlite'
+            app=create_app(db,'a'*43)
+            messages=[]
+            async def receive(): return {'type':'http.request','body':b''}
+            async def send(message): messages.append(message)
+            headers=[(b'authorization',b'Bearer moory_12345678_'+b'b'*43)]
+            await app({'type':'http','headers':headers,'path':'/mcp','method':'POST'},receive,send)
+            self.assertEqual(messages[0]['status'],401)
+            self.assertIsNone(LabQueue(db).claim())
+    def test_desktop_credentials_stay_separate_from_main_moory(self):
+        root=Path(__file__).resolve().parents[1]
+        lab=(root/'src/moory/lab_mcp.py').read_text(encoding='utf-8')
+        for forbidden in ('from .identity','import identity','api.github.com','/etc/moory/','from .server'):
+            self.assertNotIn(forbidden,lab.lower())
+        unit=(root/'systemd/lab/moory-lab-mcp.service').read_text(encoding='utf-8')
+        self.assertIn('User=moory-lab-api',unit)
+        self.assertIn('LoadCredential=api-token:/etc/moory-lab/api.token',unit)
+        self.assertIn('ReadWritePaths=/var/lib/moory-lab',unit)
+        installer=(root/'scripts/install-lab.sh').read_text(encoding='utf-8')
+        self.assertIn("('api.token', secrets.token_urlsafe(32))",installer)
+        self.assertIn("('worker.key', secrets.token_hex(32))",installer)
     async def test_reject_weak_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError): create_app(Path(tmp)/'lab.sqlite','short')

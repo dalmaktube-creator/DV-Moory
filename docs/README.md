@@ -25,7 +25,7 @@ the main [README](../README.md) are in English.
 - [WORKER-EFFICIENCY.md](WORKER-EFFICIENCY.md) — worker evidence validation report
 - [E2E-VERIFICATION.md](E2E-VERIFICATION.md) — historical live verification record
 
-## Optional laptop lab (experimental)
+## Optional Moory Desktop (experimental)
 
 - [laptop-lab/README-FA.md](laptop-lab/README-FA.md) — operator guide
 - [laptop-lab/ARCHITECTURE.md](laptop-lab/ARCHITECTURE.md) — design and trust boundaries

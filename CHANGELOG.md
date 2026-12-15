@@ -2,6 +2,17 @@
 
 ## 2.1.0 — unreleased
 
+- **Moory Desktop rename (display only).** The optional isolated VM worker
+  formerly shown as "Laptop Lab" / "Moory Lab" is now **Moory Desktop** in
+  the menu, README, docs and worker window, so it is not confused with the
+  separate DV-Lab project. Internal names (services, paths, protocol,
+  `lab-install`/`lab-enable` commands) are unchanged.
+
+- **Moory Desktop token boundary documented and regression-tested.** The
+  Desktop token/worker key are separate from main Moory and grant no
+  main-Moory, repository or GitHub access; a foreign (main-Moory-style)
+  token is rejected by the Desktop endpoint without touching its queue.
+
 - **Debian and Ubuntu 22.04 support.** Moory now installs on Ubuntu 22.04,
   Ubuntu 24.04, Debian 12 and Debian 13, using each distribution's own
   Python. The real minimum is Python 3.10 (`mcp` needs 3.10+, PyJWT 3.9+);

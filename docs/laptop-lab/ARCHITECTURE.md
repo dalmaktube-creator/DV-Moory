@@ -1,4 +1,4 @@
-# Isolated Laptop Lab — design baseline (not production-ready)
+# Moory Desktop — design baseline (not production-ready)
 
 ## Goal and boundaries
 Allow Notion to submit development and test jobs to an explicitly provisioned isolated guest on a Windows laptop through a relay. The existing Moory installation, GitHub credentials, host filesystem and original project remain outside the job environment. No implementation is authorized to expose a general host shell.
@@ -25,3 +25,15 @@ Separate MCP and HMAC worker gateway use loopback services and a bounded SQLite 
 - Define safe project import/export, artifact size limits, persistence and backup. No drive mounts or automatic access to personal files.
 - Independently validate separation and permissions of the separate MCP instance and credentials on a real server.
 - Validate systemd/Caddy installation, updates and recovery on a representative non-production server before deployment.
+
+## Credential separation (current preview)
+
+The Desktop API token (`/etc/moory-lab/api.token`) and worker key
+(`/etc/moory-lab/worker.key`) are generated independently of main Moory,
+loaded only into the two dedicated `moory-lab-*` services, and accepted
+nowhere in main Moory; main-Moory/OAuth/GitHub credentials are likewise not
+accepted by the Desktop endpoint, whose only tools are the bounded
+`lab_submit` / `lab_result` / `lab_execute_signed` queue operations. The
+preview is **single-worker, single-queue**: anyone holding the Desktop
+token controls that one worker and can read its job results, so the token
+itself must be kept private.

@@ -44,7 +44,7 @@ class MenuUITests(unittest.TestCase):
                   13:'Execution status', 14:'Recent test jobs',
                   15:'GitHub authentication', 16:'Connection info',
                   17:'Rotate Bearer token', 18:'Domain, port & HTTPS',
-                  19:'Install isolated lab', 20:'Enable lab HTTPS',
+                  19:'Install Moory Desktop', 20:'Enable Desktop HTTPS',
                   21:'Full uninstall', 0:'Exit'}
         for width in (80, 40):
             with self.subTest(width=width):
@@ -58,7 +58,7 @@ class MenuUITests(unittest.TestCase):
                     self.assertRegex(result,
                                      rf'(?<!\d){number}\s+{re.escape(label)}')
                 for heading in ('SYSTEM', 'REPOSITORIES', 'TEST EXECUTION',
-                                'CONNECTION & SECURITY', 'LAPTOP LAB'):
+                                'CONNECTION & SECURITY', 'MOORY DESKTOP'):
                     self.assertIn(heading, result)
                 # Model D: vertical boxed sections.
                 self.assertGreaterEqual(result.count('╭'), 5)
@@ -213,7 +213,7 @@ class MenuUITests(unittest.TestCase):
         self.assertIn('https://lab.example.org/mcp',hidden)
         self.assertNotIn('old-placeholder',hidden)
         self.assertNotIn('lab-placeholder',hidden)
-        lab_only = self.run_shell('\nconfirm() { [[ "$1" == *"lab token"* ]]; }; show_connection_details\n')
+        lab_only = self.run_shell('\nconfirm() { [[ "$1" == *"Moory Desktop token"* ]]; }; show_connection_details\n')
         self.assertNotIn('old-placeholder',lab_only)
         self.assertIn('lab-placeholder',lab_only)
         old_only = self.run_shell('\nconfirm() { [[ "$1" == *"Moory token"* ]]; }; show_connection_details\n')
@@ -223,7 +223,7 @@ class MenuUITests(unittest.TestCase):
     def test_without_lab_is_graceful(self):
         self.lab.unlink()
         out = self.run_shell('\nconfirm() { return 1; }; show_connection_details\n')
-        self.assertIn('Laptop lab is not installed',out)
+        self.assertIn('Moory Desktop is not installed',out)
         self.assertNotIn('lab-placeholder',out)
 
     def test_no_persian_in_menu_or_cli_output(self):
