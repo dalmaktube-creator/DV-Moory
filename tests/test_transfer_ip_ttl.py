@@ -40,6 +40,16 @@ class IpTtlTests(unittest.TestCase):
                     "2606:4700:4700::1111%eth0"):
             self.assertEqual(transfer._explicit_ip(bad), "", bad)
             self.assertEqual(transfer._global_ip(bad), "", bad)
+        # Fourth check: deprecated/embedded/special IPv6 forms that
+        # is_global accepts are never a reachable public endpoint.
+        for bad in ("::a00:1", "::ffff:0:a00:1", "fec0::1",
+                    "5f00::1", "2001:20::1"):
+            self.assertEqual(transfer._explicit_ip(bad), "", bad)
+            self.assertEqual(transfer._global_ip(bad), "", bad)
+        # 3fff::/20 is documentation space: explicit-only, like
+        # 2001:db8::/32, never accepted from echo/interface.
+        self.assertEqual(transfer._explicit_ip("3fff::7"), "3fff::7")
+        self.assertEqual(transfer._global_ip("3fff::7"), "")
 
     def test_bootstrap_command_pins_ip_and_certificate(self):
         cmd = transfer.bootstrap_command(
@@ -101,10 +111,17 @@ class IpTtlTests(unittest.TestCase):
         with mock.patch.dict(os.environ,
                              {"MOORY_PUBLIC_IP": "203.0.113.9"}):
             self.assertEqual(transfer.detect_public_ip(), "203.0.113.9")
+        # A configured but invalid address fails loudly instead of
+        # silently falling through to an echo service.
         with mock.patch.dict(os.environ,
                              {"MOORY_PUBLIC_IP": "192.168.1.5"}):
             layout = transfer.Layout(prefix=Path("/nonexistent-prefix"))
-            self.assertEqual(transfer.detect_public_ip(layout), "")
+            with self.assertRaises(transfer.TransferError):
+                transfer.detect_public_ip(layout)
+        with mock.patch.dict(os.environ,
+                             {"MOORY_PUBLIC_IP": "100.64.1.1"}):
+            with self.assertRaises(transfer.TransferError):
+                transfer.detect_public_ip()
 
     def test_parse_dns_ttls_with_compression(self):
         # Header: qd=1, an=2. Question moory.example.org A.

@@ -15,7 +15,7 @@ STAGE=$(mktemp -d "$BASE/.next.XXXXXXXX")
 BACKUP=$(mktemp -d "$BASE/.backup.XXXXXXXX")
 SWAPPED=0
 rollback() {
-  if (( SWAPPED )); then
+  if (( SWAPPED )) && [[ -d $BACKUP/moory ]]; then
     if [[ -d $BASE/app/moory && ! -L $BASE/app/moory ]]; then mv "$BASE/app/moory" "$STAGE/failed-moory"; fi
     mv "$BACKUP/moory" "$BASE/app/moory"
     systemctl restart moory-lab-mcp.service moory-lab-gateway.service || true
@@ -24,19 +24,24 @@ rollback() {
   fi
   echo "Lab update failed. Previous code was restored when possible; backup: $BACKUP" >&2
 }
+on_interrupt() { rollback; exit 130; }
 trap rollback ERR
+trap on_interrupt INT TERM
 mkdir -p "$STAGE/moory"; chmod 755 "$STAGE" "$STAGE/moory"
 for file in __init__.py lab_protocol.py lab_queue.py lab_gateway.py lab_mcp.py; do
   install -m 644 "$SOURCE/src/moory/$file" "$STAGE/moory/$file"
 done
 PYTHONPATH="$STAGE" "$BASE/venv/bin/python" -c 'from moory.lab_mcp import create_app; from moory.lab_gateway import Gateway'
-mv "$BASE/app/moory" "$BACKUP/moory"
+# Flag before the first mv (and trap INT/TERM): an interrupt
+# between the moves must restore the old code, not leave
+# $BASE/app/moory missing with both services crash-looping.
 SWAPPED=1
+mv "$BASE/app/moory" "$BACKUP/moory"
 mv "$STAGE/moory" "$BASE/app/moory"
 systemctl restart moory-lab-mcp.service moory-lab-gateway.service
 # Prove the queue opens as each service user/group and both units
 # stay up (MainPID/NRestarts unchanged), not just is-active once.
 "$SOURCE/scripts/lab-health.sh" check
 SWAPPED=0
-trap - ERR
+trap - ERR INT TERM
 printf 'Lab sidecar updated. Previous code saved in %s\n' "$BACKUP"

@@ -1,7 +1,19 @@
 from pathlib import Path
+import re
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "src/moory/server.py").read_text(encoding="utf-8")
+
+# The version is repeated in four places; they must never drift.
+_pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+_init = (root / "src/moory/__init__.py").read_text(encoding="utf-8")
+_versions = {
+    re.search(r'^version = "([^"]+)"', _pyproject, re.M).group(1),
+    re.search(r'__version__ = "([^"]+)"', _init).group(1),
+    re.search(r'\bversion="([^"]+)"', source).group(1),
+    re.search(r'GH_USER_AGENT = "Moory/([^"]+)"', source).group(1),
+}
+assert len(_versions) == 1, f"version drift across sources: {_versions}"
 
 required = [
     'version="2.2.0"',
@@ -24,7 +36,7 @@ required = [
     'detail=full as an explicit escape hatch',
     'safe_search_candidate',
     'filtered_sensitive_matches',
-    'AKIA[0-9A-Z]{16}',
+    'AKIA[0-9A-Z]{16,}',
     'repository_map',
     'moory_tool_catalog',
     'validate_project',

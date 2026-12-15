@@ -75,15 +75,23 @@ repair() {
 }
 
 check_stat() {
-  local path=$1 want_mode=$2 mode owner group
+  # Numeric ids, like repair(): stat names can differ from the
+  # configured names for the same uid/gid in restricted
+  # environments, which made check fail right after repair passed.
+  local path=$1 want_mode=$2 mode owner_id group_id want_group_id
+  local user want_owner_id
   [[ -e $path && ! -L $path ]] || fail "$path is missing or a symlink"
-  read -r mode owner group < <(stat -c '%a %U %G' "$path")
+  read -r mode owner_id group_id < <(stat -c '%a %u %g' "$path")
   [[ $mode == "$want_mode" ]] \
     || fail "$path mode is $mode, expected $want_mode"
-  [[ $group == "$GROUP" ]] \
-    || fail "$path group is $group, expected $GROUP (service group)"
-  [[ $owner == "$OWNER" || $owner == "$API_USER" || $owner == "$GW_USER" ]] \
-    || fail "$path owner is $owner, expected $OWNER/$API_USER/$GW_USER"
+  want_group_id=$(getent group "$GROUP" | cut -d: -f3)
+  [[ -n $want_group_id && $group_id == "$want_group_id" ]] \
+    || fail "$path group id is $group_id, expected $GROUP (service group)"
+  for user in "$OWNER" "$API_USER" "$GW_USER"; do
+    want_owner_id=$(id -u "$user" 2>/dev/null) || continue
+    [[ $owner_id == "$want_owner_id" ]] && return 0
+  done
+  fail "$path owner id is $owner_id, expected $OWNER/$API_USER/$GW_USER"
 }
 
 open_db_as() {

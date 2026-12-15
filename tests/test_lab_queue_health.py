@@ -150,6 +150,20 @@ class WiringTests(unittest.TestCase):
         self.assertIn("lab-health.sh\" repair --require-db", script)
         self.assertIn("lab-health.sh\" check", script)
         self.assertNotIn("is-active --quiet moory-lab", script)
+        # Interrupt safety mirrors update.sh: INT/TERM trapped and
+        # the swap flag set before the first mv, so Ctrl-C between
+        # the moves restores the old code instead of leaving
+        # app/moory missing.
+        self.assertIn("trap on_interrupt INT TERM", script)
+        self.assertLess(script.index("SWAPPED=1"),
+                        script.index('mv "$BASE/app/moory"'))
+        self.assertIn("[[ -d $BACKUP/moory ]]", script)
+        # check_stat compares numeric ids like repair(), so a
+        # name mismatch for the same uid/gid cannot fail check
+        # right after repair passed.
+        health = self.read("scripts/lab-health.sh")
+        self.assertIn("stat -c '%a %u %g'", health)
+        self.assertNotIn("stat -c '%a %U %G'", health)
 
     def test_healthcheck_self_heals_and_reports_lab(self):
         script = self.read("scripts/healthcheck.sh")
