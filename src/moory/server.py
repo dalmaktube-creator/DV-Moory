@@ -263,7 +263,7 @@ SENSITIVE_NAMES = {
     "id_rsa", "id_ed25519", "secrets", "service-account.json",
 }
 SECRET_PATTERN = (
-    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"
+    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----"
     r"|(?:MOORY_TOKEN|GITHUB_TOKEN)\s*=\s*[\"']?[A-Za-z0-9_./+=:-]{20,}"
     r"|github_" r"pat_[A-Za-z0-9_]{20,}"
     r"|gh[pousr]_" r"[A-Za-z0-9]{20,}"
@@ -285,7 +285,7 @@ SECRET_PATTERN = (
 )
 
 GIT_SECRET_PATTERN = (
-    r"-----BEGIN ([A-Z]+ )*PRIVATE KEY-----"
+    r"-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----"
     r"|(MOORY_TOKEN|GITHUB_TOKEN)[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_./+=:-]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
@@ -340,7 +340,7 @@ BOOT_MONOTONIC = time.monotonic()
 
 # Known-pattern detection is conservative, not a guarantee of detecting every secret.
 EVIDENCE_SECRET_PATTERNS = [
-    (re.compile(r"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----.*?(?:-----END (?:OPENSSH |RSA |EC )?PRIVATE KEY-----|$)", re.DOTALL), 0),
+    (re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----|$)", re.DOTALL), 0),
     (re.compile(SECRET_PATTERN, re.IGNORECASE), 0),
     (re.compile(r"(?i)(\b(?:MOORY_TOKEN|GITHUB_TOKEN|api_key|access_token|client_secret|password)\b[\"']?\s*[:=]\s*)([\"'])([^\r\n]+?)\2"), 3),
     (re.compile(r"(?i)(\bauthorization\s*:\s*(?:bearer|token)\s+)([^\s\"']+)"), 2),
@@ -756,8 +756,8 @@ GH_LOG_REDACTIONS = [
     re.compile(r"(?i)(authorization\s*:\s*(?:bearer|token)\s+)[^\s]+"),
     re.compile(r"(?i)(MOORY_TOKEN\s*=\s*)[^\s]+"),
     re.compile(r"(?i)(GITHUB_TOKEN\s*=\s*)[^\s]+"),
-    re.compile(r"\b(?:gh[opsu]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    re.compile(r"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----.*?-----END (?:OPENSSH |RSA |EC )?PRIVATE KEY-----", re.DOTALL),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----", re.DOTALL),
 ]
 
 

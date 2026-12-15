@@ -156,7 +156,7 @@ class WiringTests(unittest.TestCase):
         # app/moory missing.
         self.assertIn("trap on_interrupt INT TERM", script)
         self.assertLess(script.index("SWAPPED=1"),
-                        script.index('mv "$BASE/app/moory"'))
+                        script.index('mv "$BASE/app/moory" "$BACKUP/moory"'))
         self.assertIn("[[ -d $BACKUP/moory ]]", script)
         # check_stat compares numeric ids like repair(), so a
         # name mismatch for the same uid/gid cannot fail check
