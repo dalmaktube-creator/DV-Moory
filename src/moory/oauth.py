@@ -495,12 +495,20 @@ class OAuthHandler:
         await send({"type": "http.response.body", "body": body})
 
     @staticmethod
-    async def _html(send, status: int, text: str, headers=None) -> None:
+    async def _html(send, status: int, text: str, headers=None,
+                    form_action: str = "'self'") -> None:
         body = text.encode()
+        # form-action also governs redirects after a form POST: the consent
+        # form posts to /oauth/authorize, which 302s to the client's
+        # redirect_uri. With form-action 'self' alone the browser silently
+        # blocks that cross-origin redirect and the page just refreshes, so
+        # the authorize page adds the validated redirect origin.
         hdrs = [(b"content-type", b"text/html; charset=utf-8"),
                 (b"cache-control", b"no-store"),
                 (b"content-security-policy",
-                 b"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'"),
+                 ("default-src 'none'; script-src 'unsafe-inline'; "
+                  "style-src 'unsafe-inline'; connect-src 'self'; "
+                  f"form-action {form_action}").encode()),
                 (b"content-length", str(len(body)).encode())]
         for key, value in (headers or {}).items():
             hdrs.append((key.encode(), value.encode()))
@@ -702,19 +710,26 @@ document.getElementById('passkey').onclick=async()=>{{
 }};
 </script>"""
         page = _page("Moory — authorize", body)
-        await self._html(send, 200, page)
+        redirect = urllib.parse.urlparse(params["redirect_uri"])
+        origin = f"{redirect.scheme}://{redirect.netloc}"
+        await self._html(send, 200, page, form_action=f"'self' {origin}")
 
     async def _authorize_submit(self, scope, receive, send) -> None:
+        back = ('<p><button class=ghost type=button '
+                'onclick="history.back()">Back to approval</button></p>')
         if self.base and self._headers(scope).get("origin") not in {None, self.base}:
-            await self._html(send, 403, _page("Moory — error", "<h1>Request rejected</h1><p class=sub>Cross-origin request rejected.</p>"))
+            self.audit("oauth_authorize_rejected", "", False, "cross_origin")
+            await self._html(send, 403, _page("Moory — error", f"<h1>Request rejected</h1><p class=sub>Cross-origin request rejected.</p>{back}"))
             return
         form = await self._form(receive)
         if not self._session_ok(scope):
-            await self._html(send, 401, _page("Moory — approve first", "<h1>Approve first</h1><p class=sub>Approve with the owner code first. Moory menu: <b>16 Connection info</b>, then <b>1 Connect an AI</b>.</p>"))
+            self.audit("oauth_authorize_rejected", "", False, "no_owner_session")
+            await self._html(send, 401, _page("Moory — approve first", f"<h1>Approve first</h1><p class=sub>Your owner approval is missing or expired. Go back and approve with the owner code first. Moory menu: <b>16 Connection info</b>, then <b>1 Connect an AI</b>.</p>{back}"))
             return
         valid, error = self._validate_authorize(form)
         if valid is None:
-            await self._html(send, 400, _page("Moory — error", f"<h1>Connection problem</h1><p class=sub>{html.escape(error)}</p>"))
+            self.audit("oauth_authorize_rejected", "", False, error)
+            await self._html(send, 400, _page("Moory — error", f"<h1>Connection problem</h1><p class=sub>{html.escape(error)}</p>{back}"))
             return
         redirect = form["redirect_uri"]
         query = {"iss": self.base}

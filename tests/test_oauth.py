@@ -226,6 +226,54 @@ class OAuthTests(unittest.TestCase):
             {"Origin": "https://evil.example.com"})
         self.assertEqual(status, 403)
 
+    def test_owner_code_then_approve_redirects_to_client(self):
+        # Regression: CSP form-action 'self' made the browser silently block
+        # the 302 to the client after Approve; the page only refreshed.
+        import time as time_mod
+        _, client = self.register()
+        redirect = "https://claude.ai/api/mcp/auth_callback"
+        params, verifier = self.authorize_params(client["client_id"], redirect)
+        _, status, headers, _ = self.http.call(
+            "GET", "/oauth/authorize", query=urllib.parse.urlencode(params))
+        self.assertEqual(status, 200)
+        self.assertIn("form-action 'self' https://claude.ai",
+                      headers.get("content-security-policy", ""))
+        self.store.mutate(lambda d: d.update({"owner_code": {
+            "hash": oauth_mod._hash("12345678"),
+            "exp": time_mod.time() + 600, "attempts": 0}}))
+        _, status, headers, _ = self.http.call(
+            "POST", "/oauth/owner-code/verify",
+            json.dumps({"code": "1234 5678"}).encode(), {"Origin": BASE})
+        self.assertEqual(status, 200)
+        cookie = {"Cookie": headers["Set-Cookie"].split(";")[0],
+                  "Origin": BASE}
+        form = urllib.parse.urlencode(
+            {**params, "decision": "approve", "scope_write": "on"}).encode()
+        _, status, headers, _ = self.http.call(
+            "POST", "/oauth/authorize", form, cookie)
+        self.assertEqual(status, 302)
+        location = urllib.parse.urlparse(headers["location"])
+        self.assertEqual(
+            f"{location.scheme}://{location.netloc}{location.path}", redirect)
+        query = urllib.parse.parse_qs(location.query)
+        self.assertEqual(query["state"], ["s1"])
+        self.assertEqual(query["iss"], [BASE])
+        token_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code", "code": query["code"][0],
+            "client_id": client["client_id"], "redirect_uri": redirect,
+            "code_verifier": verifier, "resource": f"{BASE}/mcp"}).encode()
+        _, status, _, payload = self.http.call(
+            "POST", "/oauth/token", token_form)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload)["scope"],
+                         "moory:read moory:write")
+        # without the owner session the error is shown, not a silent refresh
+        _, status, _, payload = self.http.call(
+            "POST", "/oauth/authorize", form, {"Origin": BASE})
+        self.assertEqual(status, 401)
+        self.assertIn("Approve first", payload.decode())
+        self.assertIn("Back to approval", payload.decode())
+
     def test_connect_page_and_readonly_default(self):
         _, status, _, payload = self.http.call("GET", "/connect")
         page = payload.decode()
