@@ -1,6 +1,47 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 — 2026-12-15
+
+Moory 2.0 is the multi-agent release: one self-hosted MCP endpoint that any
+major AI client can connect to, with owner-approved identity, guarded writes,
+on-server sandboxed tests and built-in server transfer. It supersedes the
+unreleased 1.5.0 line; the last published release was 1.3.1.
+
+### Highlights
+
+- **Connect any AI from one address.** Muse, ChatGPT, Claude, Claude Code,
+  Codex, Cursor, VS Code, Gemini CLI and Notion AI all use the same `/mcp`
+  endpoint. The built-in `/connect` page gives ready-made instructions per
+  client, and connections are managed in the menu under
+  **16 Connection info**.
+- **Owner-approved identity.** OAuth 2.1 inside Moory (CIMD/DCR allowlists,
+  PKCE S256, rotating refresh tokens) with approval by one-time menu code or
+  passkey; read-only by default, write only with an explicit owner tick, test
+  execution never granted through OAuth. Developer clients get separate
+  scoped, revocable per-agent tokens; every identity is audited.
+- **Guarded, transactional changes.** SHA-guarded patch application with
+  preflight, static validation and rollback; per-project write serialization;
+  exact-evidence reads with cursors; symbol/reference navigation; diff review;
+  preview-bound discard for dirty clones. No arbitrary shell, no force-push,
+  no repository deletion.
+- **Affected tests + sandboxed execution.** Static test selection with reasons
+  and confidence, then optional offline execution on the server in a systemd
+  sandbox (operator CPU/RAM caps, one job at a time, escape self-test before
+  activation). Local-first, batched CI guidance is built into agent
+  instructions; full CI remains the final gate.
+- **Transfer to a new server.** One-time encrypted bundle and short link,
+  destination preflight (ports, DNS, ownership, Git health) before the old
+  server freezes, automatic certificate deferral until DNS is correct, and
+  proven rollback. The operator's share is one command and the DNS change.
+- **Mature operations.** Single-column management menu (English only),
+  fast updates with honest progress and health-gated rollback, complete
+  uninstall inventory, capped rotating logs, self-repairing ownership and
+  health checks that prove the real service as the real user.
+- **Repository cleanup.** README rewritten for the multi-agent reality,
+  documentation index added, stale Notion-only descriptions removed, and the
+  version unified at 2.0.0 across package, server and user agent.
+
+### Details
 
 - Full uninstall completeness: the old uninstaller removed only the main service/fetch timer, the Moory Caddy site, /etc/moory, the data root, /opt/moory, the moory user and the CLI binaries -- it left the lab services/users/state/tokens, the test broker/slice/jobs, the transfer cert-watch timer, /var/log/moory, Moory backups in /root, the lab Caddy block and Moory-domain certificates behind, yet claimed "fully removed". It now inventories everything Moory owns before asking (typed YES still required; unsynced clones still named), stops/disables all units and transient test units, removes the lab block from the shared Caddyfile only with validation (restoring on failure), deletes certificates for exactly the Moory/lab domains, removes users/groups last, never follows symlinks, is idempotent, and ends with a Removed / Kept-on-purpose (Caddy, packages, firewall, journal, Xray, /srv/dv-dev) / Could-not-remove report, exiting non-zero if anything owned remains. A sandbox-prefix simulation test builds a full fake install beside other tenants and proves only Moory is removed. No server was updated and no uninstall was run.
 

@@ -1,9 +1,9 @@
 # معماری
 
 ```text
-Notion AI
+AI agents (Muse, ChatGPT, Claude, Codex, Cursor, Notion AI, ...)
   -> HTTPS + Bearer / Caddy
-    -> MCP Server on 127.0.0.1
+    -> MCP Server on 127.0.0.1 (OAuth / per-agent identity inside Moory)
       -> Restricted Git CLI adapter
       -> Curated GitHub App API adapter
         -> Approved repositories only
