@@ -54,17 +54,34 @@ class Discoverability(unittest.TestCase):
     def test_capabilities_teach_test_workflow_and_discoverability(self):
         caps = self.m.moory_capabilities()
         workflow = " ".join(caps["change_workflow"])
-        for token in ("before pushing", "affected_tests", "run_tests",
-                      "moory:execute", "full CI remains the final gate"):
+        for token in ("affected_tests", "run_tests", "moory:execute",
+                      "commit locally",
+                      "do not push solely to trigger CI for every small commit",
+                      "one coherent slice", "5 local commits",
+                      "400 changed lines", "handoff/pause"):
             self.assertIn(token, workflow)
+        policy = caps["ci_policy"]
+        for token in ("Local-first, batched CI",
+                      "Full CI on the exact head is mandatory before merging to main",
+                      "before any server update, release, or deploy",
+                      "never merge or deploy on local tests alone",
+                      "without batching", "security, auth, money",
+                      "dependencies, configuration, workflows, or infrastructure",
+                      "unavailable, incomplete, flaky, uncertain",
+                      "expands to all tests",
+                      "every local commit green", "bisectable",
+                      "if full CI is red, stop new work"):
+            self.assertIn(token, policy)
         guidance = caps["test_discoverability"]
         for token in ("direct imports", "dynamic/hidden loading",
                       "test_foo.py", "foo.py", "small and focused",
                       "giant central files"):
             self.assertIn(token, guidance)
-        for token in ("Before pushing Python changes", "affected_tests",
-                      "run_tests", "direct imports", "test_foo.py"):
+        for token in ("Local-first, batched CI", "affected_tests",
+                      "run_tests", "direct imports", "test_foo.py",
+                      "never merge or deploy on local tests alone"):
             self.assertIn(token, self.m.mcp.instructions)
+        self.assertIn(policy, self.m.mcp.instructions)
 
 
 if __name__ == "__main__":

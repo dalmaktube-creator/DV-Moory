@@ -547,6 +547,23 @@ class CompactMCPServer(MCPServer):
 OPERATION_AUTHORIZATION_GUIDANCE = 'For an operation the user has already explicitly requested, the agent fills the exact confirmation field as an internal operation marker. Do not require the user to repeat or type a magic phrase. If intent, target, scope or an irreversible consequence is unclear, ask a concise clarification. This does not authorize unrelated actions or bypass authentication, allowlists, read-only policy, validation, audit or GitHub protections.'
 
 
+CI_BATCHING_GUIDANCE = (
+    "Local-first, batched CI: for a small Python change, select affected tests with "
+    "affected_tests, run them locally with run_tests when moory:execute and an enabled "
+    "profile are available, and commit locally on the approved branch; do not push "
+    "solely to trigger CI for every small commit. Push and run full CI at whichever "
+    "comes first: one coherent slice is complete, 5 local commits, about 400 changed "
+    "lines, or the end of the work session/day or a handoff/pause. Full CI on the exact "
+    "head is mandatory before merging to main and before any server update, release, or "
+    "deploy; never merge or deploy on local tests alone. Run full CI immediately, "
+    "without batching, for sensitive changes (security, auth, money, data or migrations, "
+    "public APIs), dependencies, configuration, workflows, or infrastructure, and "
+    "whenever local selection or execution is unavailable, incomplete, flaky, uncertain, "
+    "or expands to all tests. Keep every local commit green on its affected tests so a "
+    "red CI batch stays bisectable; if full CI is red, stop new work and fix it first."
+)
+
+
 mcp = CompactMCPServer(
     name="Moory",
     version="1.5.0",
@@ -573,9 +590,7 @@ mcp = CompactMCPServer(
         "offline on a snapshot with hard caps and never replaces full CI. A dirty tree that must be "
         "abandoned is recovered with discard_local_changes: preview first (check_only), then execute "
         "with its required_confirmation; untracked files need include_untracked=true. "
-        "Before pushing Python changes, select the affected tests with affected_tests and, when "
-        "moory:execute and an enabled profile are available, run them with run_tests; full CI "
-        "remains the final gate. Code for test discoverability: prefer direct imports over "
+        + CI_BATCHING_GUIDANCE + " Code for test discoverability: prefer direct imports over "
         "dynamic/hidden loading, name tests test_foo.py for foo.py, and keep modules small and "
         "focused instead of giant central files. "
         + OPERATION_AUTHORIZATION_GUIDANCE
@@ -1994,9 +2009,10 @@ def moory_capabilities() -> dict:
             "escalate to evidence and read exact target lines",
             "dry-run and apply a bounded patch",
             "validate and review the diff",
-            "before pushing Python changes, select affected tests with affected_tests and run them with run_tests when moory:execute and an enabled profile are available; full CI remains the final gate",
-            "commit, push, and inspect CI",
+            "for each small Python change, select affected tests with affected_tests, run them locally with run_tests when moory:execute and an enabled profile are available, and commit locally; do not push solely to trigger CI for every small commit",
+            "push and run full CI when one coherent slice is complete, at 5 local commits, about 400 changed lines, or the end of the work session/day or a handoff/pause, whichever comes first; inspect CI and fix red before new work",
         ],
+        "ci_policy": CI_BATCHING_GUIDANCE,
         "test_discoverability": (
             "Code so affected tests stay findable: prefer direct imports over dynamic/hidden "
             "loading, name tests test_foo.py for foo.py, and keep modules small and focused "
