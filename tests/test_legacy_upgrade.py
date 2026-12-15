@@ -283,6 +283,20 @@ class LegacyUpgradeStaticTests(unittest.TestCase):
         self.assertIn("/.well-known/oauth-protected-resource/mcp", health)
         self.assertIn("authorization_servers", health)
 
+    def test_healthcheck_gates_on_connect_page(self):
+        # Regression: /connect lives in oauth.py. An update that left a
+        # stale oauth module beside a new server.py passed health while
+        # /connect answered 404 live. Health must gate on the page
+        # locally and publicly, and the updater must prove installed
+        # modules match the downloaded source before restarting.
+        health = (ROOT / "scripts/healthcheck.sh").read_text()
+        self.assertIn("/connect", health)
+        self.assertIn("Connect an AI to Moory", health)
+        self.assertGreaterEqual(health.count("/connect"), 2)
+        update = (ROOT / "scripts/update.sh").read_text()
+        self.assertIn('cmp -s "$module" "$ROOT/app/$(basename "$module")"', update)
+        self.assertIn('rm -rf "$ROOT/app/__pycache__"', update)
+
 
 if __name__ == "__main__":
     unittest.main()
