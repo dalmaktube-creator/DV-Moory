@@ -39,8 +39,17 @@ def contributes_tests(path: Path) -> bool:
                     return True
     # Script-style files must still contain top-level asserts;
     # emptying one must fail the guard, not pass by basename.
-    return path.name in SCRIPT_STYLE and any(
-        isinstance(n, ast.Assert) for n in tree.body)
+    if path.name not in SCRIPT_STYLE:
+        return False
+    stack = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Assert):
+            return True
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(node))
+    return False
 
 
 class TestDiscoveryTests(unittest.TestCase):
