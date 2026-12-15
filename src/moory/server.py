@@ -263,18 +263,19 @@ SENSITIVE_NAMES = {
     "id_rsa", "id_ed25519", "secrets", "service-account.json",
 }
 SECRET_PATTERN = (
-    r"-----BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY-----"
-    r"|(?:MOORY_TOKEN|GITHUB_TOKEN)\s*=\s*[A-Za-z0-9_./+=:-]{20,}"
+    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"
+    r"|(?:MOORY_TOKEN|GITHUB_TOKEN)\s*=\s*[\"']?[A-Za-z0-9_./+=:-]{20,}"
     r"|github_" r"pat_[A-Za-z0-9_]{20,}"
-    r"|ghp_" r"[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|gh[pousr]_" r"[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16,}"
+    r"|AIza[0-9A-Za-z_-]{35,}"
     r"|xox[baprs]-[A-Za-z0-9-]{20,}"
     r"|sk_(?:live|test)_[A-Za-z0-9]{20,}"
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|pypi-[A-Za-z0-9_-]{40,}"
-    r"|npm_[A-Za-z0-9]{36}"
-    r"|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?):\/\/[^\s:/]+:[^\s@/]+@"
+    r"|npm_[A-Za-z0-9]{36,}"
+    r"|[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@/]+@"
+    r"|authorization\s*:\s*bearer\s+[A-Za-z0-9._-]{12,}"
     # Moory's own credentials: per-agent tokens (identity.py),
     # OAuth access/refresh tokens (oauth.py) and JWTs. Without
     # these a patch/commit carrying a raw Moory token passed the
@@ -284,17 +285,19 @@ SECRET_PATTERN = (
 )
 
 GIT_SECRET_PATTERN = (
-    r"-----BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY-----"
-    r"|(MOORY_TOKEN|GITHUB_TOKEN)[[:space:]]*=[[:space:]]*[A-Za-z0-9_./+=:-]{20,}"
+    r"-----BEGIN ([A-Z]+ )*PRIVATE KEY-----"
+    r"|(MOORY_TOKEN|GITHUB_TOKEN)[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_./+=:-]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|ghp_[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16,}"
+    r"|AIza[0-9A-Za-z_-]{35,}"
     r"|xox[baprs]-[A-Za-z0-9-]{20,}"
     r"|sk_(live|test)_[A-Za-z0-9]{20,}"
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|pypi-[A-Za-z0-9_-]{40,}"
-    r"|npm_[A-Za-z0-9]{36}"
+    r"|npm_[A-Za-z0-9]{36,}"
+    r"|[a-z][a-z0-9+.-]*://[^[:space:]/@]+:[^[:space:]@/]+@"
+    r"|[Aa]uthorization[[:space:]]*:[[:space:]]*[Bb]earer[[:space:]]+[A-Za-z0-9._-]{12,}"
     r"|moory_(oauth_|refresh_)?[a-z0-9]{8}_[A-Za-z0-9_-]{32,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
@@ -1051,6 +1054,8 @@ def validate_title(value: str, label: str = "title") -> str:
     clean = value.strip()
     if not clean or len(clean) > 256 or "\x00" in clean:
         raise ValueError(f"{label} must be 1 to 256 characters")
+    if redact_github_text(clean) != clean or re.search(SECRET_PATTERN, clean, flags=re.IGNORECASE):
+        raise ValueError("Possible secret detected; GitHub write blocked")
     return clean
 
 
@@ -6710,7 +6715,12 @@ def apply_unified_patch(
         return _err("invalid_argument", "Patch must be 1 to 500000 bytes", stage="preflight")
     if "\x00" in patch_text or "diff --git " not in patch_text:
         return _err("invalid_patch", "Invalid unified Git patch", stage="preflight")
-    if re.search(SECRET_PATTERN, patch_text, flags=re.IGNORECASE):
+    # Scan only added lines: removing or editing beside an existing
+    # secret must stay possible; context/deleted lines add nothing.
+    added_text = "\n".join(
+        line[1:] for line in patch_text.splitlines()
+        if line.startswith("+") and not line.startswith("+++"))
+    if re.search(SECRET_PATTERN, added_text, flags=re.IGNORECASE):
         return _err("secret_detected", "Possible secret detected; patch blocked", stage="preflight")
     unsafe_markers = ("rename " + "from ", "rename " + "to ", "copy " + "from ", "copy " + "to ",
                       "GIT binary " + "patch", "Binary files ")
@@ -6907,6 +6917,8 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
     clean_message = message.strip()
     if len(clean_message) < 5 or len(clean_message) > 120 or "\n" in clean_message or "\r" in clean_message:
         return _err("invalid_argument", "Commit message must be 5 to 120 characters", stage="commit")
+    if re.search(SECRET_PATTERN, clean_message, flags=re.IGNORECASE):
+        return _err("secret_detected", "Possible secret detected; commit blocked", stage="commit")
     if expected_head and not re.fullmatch(r"[0-9a-f]{40,64}", expected_head):
         return _err("invalid_argument", "expected_head must be a commit SHA", stage="identity")
     requested = list(dict.fromkeys(paths))
@@ -6961,7 +6973,7 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
             return staged_check
         secret_scan = run_git(
             project,
-            ["grep", "--cached", "-I", "-n", "-E", "-e", GIT_SECRET_PATTERN, "--", *commit_paths],
+            ["grep", "--cached", "-n", "-E", "-e", GIT_SECRET_PATTERN, "--", *commit_paths],
             output_limit=1_000,
         )
         if secret_scan["exit_code"] == 0:
