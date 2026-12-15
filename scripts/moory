@@ -216,7 +216,19 @@ show_logs() { header; journalctl -u "$SERVICE" --no-pager -n 60; footer; }
 restart_service() { need_root; systemctl restart "$SERVICE"; sleep 2; systemctl is-active "$SERVICE"; }
 show_connection() {
   need_root; header
-  printf "\n${C_BOLD}  MOORY / NOTION CONNECTION${C_RESET}\n\n"
+  printf "\n${C_BOLD}  CONNECT AN AI${C_RESET}\n\n"
+  if [[ -n $DOMAIN ]]; then
+    info "Connect page: https://${AUTHORITY}/connect"
+    info "MCP URL:      https://${AUTHORITY}/mcp"
+    info "ChatGPT/Claude: paste only the MCP URL, no token."
+    info "Default access is read-only; write stays off unless you tick it."
+    if [[ -t 0 && -t 1 ]] && confirm "Show a one-time owner approval code now?"; then
+      auth_cli oauth.py approve-code || warn "Could not create an approval code; run Update Moory first."
+    fi
+  else
+    warn "Public domain is not configured"
+  fi
+  printf "\n${C_BOLD}  CONNECTION DETAILS${C_RESET}\n\n"
   if [[ -n $DOMAIN ]]; then info "MCP URL: https://${AUTHORITY}/mcp"; else warn "Public domain is not configured"; fi
   if [[ -r /etc/moory/caddy.env ]]; then
     info "The original Moory token is separate from the lab token."
@@ -652,7 +664,7 @@ render_menu() {
   menu_box_bottom
   menu_box_top 'CONNECTION & SECURITY'
   menu_box_item 15 'GitHub authentication'
-  menu_box_item 16 'Connection info'
+  menu_box_item 16 'Connect an AI'
   menu_box_item 17 'Rotate Bearer token'
   menu_box_item 18 'Domain, port & HTTPS'
   menu_box_bottom

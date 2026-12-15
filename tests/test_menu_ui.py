@@ -42,7 +42,7 @@ class MenuUITests(unittest.TestCase):
                   9:'Remove repository', 10:'Safe repository fetch',
                   11:'Turn on / off', 12:'Allocate CPU & RAM',
                   13:'Execution status', 14:'Recent test jobs',
-                  15:'GitHub authentication', 16:'Connection info',
+                  15:'GitHub authentication', 16:'Connect an AI',
                   17:'Rotate Bearer token', 18:'Domain, port & HTTPS',
                   19:'Install isolated lab', 20:'Enable lab HTTPS',
                   21:'Full uninstall', 0:'Exit'}

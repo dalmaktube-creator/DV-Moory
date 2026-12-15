@@ -187,6 +187,67 @@ class OAuthTests(unittest.TestCase):
         self.assertIsNone(self.store.authenticate_access(
             rotated["access_token"], f"{BASE}/mcp"))
 
+    def test_owner_code_single_use_and_attempt_limit(self):
+        import time as time_mod
+        self.store.mutate(lambda d: d.update({"owner_code": {
+            "hash": oauth_mod._hash("12345678"),
+            "exp": time_mod.time() + 600, "attempts": 0}}))
+        _, status, headers, _ = self.http.call(
+            "POST", "/oauth/owner-code/verify",
+            json.dumps({"code": "1234 5678"}).encode(),
+            {"Origin": BASE})
+        self.assertEqual(status, 200)
+        self.assertIn("moory_owner=", headers.get("Set-Cookie", ""))
+        # single use: the same code never works twice
+        _, status, _, _ = self.http.call(
+            "POST", "/oauth/owner-code/verify",
+            json.dumps({"code": "12345678"}).encode(), {"Origin": BASE})
+        self.assertEqual(status, 401)
+        # five wrong tries burn the code
+        self.store.mutate(lambda d: d.update({"owner_code": {
+            "hash": oauth_mod._hash("87654321"),
+            "exp": time_mod.time() + 600, "attempts": 0}}))
+        for _ in range(5):
+            _, status, _, _ = self.http.call(
+                "POST", "/oauth/owner-code/verify",
+                json.dumps({"code": "00000000"}).encode(), {"Origin": BASE})
+            self.assertEqual(status, 401)
+        _, status, _, _ = self.http.call(
+            "POST", "/oauth/owner-code/verify",
+            json.dumps({"code": "87654321"}).encode(), {"Origin": BASE})
+        self.assertEqual(status, 401)
+        # cross-origin is rejected even with a fresh valid code
+        self.store.mutate(lambda d: d.update({"owner_code": {
+            "hash": oauth_mod._hash("11112222"),
+            "exp": time_mod.time() + 600, "attempts": 0}}))
+        _, status, _, _ = self.http.call(
+            "POST", "/oauth/owner-code/verify",
+            json.dumps({"code": "11112222"}).encode(),
+            {"Origin": "https://evil.example.com"})
+        self.assertEqual(status, 403)
+
+    def test_connect_page_and_readonly_default(self):
+        _, status, _, payload = self.http.call("GET", "/connect")
+        page = payload.decode()
+        self.assertEqual(status, 200)
+        for name in ("ChatGPT", "Claude", "Claude Code", "Codex", "Cursor",
+                     "VS Code", "Gemini CLI"):
+            self.assertIn(name, page)
+        self.assertIn(f"{BASE}/mcp", page)
+        self.assertIn("read-only", page)
+        self.assertNotIn("moory_", page.replace("moory:read", ""))
+        _, client = self.register()
+        params, _ = self.authorize_params(
+            client["client_id"], "https://claude.ai/api/mcp/auth_callback")
+        query = urllib.parse.urlencode(params)
+        _, status, _, payload = self.http.call(
+            "GET", "/oauth/authorize", query=query)
+        page = payload.decode()
+        self.assertEqual(status, 200)
+        self.assertIn("16 Connect an AI", page)
+        self.assertIn("off by default", page)
+        self.assertNotIn("name=scope_write checked", page)
+
     def test_passkey_enroll_and_login(self):
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec
