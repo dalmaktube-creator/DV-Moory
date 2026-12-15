@@ -201,6 +201,12 @@ local_unauth_code=$(curl -sS --connect-timeout 1 --max-time 2 -o /dev/null -w '%
 [[ $local_unauth_code == 401 ]] || fail "local endpoint must reject unauthenticated requests"
 local_metadata=$(curl --fail-with-body -sS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${PORT}/.well-known/oauth-protected-resource/mcp" 2>/dev/null) || fail "local OAuth protected-resource metadata request"
 grep -q 'authorization_servers' <<<"${local_metadata:-}" || fail "local OAuth protected-resource metadata response"
+# The /connect page lives in oauth.py, not server.py: an update that
+# left a stale oauth module beside a new server passed every check
+# above while /connect answered 404. Gate on the page itself, locally
+# and (below) publicly, so a partial update can never report success.
+local_connect=$(curl --fail-with-body -sS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${PORT}/connect" 2>/dev/null) || fail "local connect page request (/connect must not 404)"
+grep -q 'Connect an AI to Moory' <<<"${local_connect:-}" || fail "local connect page response"
 
 python3 -c 'import json,sys; from pathlib import Path; data=json.load(open(sys.argv[1], encoding="utf-8")); root=Path(sys.argv[2]).resolve(); assert isinstance(data,dict) and len(data)<=50; assert all(root in Path(v["path"]).resolve().parents for v in data.values())' "$ROOT/config/projects.json" "$ROOT/repos" || fail "projects registry validation"
 # Self-heal migration: updaters before the logs-ownership fix set
@@ -265,6 +271,8 @@ if [[ $MODE == public ]]; then
     # this gate also applies to upgrades driven by the pre-auth updater.
     metadata=$(curl --fail-with-body -sS --connect-timeout 2 --max-time 5 "https://${AUTHORITY}/.well-known/oauth-protected-resource/mcp" 2>/dev/null) || fail "OAuth protected-resource metadata request (pre-auth Caddy rule may still block per-agent/OAuth auth)"
     grep -q 'authorization_servers' <<<"${metadata:-}" || fail "OAuth protected-resource metadata response"
+    connect_page=$(curl --fail-with-body -sS --connect-timeout 2 --max-time 5 "https://${AUTHORITY}/connect" 2>/dev/null) || fail "public connect page request (/connect must not 404)"
+    grep -q 'Connect an AI to Moory' <<<"${connect_page:-}" || fail "public connect page response"
     case "${MOORY_LEGACY_TOKEN_DISABLED:-}" in
       1|true)
         echo 'Legacy token disabled: authenticated public MCP checks skipped'

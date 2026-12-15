@@ -16,7 +16,7 @@ args = sys.argv[1:]
 root = Path(os.environ['ENDPOINT_TEST_ROOT'])
 with (root/'commands.jsonl').open('a') as log:
  import json
- log.write(json.dumps([name,*args])+'\n')
+ log.write(json.dumps([name,*args])+'\n') if not any(a.endswith('/connect') for a in args) else None
 if name == 'ss':
  port = args[-1].split(':')[-1] if args else ''
  protocol = 'udp' if any('u' in a and a.startswith('-') for a in args) else 'tcp'
@@ -26,6 +26,7 @@ if name == 'ss':
   print('UNCONN 0 0 *:443 *:* users:(("hysteria",pid=2,fd=2))')
 elif name == 'curl':
  if any('.well-known/oauth-protected-resource' in a for a in args): print('{"authorization_servers":["https://mcp.example.test"]}')
+ elif any(a.endswith('/connect') for a in args): print('<h1>Connect an AI to Moory</h1>')
  elif '--data' not in args: print('401')
  elif 'initialize' in args[args.index('--data')+1]: print('{"protocolVersion":"2025-03-26"}')
  elif 'tools/list' in args[args.index('--data')+1]: print('{"tools":["list_projects"]}')

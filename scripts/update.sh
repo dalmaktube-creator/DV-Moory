@@ -456,6 +456,15 @@ for module in "$SOURCE"/src/moory/*.py; do
   [[ $name =~ ^(__init__|[a-z][a-z0-9_]*)\.py$ && ! -L $module ]] || { echo "Unsafe app module: $module" >&2; exit 1; }
   install -o moory -g moory -m 640 "$module" "$ROOT/app/$name"
 done
+# Prove every installed module is byte-identical to the downloaded
+# source and drop stale bytecode, so the restarted service can never
+# run a mix of new server.py with an old sibling module (the /connect
+# 404: new server, pre-connect oauth.py, health still green).
+for module in "$SOURCE"/src/moory/*.py; do
+  cmp -s "$module" "$ROOT/app/$(basename "$module")" \
+    || fail_update "Install failed: installed module $(basename "$module") does not match the downloaded source."
+done
+rm -rf "$ROOT/app/__pycache__"
 install -d -o moory -g moory -m 750 "$ROOT/state"
 install -o root -g root -m 755 "$SOURCE/scripts/moory" /usr/local/bin/moory
 install -o root -g root -m 755 "$SOURCE/scripts/moory-setup" /usr/local/bin/moory-setup
