@@ -4,7 +4,7 @@ root = Path(__file__).resolve().parents[1]
 source = (root / "src/moory/server.py").read_text(encoding="utf-8")
 
 required = [
-    'version="2.0.0"',
+    'version="2.1.0"',
     "branch_write_allowed",
     "writable_branches",
     "CREATE BRANCH",
@@ -152,9 +152,12 @@ fetch = (root / "scripts/fetch.sh").read_text(encoding="utf-8")
 health = (root / "scripts/healthcheck.sh").read_text(encoding="utf-8")
 assert "MOORY_SOURCE_DIR" not in bootstrap
 assert "rm -rf /opt/moory" in bootstrap
-assert "Moory currently supports Ubuntu 24.04 only." in bootstrap
-assert "Moory currently supports Ubuntu 24.04 only." in installer
-assert "Moory requires Python 3.12 or newer" in installer
+for gate in ("ubuntu:22.04|ubuntu:24.04|debian:12|debian:13",):
+    assert gate in bootstrap
+    assert gate in installer
+assert "Moory requires Python 3.10 or newer" in installer
+assert "ensure-caddy.sh" in installer
+assert "dl.cloudsmith.io/public/caddy/stable" in (root / "scripts/ensure-caddy.sh").read_text(encoding="utf-8")
 assert "https://raw.githubusercontent.com/dalmaktube-creator/DV-Moory/main/install.sh" in readme
 assert "Project name is already registered" in menu
 assert 'source "$INSTALL_CONFIG"' in update

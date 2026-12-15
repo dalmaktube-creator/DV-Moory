@@ -392,7 +392,10 @@ def dependency_specifiers(repo: Path) -> tuple[list[str], list[str]]:
     pyproject = repo / "pyproject.toml"
     if pyproject.is_file() and not pyproject.is_symlink():
         try:
-            import tomllib
+            try:
+                import tomllib
+            except ModuleNotFoundError:  # Python 3.10
+                import tomli as tomllib
             data = tomllib.loads(pyproject.read_text(
                 encoding="utf-8", errors="replace"))
         except Exception as error:  # malformed pyproject: warn, not fatal

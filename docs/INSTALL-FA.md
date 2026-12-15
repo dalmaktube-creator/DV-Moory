@@ -1,8 +1,8 @@
-# نصب آسان Moory روی Ubuntu
+# نصب آسان Moory روی Ubuntu و Debian
 
 ## روش پیشنهادی
 
-برای نصب روی یک سرور تازه با Ubuntu 24.04 فقط یک فرمان لازم است:
+برای نصب روی یک سرور تازه با Ubuntu 22.04 یا 24.04 یا Debian 12 یا 13 فقط یک فرمان لازم است:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/dalmaktube-creator/DV-Moory/main/install.sh | sudo bash
