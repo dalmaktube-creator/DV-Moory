@@ -21,6 +21,18 @@ transfer = tb.transfer
 
 
 class IpTtlTests(unittest.TestCase):
+    def test_explicit_ip_global_or_documentation_only(self):
+        # Double-check: checking is_private let CGNAT through
+        # (100.64.0.0/10 is neither private nor global).
+        for good in ("8.8.8.8", "203.0.113.7", "192.0.2.9",
+                     "198.51.100.9", "2001:db8::7", "2606:4700:4700::1111"):
+            self.assertEqual(transfer._explicit_ip(good), good, good)
+        for bad in ("100.64.1.1", "192.168.1.1", "10.0.0.1",
+                    "172.16.0.1", "127.0.0.1", "169.254.1.1",
+                    "198.18.1.1", "240.0.0.1", "255.255.255.255",
+                    "::1", "fe80::1", "fd00::1", "not-an-ip", ""):
+            self.assertEqual(transfer._explicit_ip(bad), "", bad)
+
     def test_bootstrap_command_pins_ip_and_certificate(self):
         cmd = transfer.bootstrap_command(
             "moory.example.org", 443, "tok", "203.0.113.7", "abc123=")

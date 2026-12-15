@@ -378,6 +378,12 @@ _MASK_CACHE_BYTES = 0
 _MASK_CACHE_MIN_CHARS = 4096
 
 
+def _mask_cache_entry_size(masked: str, spans: list[dict[str, int]]) -> int:
+    # Count the span dicts too: a secret-dense file can carry
+    # ~100k spans whose dicts dwarf the masked text itself.
+    return len(masked.encode("utf-8", "surrogatepass")) + 72 * len(spans) + 128
+
+
 def _mask_sensitive_text_cached(text: str) -> tuple[str, list[dict[str, int]]]:
     global _MASK_CACHE_BYTES
     if len(text) < _MASK_CACHE_MIN_CHARS:
@@ -389,17 +395,17 @@ def _mask_sensitive_text_cached(text: str) -> tuple[str, list[dict[str, int]]]:
             _MASK_CACHE.move_to_end(key)
             return hit[0], [dict(span) for span in hit[1]]
     masked, spans = _mask_sensitive_text(text)
-    size = len(masked.encode("utf-8", "surrogatepass"))
+    size = _mask_cache_entry_size(masked, spans)
     if size <= _MASK_CACHE_MAX_BYTES:
         with _MASK_CACHE_LOCK:
             old = _MASK_CACHE.pop(key, None)
             if old is not None:
-                _MASK_CACHE_BYTES -= len(old[0].encode("utf-8", "surrogatepass"))
+                _MASK_CACHE_BYTES -= _mask_cache_entry_size(old[0], old[1])
             _MASK_CACHE[key] = (masked, [dict(span) for span in spans])
             _MASK_CACHE_BYTES += size
             while _MASK_CACHE_BYTES > _MASK_CACHE_MAX_BYTES and len(_MASK_CACHE) > 1:
                 _, evicted = _MASK_CACHE.popitem(last=False)
-                _MASK_CACHE_BYTES -= len(evicted[0].encode("utf-8", "surrogatepass"))
+                _MASK_CACHE_BYTES -= _mask_cache_entry_size(evicted[0], evicted[1])
     return masked, spans
 
 
@@ -1815,8 +1821,16 @@ def _tracked_file_bytes(project: ProjectName, path: str, ref: str, _preverified:
     candidate = candidate.resolve()
     if root not in candidate.parents:
         raise ValueError("Path traversal is blocked")
-    tracked = run_git(project, ["ls-files", "--error-unmatch", "--", path])
-    if not tracked.get("ok") or not candidate.is_file():
+    if isinstance(_preverified, (set, frozenset)):
+        # Batch-verified by _preverify_tracked (search previews):
+        # one ls-files for every candidate instead of one per file.
+        if path not in _preverified:
+            raise ValueError("File is not tracked or does not exist")
+    else:
+        tracked = run_git(project, ["ls-files", "--error-unmatch", "--", path])
+        if not tracked.get("ok"):
+            raise ValueError("File is not tracked or does not exist")
+    if not candidate.is_file():
         raise ValueError("File is not tracked or does not exist")
     if candidate.stat().st_size > 1_000_000:
         raise ValueError("File is too large")
@@ -1936,9 +1950,13 @@ def _masked_search_source(project, path, ref, cache):
         data, _, _ = _tracked_file_bytes(project, path, ref, _preverified=cache.get("__preverified__"))
         text, spans = _mask_sensitive_text_cached(data.decode("utf-8"))
         value = (text.splitlines(), hashlib.sha256(data).hexdigest(), bool(spans))
-        # Bound per-call retained source text, even for searches spanning many files.
-        if len(cache) >= 4:
-            cache.pop(next(iter(cache)))
+        # Bound per-call retained source text (4 files), even for
+        # searches spanning many files. Never evict the batch
+        # preverification entry: losing it silently restored the
+        # per-file git calls after the third previewed file.
+        file_keys = [k for k in cache if k != "__preverified__"]
+        while len(file_keys) >= 4:
+            cache.pop(file_keys.pop(0))
         cache[key] = value
     return cache[key]
 
@@ -3881,11 +3899,14 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
     """
     with _SYMBOL_BUILD_LOCKS_GUARD:
         lock = _SYMBOL_BUILD_LOCKS.setdefault(project, threading.Lock())
-    deadline = time.monotonic() + _SYMBOL_DEADLINE_SECONDS
     if not lock.acquire(timeout=_SYMBOL_DEADLINE_SECONDS):
         return {"error": "Symbol indexing already running for this project; retry",
                 "error_code": "symbol_busy", "retryable": True}
     try:
+        # The build deadline starts after the wait: a waiter that
+        # queued behind a near-deadline build must still get to use
+        # the finished index cache instead of timing out on entry.
+        deadline = time.monotonic() + _SYMBOL_DEADLINE_SECONDS
         return _get_symbol_index_inner(project, ref, deadline)
     finally:
         lock.release()
