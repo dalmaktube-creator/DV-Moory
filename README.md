@@ -82,7 +82,9 @@ Most operator guides are in Persian; the code, menu and this README are in Engli
 | [docs/ARCHITECTURE-FA.md](docs/ARCHITECTURE-FA.md) | Architecture |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
-An optional, experimental **Moory Desktop** (isolated VM worker behind a relay) is documented separately in [docs/laptop-lab/README-FA.md](docs/laptop-lab/README-FA.md); it is off by default and not required for normal use.
+An optional, experimental **Moory Desktop** (isolated VM worker behind a relay) is documented separately in [docs/laptop-lab/README-FA.md](docs/laptop-lab/README-FA.md); it is off by default and not required for normal use. Its token and worker key are generated separately from main Moory and grant no access to main Moory, its repositories or its GitHub credentials. The current preview is single-user/single-worker: do not share its token expecting per-person isolation.
+
+**Moory Desktop roadmap (not supported yet):** a Linux worker for Ubuntu Desktop — phase 1, files/tests/commands inside an explicitly shared workspace; phase 2, screen viewing and click/type only with the user's per-session permission (Wayland portal or X11). Before any multi-user use, each person must get a separate identity/token bound to only their own worker and queue, revocable independently, with no cross-user and no main-Moory access.
 
 ## Limits, honestly
 
