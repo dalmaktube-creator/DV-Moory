@@ -31,7 +31,14 @@ mq_init_log() {
     install -d -o root -g root -m 700 "$dir" 2>/dev/null \
       || dir=$(mktemp -d)
     MQ_LOG="$dir/$1-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
-    : >>"$MQ_LOG" && chmod 600 "$MQ_LOG"
+    if ! { : >>"$MQ_LOG"; } 2>/dev/null; then
+      # Log dir exists but is not writable by us (e.g. root-owned 700
+      # while a test runs unprivileged): fall back instead of dying.
+      dir=$(mktemp -d)
+      MQ_LOG="$dir/$1-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+      : >>"$MQ_LOG"
+    fi
+    chmod 600 "$MQ_LOG"
     local n=0 total=0 f size
     while IFS= read -r f; do
       [[ -n $f ]] || continue
