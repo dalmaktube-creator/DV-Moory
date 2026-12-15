@@ -32,6 +32,14 @@ class IpTtlTests(unittest.TestCase):
                     "198.18.1.1", "240.0.0.1", "255.255.255.255",
                     "::1", "fe80::1", "fd00::1", "not-an-ip", ""):
             self.assertEqual(transfer._explicit_ip(bad), "", bad)
+        # is_global alone accepts these non-unicast / embedded
+        # non-global forms; none can be a reachable endpoint.
+        for bad in ("224.0.0.1", "239.255.255.250", "ff02::1",
+                    "::ffff:100.64.1.1", "::ffff:192.168.1.1",
+                    "64:ff9b::192.168.1.1", "64:ff9b::100.64.1.1",
+                    "2606:4700:4700::1111%eth0"):
+            self.assertEqual(transfer._explicit_ip(bad), "", bad)
+            self.assertEqual(transfer._global_ip(bad), "", bad)
 
     def test_bootstrap_command_pins_ip_and_certificate(self):
         cmd = transfer.bootstrap_command(

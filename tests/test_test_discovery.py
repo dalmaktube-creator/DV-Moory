@@ -23,15 +23,21 @@ OUTSIDE_TESTS = {"desktop-worker/tests/test_signed_exec.py"}
 
 def contributes_tests(path: Path) -> bool:
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
+    # Top-level only: a TestCase nested in a function or under
+    # `if False:` is never collected by discover.
+    for node in tree.body:
         if isinstance(node, ast.ClassDef):
             bases = [ast.unparse(b) for b in node.bases]
-            if any("TestCase" in b for b in bases):
-                if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            if any(b == "TestCase" or b.endswith(".TestCase")
+                   for b in bases):
+                if any(isinstance(n, ast.FunctionDef)
                        and n.name.startswith("test_")
                        for n in node.body):
                     return True
-    return path.name in SCRIPT_STYLE
+    # Script-style files must still contain top-level asserts;
+    # emptying one must fail the guard, not pass by basename.
+    return path.name in SCRIPT_STYLE and any(
+        isinstance(n, ast.Assert) for n in tree.body)
 
 
 class TestDiscoveryTests(unittest.TestCase):
@@ -70,6 +76,19 @@ class TestDiscoveryTests(unittest.TestCase):
                 "class T(unittest.TestCase):\n"
                 "    def test_x(self):\n        pass\n")
             self.assertTrue(contributes_tests(real))
+            for name, body in (
+                ("test_runtime_security.py", "# emptied\n"),
+                ("test_nested_probe.py",
+                 "import unittest\ndef make():\n"
+                 "    class T(unittest.TestCase):\n"
+                 "        def test_x(self): pass\n"),
+                ("test_async_probe.py",
+                 "import unittest\nclass T(unittest.TestCase):\n"
+                 "    async def test_x(self): pass\n"),
+            ):
+                probe = Path(tmp) / name
+                probe.write_text(body)
+                self.assertFalse(contributes_tests(probe), name)
 
     def test_no_unlisted_test_files_outside_tests_dir(self):
         found = set()

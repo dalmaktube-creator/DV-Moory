@@ -832,13 +832,29 @@ TTL_RECOMMENDED = 60
 TTL_MAX_OK = 300
 
 
+def _is_global_unicast(ip) -> bool:
+    """is_global alone accepts multicast, scoped, and embedded
+    non-global forms (IPv4-mapped CGNAT, NAT64-embedded private),
+    none of which can ever be a reachable unicast endpoint."""
+    import ipaddress
+    if ip.is_multicast or getattr(ip, "scope_id", None):
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        return mapped.is_global and not mapped.is_multicast
+    if ip in ipaddress.ip_network("64:ff9b::/96"):
+        embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        return embedded.is_global and not embedded.is_multicast
+    return ip.is_global
+
+
 def _global_ip(value: str) -> str:
     import ipaddress
     try:
         ip = ipaddress.ip_address((value or "").strip())
     except ValueError:
         return ""
-    return str(ip) if ip.is_global else ""
+    return str(ip) if _is_global_unicast(ip) else ""
 
 
 def _explicit_ip(value: str) -> str:
@@ -858,7 +874,9 @@ def _explicit_ip(value: str) -> str:
         ip = ipaddress.ip_address((value or "").strip())
     except ValueError:
         return ""
-    if ip.is_global:
+    if getattr(ip, "scope_id", None) or ip.is_multicast:
+        return ""
+    if _is_global_unicast(ip):
         return str(ip)
     nets = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
             "2001:db8::/32")
@@ -1957,7 +1975,8 @@ def _client_ip(headers, peer: str) -> str:
         ip = ipaddress.ip_address(candidate)
     except ValueError:
         raise TransferError("could not determine the new server's IP")
-    if not (ip.is_global or ip.is_loopback):
+    if getattr(ip, "scope_id", None) or ip.is_multicast or not (
+            _is_global_unicast(ip) or ip.is_loopback):
         raise TransferError("new server IP is not a public address; "
                             "external port check is not possible")
     return str(ip)

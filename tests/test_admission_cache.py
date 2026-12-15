@@ -77,8 +77,12 @@ class AdmissionCacheTests(unittest.TestCase):
             lock.release()
 
     def test_global_gate_sheds_and_releases_on_error(self):
+        # Cap fits TasksMax=64 arithmetic (thread+git+2 readers
+        # per git tool); log tools are heavy like other pile-ups.
+        self.assertIn("inspect_ci_failure", self.m.HEAVY_TOOLS)
+        self.assertIn("github_get_actions_log", self.m.HEAVY_TOOLS)
         acquired = [self.m._GLOBAL_GATE.acquire(blocking=False)
-                    for _ in range(16)]
+                    for _ in range(12)]
         self.assertTrue(all(acquired))
         try:
             result = asyncio.run(self.m.mcp.call_tool(
@@ -103,7 +107,9 @@ class AdmissionCacheTests(unittest.TestCase):
         self.assertEqual(len(spans), 200)
         self.assertGreater(
             self.m._mask_cache_entry_size(masked, spans),
-            len(masked.encode()) + 10_000)
+            # Real span cost ~248 bytes; accounting must not
+            # undercount it or the 8MB cap holds ~23MB.
+            len(masked.encode()) + 200 * 200)
         self.assertLessEqual(self.m._MASK_CACHE_BYTES,
                              self.m._MASK_CACHE_MAX_BYTES)
         errors = []
@@ -214,6 +220,16 @@ class AdmissionCacheTests(unittest.TestCase):
         self.assertIn("README.md", verified)
         self.assertNotIn("no-such-file.md", verified)
         self.assertNotIn(".env", verified)
+        # A pathspec-magic filename must not poison the batch.
+        (repo / ":(badmagic)x.txt").write_text("needle = 3\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."],
+                       check=True)
+        verified = self.m._preverify_tracked(
+            "dv-moory", ["README.md", ":(badmagic)x.txt"], "")
+        self.assertIn("README.md", verified)
+        self.assertIn(":(badmagic)x.txt", verified)
+        found = self.m.search_tracked_code("dv-moory", "needle")
+        self.assertEqual(found["unavailable_matches"], 0)
 
 
 if __name__ == "__main__":
