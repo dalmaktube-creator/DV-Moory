@@ -46,9 +46,13 @@ if [[ $PORT != "$CURRENT_PORT" ]] && ss -lnt 2>/dev/null | awk '{print $4}' | gr
 fi
 
 if ! command -v caddy >/dev/null; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  NEEDRESTART_MODE=l apt-get install --no-upgrade -y caddy
+  if [[ -x /usr/local/lib/moory/ensure-caddy.sh ]]; then
+    /usr/local/lib/moory/ensure-caddy.sh
+  else
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    NEEDRESTART_MODE=l apt-get install --no-upgrade -y caddy
+  fi
 fi
 
 BACKUP_DIR=$(mktemp -d /root/moory-endpoint-backup.XXXXXX)

@@ -1390,11 +1390,13 @@ def main(argv):
         osr = parse_os_release(open("/etc/os-release").read())
     except OSError:
         osr = {}
-    if osr.get("ID") == "ubuntu" and osr.get("VERSION_ID") == "24.04":
-        ok("Ubuntu 24.04")
+    supported = {("ubuntu", "22.04"), ("ubuntu", "24.04"),
+                 ("debian", "12"), ("debian", "13")}
+    if (osr.get("ID"), osr.get("VERSION_ID")) in supported:
+        ok(osr.get("PRETTY_NAME", "supported operating system"))
     else:
-        bad("only Ubuntu 24.04 is supported; this server is "
-            f"{osr.get('PRETTY_NAME', 'unknown')}")
+        bad("only Ubuntu 22.04/24.04 and Debian 12/13 are supported; "
+            f"this server is {osr.get('PRETTY_NAME', 'unknown')}")
     if platform.machine() in ("x86_64", "aarch64"):
         ok(f"CPU architecture supported ({platform.machine()})")
     else:
@@ -1451,8 +1453,10 @@ def main(argv):
         ok("current Moory server is reachable")
     else:
         bad(f"cannot reach current Moory server ({err}); fix internet/DNS")
+    archive = ("https://deb.debian.org/" if osr.get("ID") == "debian"
+               else "https://archive.ubuntu.com/")
     for label, url in (("GitHub", "https://github.com/"),
-                       ("Ubuntu archive", "https://archive.ubuntu.com/")):
+                       ("OS package archive", archive)):
         good, dh, err = https_reachable(url)
         date_header = date_header or dh
         if good:

@@ -2,9 +2,12 @@
 set -Eeuo pipefail
 
 [[ ${EUID} -eq 0 ]] || { echo "Run: sudo ./scripts/install.sh" >&2; exit 1; }
-[[ -r /etc/os-release ]] || { echo "Ubuntu version could not be detected." >&2; exit 1; }
+[[ -r /etc/os-release ]] || { echo "Operating system version could not be detected." >&2; exit 1; }
 . /etc/os-release
-[[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || { echo "Moory currently supports Ubuntu 24.04 only." >&2; exit 1; }
+case "${ID:-}:${VERSION_ID:-}" in
+  ubuntu:22.04|ubuntu:24.04|debian:12|debian:13) ;;
+  *) echo "Moory supports Ubuntu 22.04, Ubuntu 24.04, Debian 12 and Debian 13; this server is ${PRETTY_NAME:-unknown}." >&2; exit 1 ;;
+esac
 
 SOURCE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 INSTALL_CONFIG=/etc/moory/install.env
@@ -456,14 +459,14 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 install_packages() {
-  apt-get update && NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl caddy age iproute2
-  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1
+  apt-get update && NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl age iproute2 && "$SOURCE_DIR/scripts/ensure-caddy.sh"
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 && command -v caddy >/dev/null 2>&1
 }
 mq_run Install 0 4 "installing system packages" install_packages
 python3 - <<'PY'
 import sys
-if sys.version_info < (3, 12):
-    raise SystemExit("Moory requires Python 3.12 or newer")
+if sys.version_info < (3, 10):
+    raise SystemExit("Moory requires Python 3.10 or newer")
 PY
 # No finish_line here: the next mq_run reuses this same bar line,
 # so the terminal shows one evolving Install bar, not duplicates.
@@ -570,6 +573,7 @@ for operator_file in "$ROOT/config/projects.json" \
 done
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/moory-setup" /usr/local/bin/moory-setup
 install -o root -g root -m 755 "$SOURCE_DIR/scripts/configure-caddy.sh" /usr/local/bin/moory-configure-caddy
+install -o root -g root -m 755 "$SOURCE_DIR/scripts/ensure-caddy.sh" /usr/local/lib/moory/ensure-caddy.sh
 sed "s|@MOORY_ROOT@|$ROOT|g" "$SOURCE_DIR/systemd/moory.service" > /etc/systemd/system/moory.service
 chmod 644 /etc/systemd/system/moory.service
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.service" /etc/systemd/system/moory-fetch.service

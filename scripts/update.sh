@@ -469,6 +469,7 @@ install -d -o moory -g moory -m 750 "$ROOT/state"
 install -o root -g root -m 755 "$SOURCE/scripts/moory" /usr/local/bin/moory
 install -o root -g root -m 755 "$SOURCE/scripts/moory-setup" /usr/local/bin/moory-setup
 install -o root -g root -m 755 "$SOURCE/scripts/configure-caddy.sh" /usr/local/bin/moory-configure-caddy
+install -o root -g root -m 755 "$SOURCE/scripts/ensure-caddy.sh" /usr/local/lib/moory/ensure-caddy.sh
 install -o root -g root -m 755 "$SOURCE/scripts/update.sh" /usr/local/lib/moory/update.sh
 install -o root -g root -m 755 "$SOURCE/scripts/update-log.py" /usr/local/lib/moory/update-log.py
 install -o root -g root -m 755 "$SOURCE/scripts/import-quick-repos.py" /usr/local/lib/moory/import-quick-repos.py

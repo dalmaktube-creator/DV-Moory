@@ -17,7 +17,10 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 (Ubuntu 22.04)
+    import tomli as tomllib
 import threading
 import time
 import urllib.error
@@ -566,7 +569,7 @@ CI_BATCHING_GUIDANCE = (
 
 mcp = CompactMCPServer(
     name="Moory",
-    version="2.0.0",
+    version="2.1.0",
     description="Deterministic self-hosted MCP worker for bounded context, guarded changes, CI inspection, and curated GitHub operations.",
     instructions=(
         "Moory executes deterministic work; the connected agent reasons and decides. Start context work with "
@@ -600,7 +603,7 @@ mcp = CompactMCPServer(
 
 GH_API_BASE = "https://api.github.com"
 GH_API_VERSION = "2022-11-28"
-GH_USER_AGENT = "Moory/2.0.0"
+GH_USER_AGENT = "Moory/2.1.0"
 MAX_GH_JSON_BYTES = 5_000_000
 MAX_GH_LOG_ZIP_BYTES = 20_000_000
 MAX_GH_LOG_TEXT_BYTES = 25_000_000

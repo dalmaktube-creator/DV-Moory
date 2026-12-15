@@ -3,9 +3,12 @@ set -Eeuo pipefail
 REPO_URL=https://github.com/dalmaktube-creator/DV-Moory.git
 INSTALL_DIR=/opt/moory
 [[ ${EUID} -eq 0 ]] || { echo "Run this installer with sudo." >&2; exit 1; }
-[[ -r /etc/os-release ]] || { echo "Ubuntu version could not be detected." >&2; exit 1; }
+[[ -r /etc/os-release ]] || { echo "Operating system version could not be detected." >&2; exit 1; }
 . /etc/os-release
-[[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || { echo "Moory currently supports Ubuntu 24.04 only." >&2; exit 1; }
+case "${ID:-}:${VERSION_ID:-}" in
+  ubuntu:22.04|ubuntu:24.04|debian:12|debian:13) ;;
+  *) echo "Moory supports Ubuntu 22.04, Ubuntu 24.04, Debian 12 and Debian 13; this server is ${PRETTY_NAME:-unknown}." >&2; exit 1 ;;
+esac
 
 die() { echo "$*" >&2; exit 1; }
 # --- Quiet progress output (same Minimal Line style as update) -------
