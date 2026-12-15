@@ -1,4 +1,4 @@
-# Isolated Laptop Lab — design baseline (not production-ready)
+# Moory Desktop — design baseline (not production-ready)
 
 ## Goal and boundaries
 Allow Notion to submit development and test jobs to an explicitly provisioned isolated guest on a Windows laptop through a relay. The existing Moory installation, GitHub credentials, host filesystem and original project remain outside the job environment. No implementation is authorized to expose a general host shell.

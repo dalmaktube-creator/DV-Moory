@@ -44,7 +44,7 @@ class MenuUITests(unittest.TestCase):
                   13:'Execution status', 14:'Recent test jobs',
                   15:'GitHub authentication', 16:'Connection info',
                   17:'Rotate Bearer token', 18:'Domain, port & HTTPS',
-                  19:'Install isolated lab', 20:'Enable lab HTTPS',
+                  19:'Install Moory Desktop', 20:'Enable Desktop HTTPS',
                   21:'Full uninstall', 0:'Exit'}
         for width in (80, 40):
             with self.subTest(width=width):
@@ -58,7 +58,7 @@ class MenuUITests(unittest.TestCase):
                     self.assertRegex(result,
                                      rf'(?<!\d){number}\s+{re.escape(label)}')
                 for heading in ('SYSTEM', 'REPOSITORIES', 'TEST EXECUTION',
-                                'CONNECTION & SECURITY', 'LAPTOP LAB'):
+                                'CONNECTION & SECURITY', 'MOORY DESKTOP'):
                     self.assertIn(heading, result)
                 # Model D: vertical boxed sections.
                 self.assertGreaterEqual(result.count('╭'), 5)

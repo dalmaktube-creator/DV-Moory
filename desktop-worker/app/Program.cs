@@ -44,10 +44,10 @@ internal sealed class InstallForm:Form {
     bool installed;
     readonly Button install=Theme.Button("نصب برنامه",Theme.Accent); readonly Button browse=Theme.Button("انتخاب پوشه",Theme.Blue);
     public InstallForm(){
-        Text="نصب Moory Lab Worker"; Theme.Apply(this); ClientSize=new Size(730,420); MinimumSize=new Size(700,420);
+        Text="نصب Moory Desktop Worker"; Theme.Apply(this); ClientSize=new Size(730,420); MinimumSize=new Size(700,420);
         folder.Text=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","MooryLabWorker");
         var flow=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,Padding=new Padding(28),AutoScroll=true}; Controls.Add(flow);
-        flow.Controls.Add(Theme.Label("Moory Lab Worker",Theme.Title)); flow.Controls.Add(Theme.Label("نصب مستقل • ویندوز داخل ماشین مجازی",Theme.Body,Theme.Accent));
+        flow.Controls.Add(Theme.Label("Moory Desktop Worker",Theme.Title)); flow.Controls.Add(Theme.Label("نصب مستقل • ویندوز داخل ماشین مجازی",Theme.Body,Theme.Accent));
         message.MaximumSize=new Size(620,0);flow.Controls.Add(message); flow.Controls.Add(Theme.Label("مسیر نصب",Theme.Bold));
         var pathRow=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false};pathRow.Controls.Add(folder);pathRow.Controls.Add(browse);flow.Controls.Add(pathRow);
         flow.Controls.Add(confirm);flow.Controls.Add(Theme.Label("فایل‌های کاری و تنظیمات شخصی حذف یا جایگزین نمی‌شوند.",Theme.Small,Theme.Dim));flow.Controls.Add(install);
@@ -80,7 +80,7 @@ internal static class SelfTest {
             var guiInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};guiInfo.Environment.Remove("MOORY_CI_SELFTEST");if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1")guiInfo.ArgumentList.Add("--ci-capture");using var gui=Process.Start(guiInfo)??throw new InvalidOperationException();
             if(gui.WaitForExit(4000))throw new InvalidOperationException("Worker window exited during startup");gui.Kill(true);gui.WaitForExit(10000);return 0;
         }catch{return 1;}
-        finally{try{if(shortcut)File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),"Moory Lab Worker.lnk"));}catch{}try{if(Directory.Exists(root))Directory.Delete(root,true);}catch{}}
+        finally{try{if(shortcut)File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),"Moory Desktop Worker.lnk"));}catch{}try{if(Directory.Exists(root))Directory.Delete(root,true);}catch{}}
     }
 }
 internal static class Setup {
@@ -102,10 +102,10 @@ internal static class Setup {
         }catch{if(Directory.Exists(stage))Directory.Delete(stage,true);throw;}
         try{
             string desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);Directory.CreateDirectory(desktop);
-            string link=Path.Combine(desktop,"Moory Lab Worker.lnk");
+            string link=Path.Combine(desktop,"Moory Desktop Worker.lnk");
             if(File.Exists(link))return false; // never overwrite an existing shortcut
             var shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
-            dynamic d=shell;dynamic shortcut=d.CreateShortcut(link);shortcut.TargetPath=Path.Combine(dest,"MooryLabWorker.exe");shortcut.WorkingDirectory=dest;shortcut.Description="Moory Lab Worker";shortcut.IconLocation=Path.Combine(dest,"MooryLabWorker.exe");shortcut.Save();
+            dynamic d=shell;dynamic shortcut=d.CreateShortcut(link);shortcut.TargetPath=Path.Combine(dest,"MooryLabWorker.exe");shortcut.WorkingDirectory=dest;shortcut.Description="Moory Desktop Worker";shortcut.IconLocation=Path.Combine(dest,"MooryLabWorker.exe");shortcut.Save();
             Marshal.FinalReleaseComObject(shortcut);Marshal.FinalReleaseComObject(shell);return true;
         }catch{return false;}
     }
@@ -124,11 +124,11 @@ internal sealed class WorkerForm:Form {
     readonly string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MooryLabWorker");
     Process? agent; bool closing, allowSignedExec, contactFresh, mcpFresh; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(){
-        Text="Moory Lab Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
+        Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
         Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Padding=new Padding(18),BackColor=Theme.Bg};
         layout.RowStyles.Add(new(SizeType.Absolute,80));layout.RowStyles.Add(new(SizeType.Absolute,295));layout.RowStyles.Add(new(SizeType.Absolute,150));layout.RowStyles.Add(new(SizeType.Percent,100));layout.RowStyles.Add(new(SizeType.Absolute,38));Controls.Add(layout);
-        var head=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};head.Controls.Add(Theme.Label("Moory Lab Worker",Theme.Title));head.Controls.Add(Theme.Label("نسخهٔ توسعه • وضعیت، فعالیت و دسترسی امضاشدهٔ اختصاصی VM",Theme.Small,Theme.Dim));layout.Controls.Add(head,0,0);
+        var head=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};head.Controls.Add(Theme.Label("Moory Desktop Worker",Theme.Title));head.Controls.Add(Theme.Label("نسخهٔ توسعه • وضعیت، فعالیت و دسترسی امضاشدهٔ اختصاصی VM",Theme.Small,Theme.Dim));layout.Controls.Add(head,0,0);
         var box=Theme.Panel();box.Dock=DockStyle.Fill;var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=6};form.ColumnStyles.Add(new(SizeType.Absolute,155));form.ColumnStyles.Add(new(SizeType.Percent,100));form.ColumnStyles.Add(new(SizeType.Absolute,110));
         for(int i=0;i<4;i++)form.RowStyles.Add(new(SizeType.Absolute,39));form.RowStyles.Add(new(SizeType.Absolute,33));form.RowStyles.Add(new(SizeType.Percent,100));
         AddField(form,"آدرس HTTPS موری",origin,0);AddField(form,"کلید Worker",key,1);AddField(form,"پوشهٔ کار داخل VM",workspace,2);choose.Dock=DockStyle.Fill;choose.Padding=new Padding(0);choose.Margin=new Padding(3);form.Controls.Add(choose,2,2);var adapterLabel=Theme.Label("آداپتور شبکه",Theme.Small,Theme.Dim);adapterLabel.Anchor=AnchorStyles.Right;form.Controls.Add(adapterLabel,0,3);form.Controls.Add(adapter,1,3);form.SetColumnSpan(adapter,2);

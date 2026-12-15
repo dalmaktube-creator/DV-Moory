@@ -82,7 +82,7 @@ Most operator guides are in Persian; the code, menu and this README are in Engli
 | [docs/ARCHITECTURE-FA.md](docs/ARCHITECTURE-FA.md) | Architecture |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
-An optional, experimental laptop lab (isolated VM worker behind a relay) is documented separately in [docs/laptop-lab/README-FA.md](docs/laptop-lab/README-FA.md); it is off by default and not required for normal use.
+An optional, experimental **Moory Desktop** (isolated VM worker behind a relay) is documented separately in [docs/laptop-lab/README-FA.md](docs/laptop-lab/README-FA.md); it is off by default and not required for normal use.
 
 ## Limits, honestly
 

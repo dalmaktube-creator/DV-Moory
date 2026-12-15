@@ -296,26 +296,26 @@ show_connection_details() {
   printf "\n${C_BOLD}  CONNECTION DETAILS${C_RESET}\n\n"
   if [[ -n $DOMAIN ]]; then info "MCP URL: https://${AUTHORITY}/mcp"; else warn "Public domain is not configured"; fi
   if [[ -r /etc/moory/caddy.env ]]; then
-    info "The original Moory token is separate from the lab token."
+    info "The original Moory token is separate from the Moory Desktop token."
     if confirm "Reveal the Moory token locally?"; then sed -n 's/^MOORY_TOKEN=//p' /etc/moory/caddy.env; fi
   else
     warn "Moory token is not available."
   fi
-  printf "\n${C_BOLD}  LAPTOP LAB / NOTION CONNECTION${C_RESET}\n\n"
+  printf "\n${C_BOLD}  MOORY DESKTOP / NOTION CONNECTION${C_RESET}\n\n"
   local unit=/etc/systemd/system/moory-lab-mcp.service token=/etc/moory-lab/api.token lab_domain=''
   if [[ -r $unit && -r $token ]]; then
     lab_domain=$(sed -n 's/^ExecStart=.* --public-domain //p' "$unit")
     if [[ $lab_domain =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $lab_domain == *.* && $lab_domain != *..* ]]; then
-      info "Lab MCP URL: https://${lab_domain}/mcp"
+      info "Moory Desktop MCP URL: https://${lab_domain}/mcp"
     else
-      warn "Lab domain unavailable; check the lab service configuration."
+      warn "Moory Desktop domain unavailable; check the Moory Desktop service configuration."
     fi
-    info "Use this separate Bearer token only in the private lab connection form."
-    if confirm "Reveal the lab token locally?"; then cat -- "$token"; fi
+    info "Use this separate Bearer token only in the private Moory Desktop connection form."
+    if confirm "Reveal the Moory Desktop token locally?"; then cat -- "$token"; fi
   else
-    warn "Laptop lab is not installed or its connection details are unavailable."
+    warn "Moory Desktop is not installed or its connection details are unavailable."
   fi
-  printf "\n${C_BOLD}  LAPTOP LAB / VM WORKER KEY${C_RESET}\n\n"
+  printf "\n${C_BOLD}  MOORY DESKTOP / VM WORKER KEY${C_RESET}\n\n"
   local worker_key=/etc/moory-lab/worker.key
   if [[ ! -r $worker_key ]]; then
     warn "VM worker key is not available."
@@ -733,9 +733,9 @@ render_menu() {
   menu_box_item 17 'Rotate Bearer token'
   menu_box_item 18 'Domain, port & HTTPS'
   menu_box_bottom
-  menu_box_top 'LAPTOP LAB'
-  menu_box_item 19 'Install isolated lab'
-  menu_box_item 20 'Enable lab HTTPS'
+  menu_box_top 'MOORY DESKTOP'
+  menu_box_item 19 'Install Moory Desktop'
+  menu_box_item 20 'Enable Desktop HTTPS'
   menu_box_item 21 'Full uninstall' "$C_RED"
   menu_box_item 0 'Exit'
   menu_box_bottom
@@ -782,8 +782,8 @@ main_menu() {
       15) /usr/local/bin/moory-setup; pause;;
       16) connection_menu;; 17) rotate_token; pause;;
       18) configure_endpoint; pause;;
-      19) domain=$(ask "Lab domain (separate from Moory)"); /opt/moory/scripts/install-lab.sh "$domain"; pause;;
-      20) domain=$(ask "Lab domain"); /opt/moory/scripts/configure-lab-caddy.sh "$domain"; pause;;
+      19) domain=$(ask "Moory Desktop domain (separate from Moory)"); /opt/moory/scripts/install-lab.sh "$domain"; pause;;
+      20) domain=$(ask "Moory Desktop domain"); /opt/moory/scripts/configure-lab-caddy.sh "$domain"; pause;;
       21) /usr/local/lib/moory/uninstall.sh; exit 0;;
       0) clear 2>/dev/null || true; exit 0;; *) warn "Invalid option"; sleep 1;;
     esac
