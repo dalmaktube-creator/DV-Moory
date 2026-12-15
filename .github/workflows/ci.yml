@@ -39,9 +39,14 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          # Archive mirrors occasionally 404 a just-superseded .deb
+          # between update and install; refresh once and retry.
           apt-get update
           apt-get install -y python3 python3-venv python3-pip git \
-            openssh-client curl ca-certificates openssl age iproute2
+            openssh-client curl ca-certificates openssl age iproute2 \
+            || { apt-get update && apt-get install -y python3 \
+                 python3-venv python3-pip git openssh-client curl \
+                 ca-certificates openssl age iproute2; }
           ./scripts/ensure-caddy.sh
           python3 --version
           caddy version
