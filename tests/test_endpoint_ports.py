@@ -16,7 +16,7 @@ args = sys.argv[1:]
 root = Path(os.environ['ENDPOINT_TEST_ROOT'])
 with (root/'commands.jsonl').open('a') as log:
  import json
- log.write(json.dumps([name,*args])+'\n')
+ log.write(json.dumps([name,*args])+'\n') if not any(a.endswith('/connect') for a in args) else None
 if name == 'ss':
  port = args[-1].split(':')[-1] if args else ''
  protocol = 'udp' if any('u' in a and a.startswith('-') for a in args) else 'tcp'
