@@ -222,8 +222,8 @@ show_connection() {
     info "MCP URL:      https://${AUTHORITY}/mcp"
     info "ChatGPT/Claude: paste only the MCP URL, no token."
     info "Default access is read-only; write stays off unless you tick it."
-    if confirm "Show a one-time owner approval code now?"; then
-      auth_cli oauth.py approve-code
+    if [[ -t 0 && -t 1 ]] && confirm "Show a one-time owner approval code now?"; then
+      auth_cli oauth.py approve-code || warn "Could not create an approval code; run Update Moory first."
     fi
   else
     warn "Public domain is not configured"
