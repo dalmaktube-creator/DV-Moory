@@ -274,7 +274,10 @@ SECRET_PATTERN = (
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|pypi-[A-Za-z0-9_-]{40,}"
     r"|npm_[A-Za-z0-9]{36,}"
-    r"|[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@/]+@"
+    # Bounded lengths: the unbounded form backtracks
+    # catastrophically on long words/URLs without credentials
+    # when masking whole files.
+    r"|[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{1,64}:[^\s@/]{1,128}@"
     r"|authorization\s*:\s*bearer\s+[A-Za-z0-9._-]{12,}"
     # Moory's own credentials: per-agent tokens (identity.py),
     # OAuth access/refresh tokens (oauth.py) and JWTs. Without
@@ -296,7 +299,7 @@ GIT_SECRET_PATTERN = (
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|pypi-[A-Za-z0-9_-]{40,}"
     r"|npm_[A-Za-z0-9]{36,}"
-    r"|[a-z][a-z0-9+.-]*://[^[:space:]/@]+:[^[:space:]@/]+@"
+    r"|[a-z][a-z0-9+.-]{0,31}://[^[:space:]/@]{1,64}:[^[:space:]@/]{1,128}@"
     r"|[Aa]uthorization[[:space:]]*:[[:space:]]*[Bb]earer[[:space:]]+[A-Za-z0-9._-]{12,}"
     r"|moory_(oauth_|refresh_)?[a-z0-9]{8}_[A-Za-z0-9_-]{32,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"

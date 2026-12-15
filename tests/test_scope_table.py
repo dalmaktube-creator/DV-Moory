@@ -148,6 +148,17 @@ class ScopeTableTests(unittest.TestCase):
             masked, _spans = self.m._mask_sensitive_text(
                 f"value {sample} end")
             self.assertNotIn(sample[-8:], masked, sample[:8])
+        # Masking long credential-free text must stay fast: the
+        # unbounded URL pattern backtracked catastrophically and
+        # hung the whole CI suite.
+        import time
+        text = ("a" * 100_000
+                + "https://example.com/some/path?query=1 " * 5000)
+        started = time.monotonic()
+        masked, spans = self.m._mask_sensitive_text(text)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(masked, text)
+        self.assertEqual(spans, [])
 
     def test_titles_commit_message_and_patch_added_lines(self):
         token = "moory_" + "a1b2c3d4_" + "x" * 43
