@@ -1,9 +1,10 @@
 """Small OAuth 2.1 authorization server inside Moory (auth phase B).
 
-Single owner, passkey login, CIMD + DCR client registration with strict
+Single owner, simple owner approval (short one-time code from the Moory
+menu, passkey optional), CIMD + DCR client registration with strict
 allowlists, PKCE S256, resource/audience binding, opaque hashed access
-tokens and rotating refresh tokens with reuse detection. ChatGPT gets
-read-only by default; write requires explicit owner consent.
+tokens and rotating refresh tokens with reuse detection. Every client
+gets read-only by default; write requires explicit owner consent.
 """
 from __future__ import annotations
 
@@ -46,6 +47,8 @@ ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 86400
 CODE_TTL = 300
 SESSION_TTL = 3600
+OWNER_CODE_TTL = 600
+OWNER_CODE_MAX_ATTEMPTS = 5
 
 
 def _now() -> datetime:
@@ -371,6 +374,12 @@ class OAuthHandler:
         if path == "/oauth/authorize" and method == "POST":
             await self._authorize_submit(scope, receive, send)
             return True
+        if path == "/connect" and method == "GET":
+            await self._connect_page(send)
+            return True
+        if path == "/oauth/owner-code/verify" and method == "POST":
+            await self._owner_code_verify(scope, receive, send)
+            return True
         if path == "/oauth/token" and method == "POST":
             await self._token(scope, receive, send)
             return True
@@ -568,26 +577,38 @@ class OAuthHandler:
             await self._html(send, 400, f"<h1>Moory OAuth</h1><p>{html.escape(error)}</p>")
             return
         client = valid["client"]
-        is_chatgpt = "chatgpt.com" in str(client["client_id"])
         hidden = "".join(
             f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
             for k, v in params.items())
-        write_checked = "" if is_chatgpt else (
-            "checked" if "moory:write" in valid["scopes"] else "")
         page = f"""<!doctype html><html><head><meta charset=utf-8>
 <title>Moory — authorize</title></head><body>
 <h1>Authorize {html.escape(client['client_name'])}</h1>
 <p>This client asks to connect to your Moory server.</p>
-<div id=login><button id=passkey type=button>Sign in with passkey</button>
+<div id=login>
+<p>Owner approval: in the Moory menu choose <b>16 Connect an AI</b>,
+then type the short code here. It works once and expires in 10 minutes.</p>
+<input id=ownercode inputmode=numeric autocomplete=one-time-code
+ placeholder="8-digit code" maxlength=9>
+<button id=codego type=button>Approve with code</button>
+<p>Optional: <button id=passkey type=button>Sign in with passkey</button></p>
 <p id=status></p></div>
 <form method=post action=/oauth/authorize id=consent>
 {hidden}
 <label><input type=checkbox name=scope_read checked disabled> Read (moory:read)</label><br>
-<label><input type=checkbox name=scope_write {write_checked}> Write (moory:write)</label><br>
+<label><input type=checkbox name=scope_write> Write (moory:write) — off by default</label><br>
 <button name=decision value=approve>Approve</button>
 <button name=decision value=deny>Decline</button>
 </form>
 <script>
+document.getElementById('codego').onclick=async()=>{{
+ const status=document.getElementById('status');
+ try{{
+  const code=document.getElementById('ownercode').value.trim();
+  const res=await fetch('/oauth/owner-code/verify',{{method:'POST',
+   headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{code}})}});
+  status.textContent=res.ok?'Approved. Now choose access and press Approve.':'Code is wrong or expired. Get a new code from the Moory menu.';
+ }}catch(e){{status.textContent='Approval failed: '+e.message;}}
+}};
 const b64u=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0));
 const enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
 document.getElementById('passkey').onclick=async()=>{{
@@ -601,7 +622,7 @@ document.getElementById('passkey').onclick=async()=>{{
     authenticatorData:enc(cred.response.authenticatorData),signature:enc(cred.response.signature)}}}};
   const res=await fetch('/oauth/passkey/authenticate/verify',{{method:'POST',
     headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}});
-  status.textContent=res.ok?'Signed in. Now approve or decline.':'Passkey sign-in failed.';
+  status.textContent=res.ok?'Signed in. Now choose access and press Approve.':'Passkey sign-in failed.';
  }}catch(e){{status.textContent='Passkey sign-in failed: '+e.message;}}
 }};
 </script></body></html>"""
@@ -613,7 +634,7 @@ document.getElementById('passkey').onclick=async()=>{{
             return
         form = await self._form(receive)
         if not self._session_ok(scope):
-            await self._html(send, 401, "<h1>Sign in with your passkey first</h1>")
+            await self._html(send, 401, "<h1>Approve with the owner code first</h1><p>Moory menu: 16 Connect an AI.</p>")
             return
         valid, error = self._validate_authorize(form)
         if valid is None:
@@ -648,6 +669,81 @@ document.getElementById('passkey').onclick=async()=>{{
                    f"client={client['client_name']} scopes={','.join(scopes)}")
         query["code"] = code
         await self._redirect(send, redirect, query)
+
+    async def _owner_code_verify(self, scope, receive, send) -> None:
+        if self.base and self._headers(scope).get("origin") not in {None, self.base}:
+            await self._json(send, 403, {"error": "cross-origin request rejected"})
+            return
+        try:
+            doc = json.loads(await self._body(receive) or b"{}")
+        except ValueError:
+            doc = {}
+        code = re.sub(r"[^0-9]", "", str(doc.get("code", "")))
+        outcome: dict[str, Any] = {}
+
+        def check(data):
+            record = data.get("owner_code") or {}
+            if (not record or record.get("exp", 0) <= time.time()
+                    or int(record.get("attempts", 0)) >= OWNER_CODE_MAX_ATTEMPTS):
+                data["owner_code"] = {}
+                outcome["ok"] = False
+                return
+            if code and hmac.compare_digest(str(record.get("hash", "")), _hash(code)):
+                data["owner_code"] = {}
+                outcome["ok"] = True
+                return
+            record["attempts"] = int(record.get("attempts", 0)) + 1
+            if record["attempts"] >= OWNER_CODE_MAX_ATTEMPTS:
+                data["owner_code"] = {}
+            else:
+                data["owner_code"] = record
+            outcome["ok"] = False
+        self.store.mutate(check)
+        self.audit("owner_code_login", "", bool(outcome.get("ok")), "")
+        if not outcome.get("ok"):
+            await self._json(send, 401, {"error": "invalid or expired code"})
+            return
+        cookie = (f"moory_owner={self.store.make_session()}; Path=/oauth; "
+                  "HttpOnly; Secure; SameSite=Lax; Max-Age=3600")
+        await self._json(send, 200, {"ok": True}, {"Set-Cookie": cookie})
+
+    async def _connect_page(self, send) -> None:
+        base = html.escape(self.base or "https://YOUR-MOORY-DOMAIN")
+        mcp = f"{base}/mcp"
+        page = f"""<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Connect an AI to Moory</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.55}}
+code,pre{{background:#f2f2f2;border-radius:6px}}code{{padding:2px 6px}}pre{{padding:12px;overflow:auto}}
+.card{{border:1px solid #ddd;border-radius:12px;padding:14px 16px;margin:14px 0}}</style></head><body>
+<h1>Connect an AI to Moory</h1>
+<p>One address for every AI:</p><pre>{mcp}</pre>
+<p><b>Safe default:</b> read-only. Write is off unless you tick it while approving.
+No passkey is required: when an AI asks to connect, open the Moory menu,
+choose <b>16 Connect an AI</b>, and type the short one-time code on the approval page.</p>
+<div class=card><h2>ChatGPT / Claude</h2>
+<p>Add a custom connector / custom MCP server and paste only this URL:</p><pre>{mcp}</pre>
+<p>Then approve with the owner code. No token to copy.</p></div>
+<div class=card><h2>Claude Code</h2><pre>claude mcp add --transport http moory {mcp}</pre>
+<p>Then run <code>/mcp</code> and sign in in the browser with the owner code.</p></div>
+<div class=card><h2>Codex</h2><p>Add to <code>~/.codex/config.toml</code>:</p>
+<pre>[mcp_servers.moory]
+url = "{mcp}"</pre><p>Then run <code>codex mcp login moory</code> and approve with the owner code.</p></div>
+<div class=card><h2>Cursor / VS Code</h2><p>Add this MCP server entry:</p>
+<pre>{{"mcpServers":{{"moory":{{"url":"{mcp}"}}}}}}</pre>
+<p>Cursor: <code>~/.cursor/mcp.json</code>. VS Code: <code>.vscode/mcp.json</code>
+(use <code>"servers"</code> instead of <code>"mcpServers"</code> there).
+Sign in in the browser with the owner code when asked.</p></div>
+<div class=card><h2>Gemini CLI</h2><p>Add to <code>~/.gemini/settings.json</code>:</p>
+<pre>{{"mcpServers":{{"moory":{{"httpUrl":"{mcp}"}}}}}}</pre>
+<p>Then run <code>/mcp auth moory</code> and approve with the owner code.</p></div>
+<div class=card><h2>Other MCP clients / Muse</h2>
+<p>Use the same URL with OAuth if the client supports it. If it only accepts a
+fixed token, create a separate limited token in the Moory menu/server
+(<code>moory token create NAME --scopes moory:read --projects '*'</code>)
+and paste it only into that client's private token form — never into chat.</p></div>
+</body></html>"""
+        await self._html(send, 200, page)
 
     @staticmethod
     async def _redirect(send, uri: str, query: dict) -> None:
@@ -901,6 +997,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--store", default=str(root / "state/oauth.json"))
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("enroll-passkey")
+    sub.add_parser("approve-code")
+    sub.add_parser("connect")
     sub.add_parser("list-clients")
     sub.add_parser("report")
     revoke = sub.add_parser("revoke-client")
@@ -915,6 +1013,24 @@ def main(argv: list[str] | None = None) -> int:
         store.mutate(add)
         print("Open /oauth/enroll on your Moory domain and enter this code (15 minutes):")
         print(code)
+    elif args.command == "approve-code":
+        code = f"{secrets.randbelow(100_000_000):08d}"
+
+        def add_code(data):
+            data["owner_code"] = {"hash": _hash(code),
+                                  "exp": time.time() + OWNER_CODE_TTL,
+                                  "attempts": 0}
+        store.mutate(add_code)
+        base = public_base()
+        if base:
+            print(f"Connect page: {base}/connect")
+            print(f"MCP URL: {base}/mcp")
+        print("Owner approval code (one use, 10 minutes):")
+        print(f"{code[:4]} {code[4:]}")
+    elif args.command == "connect":
+        base = public_base()
+        print(f"Connect page: {base}/connect" if base else "Connect page: /connect")
+        print(f"MCP URL: {base}/mcp" if base else "MCP URL: /mcp")
     elif args.command == "list-clients":
         data = store.read()
         for client in data["clients"].values():
