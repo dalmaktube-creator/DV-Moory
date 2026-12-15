@@ -845,6 +845,15 @@ def _is_global_unicast(ip) -> bool:
     if ip in ipaddress.ip_network("64:ff9b::/96"):
         embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
         return embedded.is_global and not embedded.is_multicast
+    # is_global also accepts deprecated/embedded/special forms that
+    # are never a reachable public endpoint: IPv4-compatible
+    # (::a00:1), IPv4-translated (::ffff:0:a00:1), site-local
+    # (fec0::/10), documentation (3fff::/20), SRv6 SIDs (5f00::/16)
+    # and ORCHIDv2 (2001:20::/28).
+    if ip.version == 6 and any(ip in ipaddress.ip_network(net) for net in (
+            "::/96", "::ffff:0:0:0/96", "fec0::/10", "3fff::/20",
+            "5f00::/16", "2001:20::/28")):
+        return False
     return ip.is_global
 
 
@@ -879,7 +888,7 @@ def _explicit_ip(value: str) -> str:
     if _is_global_unicast(ip):
         return str(ip)
     nets = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
-            "2001:db8::/32")
+            "2001:db8::/32", "3fff::/20")
     if any(ip in ipaddress.ip_network(n) for n in nets):
         return str(ip)
     return ""
@@ -898,8 +907,17 @@ def detect_public_ip(layout: Layout | None = None) -> str:
     explicit = os.environ.get("MOORY_PUBLIC_IP", "")
     if layout is not None:
         explicit = explicit or layout.install_env().get("MOORY_PUBLIC_IP", "")
-    if _explicit_ip(explicit):
-        return _explicit_ip(explicit)
+    if explicit.strip():
+        # A configured but invalid address must fail loudly, never
+        # silently fall through to an echo service: the bootstrap
+        # would pin to a different address than the operator set.
+        found = _explicit_ip(explicit)
+        if not found:
+            raise TransferError(
+                "MOORY_PUBLIC_IP is set but is not a global or "
+                f"documentation IP address: {explicit.strip()!r}. "
+                "Fix it or unset it, then retry.")
+        return found
     if layout is not None and str(layout.prefix) != "/":
         return ""
     for url in ("https://api4.ipify.org", "https://api.ipify.org",

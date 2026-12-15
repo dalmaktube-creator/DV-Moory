@@ -71,6 +71,15 @@ class FastUpdateScriptTests(unittest.TestCase):
         self.assertIn('fail_update "Install failed: unsafe app module',
                       UPDATE)
 
+    def test_power_loss_venv_previous_restored_not_deleted(self):
+        # Power loss between the venv moves: $ROOT/venv missing,
+        # .venv-previous is the only healthy environment.
+        restore = 'mv "$PREVIOUS_VENV" "$ROOT/venv"'
+        self.assertIn('[[ ! -d $ROOT/venv && -d $PREVIOUS_VENV ]]',
+                      UPDATE)
+        self.assertLess(UPDATE.index(restore),
+                        UPDATE.index('rm -rf "$PREVIOUS_VENV"'))
+
     def test_install_and_update_stamp_the_venv(self):
         self.assertIn('> "$ROOT/venv/.moory-deps"', INSTALL)
         self.assertIn('> "$NEXT_VENV/.moory-deps"', UPDATE)
@@ -137,6 +146,31 @@ class ReuseDecisionTests(unittest.TestCase):
 
     def test_missing_venv_takes_full_path(self):
         (self.venv / "bin" / "python").unlink()
+        self.assertFalse(self.can_reuse("abc", "abc"))
+
+    def test_environment_marker_line_matches_real_lock(self):
+        # The real lock carries tomli with a python_version marker;
+        # the marker must be evaluated, not rejected outright
+        # (which silently disabled every fast update).
+        if sys.version_info >= (3, 11):
+            self.lock.write_text(
+                'demo-pkg==1.2.3\n'
+                'tomli==2.2.1; python_version < "3.11"\n',
+                encoding="utf-8")
+            self.assertTrue(self.can_reuse("abc", "abc"))
+        else:
+            # On Python 3.10 the marker applies, so a wrong pinned
+            # version must take the full path (the CI venv really
+            # has tomli 2.2.1 installed from the lock).
+            self.lock.write_text(
+                'demo-pkg==1.2.3\n'
+                'tomli==9.9.9; python_version < "3.11"\n',
+                encoding="utf-8")
+            self.assertFalse(self.can_reuse("abc", "abc"))
+        # Unknown marker forms fail closed to the full path.
+        self.lock.write_text(
+            'demo-pkg==1.2.3; sys_platform == "linux"\n',
+            encoding="utf-8")
         self.assertFalse(self.can_reuse("abc", "abc"))
 
 

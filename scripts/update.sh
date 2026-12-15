@@ -224,16 +224,46 @@ python_version() {
 venv_matches_lock() {
   "$1" - "$2" <<'PYEOF'
 import importlib.metadata
+import operator
 import re
 import sys
+
+OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt,
+       ">=": operator.ge, "==": operator.eq, "!=": operator.ne}
+
+
+def marker_applies(marker):
+    # Only python_version comparisons are understood (the lock's
+    # tomli line); anything else fails closed so the full path runs
+    # instead of reusing a venv that may not match the lock.
+    for part in marker.split(" and "):
+        match = re.fullmatch(
+            r"python_version\s*(<=|>=|==|!=|<|>)\s*['\"]([0-9.]+)['\"]",
+            part.strip())
+        if not match:
+            return None
+        want = tuple(int(p) for p in match.group(2).split("."))
+        have = sys.version_info[:len(want)]
+        if not OPS[match.group(1)](have, want):
+            return False
+    return True
+
 
 for raw in open(sys.argv[1], encoding="utf-8"):
     line = raw.strip()
     if not line or line.startswith("#"):
         continue
-    match = re.fullmatch(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;]+)", line)
+    match = re.fullmatch(
+        r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;]+)(?:\s*;\s*(.+))?",
+        line)
     if not match:
         sys.exit(1)
+    if match.group(3):
+        applies = marker_applies(match.group(3))
+        if applies is None:
+            sys.exit(1)
+        if not applies:
+            continue
     try:
         if importlib.metadata.version(match.group(1)) != match.group(2):
             sys.exit(1)
@@ -286,6 +316,12 @@ BACKUP=$(mktemp -d /root/moory-update-backup.XXXXXX)
 NEXT_VENV=""
 PREVIOUS_VENV="$ROOT/.venv-previous"
 VENV_SWAPPED=0
+# Power loss between the two venv moves leaves $ROOT/venv missing
+# and .venv-previous the only healthy environment; restore it
+# instead of deleting it as stale.
+if [[ ! -d $ROOT/venv && -d $PREVIOUS_VENV ]]; then
+  mv "$PREVIOUS_VENV" "$ROOT/venv"
+fi
 rm -rf "$PREVIOUS_VENV"
 cp -a "$ROOT/app" "$BACKUP/app"
 cp -a /etc/systemd/system/moory-test-broker.service "$BACKUP/moory-test-broker.service" 2>/dev/null || true

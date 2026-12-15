@@ -78,11 +78,13 @@ class AdmissionCacheTests(unittest.TestCase):
 
     def test_global_gate_sheds_and_releases_on_error(self):
         # Cap fits TasksMax=64 arithmetic (thread+git+2 readers
-        # per git tool); log tools are heavy like other pile-ups.
+        # per git tool, plus up to 4 run_tests staging threads
+        # outside the gate: 1 + 10*4 + 4*4 = 57 < 64); log tools
+        # are heavy like other pile-ups.
         self.assertIn("inspect_ci_failure", self.m.HEAVY_TOOLS)
         self.assertIn("github_get_actions_log", self.m.HEAVY_TOOLS)
         acquired = [self.m._GLOBAL_GATE.acquire(blocking=False)
-                    for _ in range(12)]
+                    for _ in range(10)]
         self.assertTrue(all(acquired))
         try:
             result = asyncio.run(self.m.mcp.call_tool(
@@ -230,6 +232,90 @@ class AdmissionCacheTests(unittest.TestCase):
         self.assertIn(":(badmagic)x.txt", verified)
         found = self.m.search_tracked_code("dv-moory", "needle")
         self.assertEqual(found["unavailable_matches"], 0)
+
+    def _make_repo(self, name, files):
+        import subprocess
+        repo = Path(self.tmp.name) / name
+        repo.mkdir()
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args],
+                           check=True, capture_output=True)
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t.t")
+        git("config", "user.name", "t")
+        for path, text in files.items():
+            (repo / path).write_text(text, encoding="utf-8")
+        if files:
+            git("add", "."); git("commit", "-qm", "init")
+        self.m.PROJECTS["dv-moory"] = {"path": repo}
+        return repo, git
+
+    def test_unicode_tab_colon_paths_everywhere(self):
+        # Fourth check: git quotes non-ASCII/tab paths unless -z is
+        # used, and a:12:b.txt was parsed as path a line 12.
+        names = ["café-فایل.txt", "tab\tname.txt", "a:12:b.txt"]
+        self._make_repo("repo-unicode",
+                        {name: "needle = 1\n" for name in names})
+        found = self.m.search_tracked_code("dv-moory", "needle")
+        self.assertEqual(found["total_safe_matches"], 3)
+        self.assertEqual(found["unavailable_matches"], 0)
+        for name in names:
+            self.assertIn(name, found["output"])
+        listed = self.m.list_tracked_files("dv-moory")
+        for name in names:
+            self.assertIn(name, listed["output"])
+        read = self.m.read_tracked_file(
+            "dv-moory", names[0], ref="main")
+        self.assertIn("needle", read.get("content", ""))
+        worker = self.m.worker_context(
+            "dv-moory", operation="search", query="needle")
+        self.assertEqual(worker["total_matches"], 3)
+        self.assertEqual(
+            {m["path"] for m in worker["matches"]}, set(names))
+        # Multiline search text was several OR patterns in git grep.
+        bad = self.m.search_tracked_code("dv-moory", "needle\nx")
+        self.assertEqual(bad["error_code"], "invalid_argument")
+        bad = self.m.worker_context(
+            "dv-moory", operation="search", query="needle\nx")
+        self.assertEqual(bad["error_code"], "invalid_argument")
+
+    def test_fingerprint_ignores_branch_name_only_change(self):
+        # Regression from the fingerprint speedup: --branch lines
+        # made fetch/checkout of another branch at the same commit
+        # stale pagination cursors for an identical result set.
+        repo, git = self._make_repo(
+            "repo-fingerprint", {"a.py": "needle = 1\n"})
+        before = self.m._repo_fingerprint("dv-moory", "")
+        git("checkout", "-qb", "other")
+        self.assertEqual(
+            self.m._repo_fingerprint("dv-moory", ""), before)
+        (repo / "a.py").write_text("needle = 2\n")
+        git("add", "."); git("commit", "-qm", "change")
+        self.assertNotEqual(
+            self.m._repo_fingerprint("dv-moory", ""), before)
+
+    def test_worker_search_on_empty_repo(self):
+        # Search needs neither HEAD nor the inventory.
+        self._make_repo("repo-empty", {})
+        worker = self.m.worker_context(
+            "dv-moory", operation="search", query="needle")
+        self.assertTrue(worker["ok"], worker)
+        self.assertEqual(worker["total_matches"], 0)
+
+    def test_dirty_symbol_bytes_capped_and_lock_dict_bounded(self):
+        repo, _git = self._make_repo(
+            "repo-dirty", {"a.py": "x = 1\n"})
+        (repo / "a.py").write_text("x = '" + "y" * 5000 + "'\n")
+        with patch.object(self.m, "SYMBOL_MAX_TOTAL_BYTES", 1000):
+            result = self.m._get_symbol_index("dv-moory", "")
+        self.assertEqual(result["error_code"], "index_too_large")
+        # Invalid project names must not grow the lock dictionary.
+        before = len(self.m._SYMBOL_BUILD_LOCKS)
+        result = self.m._get_symbol_index("no-such-project-xyz", "")
+        self.assertEqual(result["error_code"], "unknown_project")
+        self.assertEqual(len(self.m._SYMBOL_BUILD_LOCKS), before)
+        self.assertNotIn(
+            "no-such-project-xyz", self.m._SYMBOL_BUILD_LOCKS)
 
 
 if __name__ == "__main__":

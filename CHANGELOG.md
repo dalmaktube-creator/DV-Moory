@@ -24,6 +24,17 @@
 - **Symbol index single-flight.** Concurrent cold builds for one
   project no longer parse the tree twice; builds have a deadline
   and assembly no longer holds the shared cache lock.
+- **Fourth-check hardening.** Commit messages and GitHub titles are
+  secret-scanned; the scanner covers all GitHub token prefixes,
+  generic URL/Bearer credentials and every private-key header, and
+  patch scans only added lines so removing a secret stays possible.
+  Search/list/read handle Unicode, tab and colon filenames (NUL-safe
+  git output), pagination fingerprints ignore branch-name-only
+  changes, and multiline search text is rejected. The admission cap
+  fits the systemd task budget with test staging active, dirty-file
+  indexing is byte-capped, fast update evaluates the lock's
+  environment marker, lab update survives interrupts, and invalid
+  `MOORY_PUBLIC_IP` fails loudly instead of falling through.
 
 ## 2.1.0 — 2026-12-15
 

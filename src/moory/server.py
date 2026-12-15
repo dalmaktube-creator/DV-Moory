@@ -263,18 +263,22 @@ SENSITIVE_NAMES = {
     "id_rsa", "id_ed25519", "secrets", "service-account.json",
 }
 SECRET_PATTERN = (
-    r"-----BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY-----"
-    r"|(?:MOORY_TOKEN|GITHUB_TOKEN)\s*=\s*[A-Za-z0-9_./+=:-]{20,}"
+    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----"
+    r"|(?:MOORY_TOKEN|GITHUB_TOKEN)\s*=\s*[\"']?[A-Za-z0-9_./+=:-]{20,}"
     r"|github_" r"pat_[A-Za-z0-9_]{20,}"
-    r"|ghp_" r"[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|gh[pousr]_" r"[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16,}"
+    r"|AIza[0-9A-Za-z_-]{35,}"
     r"|xox[baprs]-[A-Za-z0-9-]{20,}"
     r"|sk_(?:live|test)_[A-Za-z0-9]{20,}"
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|pypi-[A-Za-z0-9_-]{40,}"
-    r"|npm_[A-Za-z0-9]{36}"
-    r"|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?):\/\/[^\s:/]+:[^\s@/]+@"
+    r"|npm_[A-Za-z0-9]{36,}"
+    # Bounded lengths: the unbounded form backtracks
+    # catastrophically on long words/URLs without credentials
+    # when masking whole files.
+    r"|[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{1,64}:[^\s@/]{1,128}@"
+    r"|authorization\s*:\s*bearer\s+[A-Za-z0-9._-]{12,}"
     # Moory's own credentials: per-agent tokens (identity.py),
     # OAuth access/refresh tokens (oauth.py) and JWTs. Without
     # these a patch/commit carrying a raw Moory token passed the
@@ -284,17 +288,19 @@ SECRET_PATTERN = (
 )
 
 GIT_SECRET_PATTERN = (
-    r"-----BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY-----"
-    r"|(MOORY_TOKEN|GITHUB_TOKEN)[[:space:]]*=[[:space:]]*[A-Za-z0-9_./+=:-]{20,}"
+    r"-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----"
+    r"|(MOORY_TOKEN|GITHUB_TOKEN)[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_./+=:-]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|ghp_[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16,}"
+    r"|AIza[0-9A-Za-z_-]{35,}"
     r"|xox[baprs]-[A-Za-z0-9-]{20,}"
     r"|sk_(live|test)_[A-Za-z0-9]{20,}"
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|pypi-[A-Za-z0-9_-]{40,}"
-    r"|npm_[A-Za-z0-9]{36}"
+    r"|npm_[A-Za-z0-9]{36,}"
+    r"|[a-z][a-z0-9+.-]{0,31}://[^[:space:]/@]{1,64}:[^[:space:]@/]{1,128}@"
+    r"|[Aa]uthorization[[:space:]]*:[[:space:]]*[Bb]earer[[:space:]]+[A-Za-z0-9._-]{12,}"
     r"|moory_(oauth_|refresh_)?[a-z0-9]{8}_[A-Za-z0-9_-]{32,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
@@ -337,7 +343,7 @@ BOOT_MONOTONIC = time.monotonic()
 
 # Known-pattern detection is conservative, not a guarantee of detecting every secret.
 EVIDENCE_SECRET_PATTERNS = [
-    (re.compile(r"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----.*?(?:-----END (?:OPENSSH |RSA |EC )?PRIVATE KEY-----|$)", re.DOTALL), 0),
+    (re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----|$)", re.DOTALL), 0),
     (re.compile(SECRET_PATTERN, re.IGNORECASE), 0),
     (re.compile(r"(?i)(\b(?:MOORY_TOKEN|GITHUB_TOKEN|api_key|access_token|client_secret|password)\b[\"']?\s*[:=]\s*)([\"'])([^\r\n]+?)\2"), 3),
     (re.compile(r"(?i)(\bauthorization\s*:\s*(?:bearer|token)\s+)([^\s\"']+)"), 2),
@@ -550,11 +556,11 @@ HEAVY_TOOLS = frozenset({
     "github_get_actions_log", "inspect_ci_failure",
 })
 _HEAVY_GATE = threading.BoundedSemaphore(2)
-# 12, not 16: each git tool costs its anyio thread + git process
-# + 2 reader threads, so 16 concurrent git tools alone exceed
-# the unit's TasksMax=64 before staging threads; 12 fits with
-# headroom and still far exceeds real agent parallelism.
-_GLOBAL_GATE = threading.BoundedSemaphore(12)
+# 10, not 12/16: each git tool costs its anyio thread + git
+# process + 2 reader threads (4 tasks), and up to 4 run_tests
+# staging threads run outside this gate with the same git cost.
+# 1 + 10*4 + 4*4 = 57 < TasksMax=64; 12 would reach 65.
+_GLOBAL_GATE = threading.BoundedSemaphore(10)
 
 
 class CompactMCPServer(MCPServer):
@@ -753,8 +759,8 @@ GH_LOG_REDACTIONS = [
     re.compile(r"(?i)(authorization\s*:\s*(?:bearer|token)\s+)[^\s]+"),
     re.compile(r"(?i)(MOORY_TOKEN\s*=\s*)[^\s]+"),
     re.compile(r"(?i)(GITHUB_TOKEN\s*=\s*)[^\s]+"),
-    re.compile(r"\b(?:gh[opsu]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    re.compile(r"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----.*?-----END (?:OPENSSH |RSA |EC )?PRIVATE KEY-----", re.DOTALL),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----", re.DOTALL),
 ]
 
 
@@ -1051,6 +1057,8 @@ def validate_title(value: str, label: str = "title") -> str:
     clean = value.strip()
     if not clean or len(clean) > 256 or "\x00" in clean:
         raise ValueError(f"{label} must be 1 to 256 characters")
+    if redact_github_text(clean) != clean or re.search(SECRET_PATTERN, clean, flags=re.IGNORECASE):
+        raise ValueError("Possible secret detected; GitHub write blocked")
     return clean
 
 
@@ -1429,8 +1437,18 @@ def run_git(
                    threading.Thread(target=read_stderr, daemon=True)]
         if input_text is not None:
             threads.append(threading.Thread(target=write_stdin, daemon=True))
-        for thread in threads:
-            thread.start()
+        try:
+            for thread in threads:
+                thread.start()
+        except RuntimeError:
+            # Thread creation failed (TasksMax): never leave the
+            # git process orphaned on a full pipe.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait()
+            raise
         try:
             returncode = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -1757,21 +1775,24 @@ def list_tracked_files(
     offset, error = _decode_cursor(cursor, "list_tracked_files", project, fingerprint, query)
     if error:
         return error
-    arguments = ["ls-tree", "-r", "--name-only", resolved_ref] if resolved_ref else ["ls-files"]
+    arguments = ["ls-tree", "-r", "--name-only", "-z", resolved_ref] if resolved_ref else ["ls-files", "-z"]
     files: list[str] = []
     total = 0
     filtered = 0
 
-    def sink(line: str, _chars: int, _truncated: bool) -> None:
+    def sink(raw: str, _chars: int, _truncated: bool) -> None:
         nonlocal total, filtered
-        if query_text and query_text not in line.lower():
-            return
-        if is_sensitive_path(line):
-            filtered += 1
-            return
-        if offset <= total < offset + safe_limit:
-            files.append(line)
-        total += 1
+        for line in raw.split("\x00"):
+            if not line:
+                continue
+            if query_text and query_text not in line.lower():
+                continue
+            if is_sensitive_path(line):
+                filtered += 1
+                continue
+            if offset <= total < offset + safe_limit:
+                files.append(line)
+            total += 1
 
     result = run_git(project, arguments, output_limit=0, line_sink=sink)
     if not result["ok"]:
@@ -1805,9 +1826,9 @@ def _tracked_file_bytes(project: ProjectName, path: str, ref: str, _preverified:
         if isinstance(_preverified, dict) and path in _preverified:
             mode, kind, oid = _preverified[path]
         else:
-            entry = run_git(project, ["ls-tree", resolved_ref, "--",
+            entry = run_git(project, ["ls-tree", "-z", resolved_ref, "--",
                                       f":(literal){path}"])
-            fields = entry.get("output", "").rstrip("\n").split("\t", 1)
+            fields = entry.get("output", "").rstrip("\x00").split("\t", 1)
             if not entry.get("ok") or len(fields) != 2 or fields[1] != path:
                 raise ValueError("File is not tracked on that ref")
             mode, kind, oid = fields[0].split()
@@ -1947,23 +1968,23 @@ def _preverify_tracked(project, paths, ref):
     # silently truncate tail entries out of the verified set.
     limit = max(200_000, sum(len(p) + 64 for p in unique))
     if ref:
-        result = run_git(project, ["ls-tree", ref, "--", *literal],
+        result = run_git(project, ["ls-tree", "-z", ref, "--", *literal],
                          output_limit=limit)
         if not result.get("ok") or result.get("output_truncated"):
             return None  # caller falls back to per-file checks
         verified = {}
-        for line in result.get("output", "").splitlines():
+        for line in result.get("output", "").split("\x00"):
             fields = line.split("\t", 1)
             if len(fields) == 2:
                 parts = fields[0].split()
                 if len(parts) == 3:
                     verified[fields[1]] = tuple(parts)
         return verified
-    result = run_git(project, ["ls-files", "--", *literal],
+    result = run_git(project, ["ls-files", "-z", "--", *literal],
                      output_limit=limit)
     if not result.get("ok") or result.get("output_truncated"):
         return None  # caller falls back to per-file checks
-    return set(result.get("output", "").splitlines())
+    return {p for p in result.get("output", "").split("\x00") if p}
 
 
 def _masked_search_source(project, path, ref, cache):
@@ -1986,12 +2007,26 @@ def _masked_search_source(project, path, ref, cache):
 
 def _search_grep_args(text: str, regex: bool, ignore_case: bool) -> list[str]:
     """Build bounded git-grep arguments for fixed-text or extended-regex search."""
-    args = ["grep", "-n", "-I"]
+    args = ["grep", "-z", "-n", "-I"]
     if ignore_case:
         args.append("-i")
     args.append("-E" if regex else "--fixed-strings")
     args.extend(["-e", text])
     return args
+
+
+def _parse_grep_sink(raw: str, resolved_ref: str = "") -> tuple[str, int] | None:
+    """Parse one `git grep -z` record: path NUL line NUL content.
+
+    Without -z git quotes non-ASCII/tab paths and a colon in the
+    filename is misparsed as the line separator.
+    """
+    if resolved_ref:
+        raw = raw.removeprefix(resolved_ref + ":")
+    parts = raw.split("\x00", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        return None
+    return parts[0], int(parts[1])
 
 
 def _valid_path_contains(path_contains: str) -> bool:
@@ -2059,7 +2094,12 @@ def _repo_fingerprint(project: ProjectName, resolved_ref: str = "", *, content: 
                     and line[3] != ".":
                 unstaged.append(1)
 
-        status = run_git(project, ["status", "--porcelain=v2", "--branch",
+        # No --branch: upstream/ahead-behind lines made a plain
+        # fetch (or checkout of another branch at the same commit)
+        # stale every cursor although the result set is identical.
+        head = run_git(project, ["rev-parse", "HEAD"], output_limit=200)
+        parts.append(head.get("output", "").strip())
+        status = run_git(project, ["status", "--porcelain=v2",
                                    "--untracked-files=no"],
                          output_limit=0, hash_output=True, line_sink=_sink)
         parts.append(status.get("output_sha256", ""))
@@ -2087,7 +2127,7 @@ def search_tracked_code(
     (repository changed) fails explicitly. maximum_chars budgets the page.
     For context use worker_context operation=search (summary/evidence/full).
     """
-    if not text or len(text) > 200:
+    if not text or len(text) > 200 or "\n" in text or "\r" in text:
         return _err("invalid_argument", "Search text must be 1 to 200 characters")
     if not _valid_path_contains(path_contains):
         return _err("invalid_argument", "path_contains must be at most 200 characters without newlines")
@@ -2112,16 +2152,14 @@ def search_tracked_code(
 
     def sink(raw: str, _chars: int, _truncated: bool) -> None:
         nonlocal total, filtered
-        if resolved_ref:
-            raw = raw.removeprefix(resolved_ref + ":")
-        match = re.match(r"^(.+?):(\d+):", raw)
-        if not match or is_sensitive_path(match.group(1)):
+        parsed = _parse_grep_sink(raw, resolved_ref)
+        if parsed is None or is_sensitive_path(parsed[0]):
             filtered += 1
             return
-        if path_contains and path_contains not in match.group(1):
+        if path_contains and path_contains not in parsed[0]:
             return
         if offset <= total < offset + safe_limit:
-            candidates.append((match.group(1), int(match.group(2))))
+            candidates.append(parsed)
         total += 1
 
     result = run_git(project, args, output_limit=0, line_sink=sink)
@@ -2385,29 +2423,34 @@ def worker_context(
     if operation not in {"overview", "search"} or detail not in {"summary", "evidence", "full"}:
         return _err("invalid_argument", "Invalid worker operation or detail level")
 
-    head_result = run_git(project, ["rev-parse", "HEAD"])
-    if not head_result["ok"]:
-        return head_result
-    head_sha = head_result["output"].strip()
-    inventory = run_git(project, ["ls-files", "-z"], output_limit=2_000_000)
-    if not inventory.get("ok"):
-        return inventory
-    if inventory.get("truncated"):
-        return _err("inventory_incomplete", "Tracked-file inventory is incomplete", retryable=True, stage="preflight", truncated=True)
-    inventory_sha = hashlib.sha256(inventory["output"].encode("utf-8")).hexdigest()
-    cache_key = (project, head_sha, inventory_sha)
-    with CONTEXT_CACHE_LOCK:
-        cached = CONTEXT_CACHE.get(cache_key)
-    if cached is None:
-        files = [path for path in inventory["output"].split("\x00") if path]
+    # Search needs neither HEAD nor the inventory; requiring them
+    # made worker search fail on empty/huge repos that
+    # search_tracked_code handles fine.
+    files: list[str] = []
+    cache_hit = False
+    if operation == "overview":
+        head_result = run_git(project, ["rev-parse", "HEAD"])
+        if not head_result["ok"]:
+            return head_result
+        head_sha = head_result["output"].strip()
+        inventory = run_git(project, ["ls-files", "-z"], output_limit=2_000_000)
+        if not inventory.get("ok"):
+            return inventory
+        if inventory.get("truncated"):
+            return _err("inventory_incomplete", "Tracked-file inventory is incomplete", retryable=True, stage="preflight", truncated=True)
+        inventory_sha = hashlib.sha256(inventory["output"].encode("utf-8")).hexdigest()
+        cache_key = (project, head_sha, inventory_sha)
         with CONTEXT_CACHE_LOCK:
-            if len(CONTEXT_CACHE) >= MAX_CONTEXT_CACHE_ENTRIES:
-                CONTEXT_CACHE.pop(next(iter(CONTEXT_CACHE)))
-            CONTEXT_CACHE[cache_key] = {"files": list(files)}
-        cache_hit = False
-    else:
-        files = list(cached["files"])
-        cache_hit = True
+            cached = CONTEXT_CACHE.get(cache_key)
+        if cached is None:
+            files = [path for path in inventory["output"].split("\x00") if path]
+            with CONTEXT_CACHE_LOCK:
+                if len(CONTEXT_CACHE) >= MAX_CONTEXT_CACHE_ENTRIES:
+                    CONTEXT_CACHE.pop(next(iter(CONTEXT_CACHE)))
+                CONTEXT_CACHE[cache_key] = {"files": list(files)}
+        else:
+            files = list(cached["files"])
+            cache_hit = True
 
     if operation == "overview":
         status = run_git(project, ["status", "--short", "--branch"])
@@ -2447,7 +2490,7 @@ def worker_context(
             result["truncated"] = len(files) > 500
         return result
 
-    if not query or len(query) > 200:
+    if not query or len(query) > 200 or "\n" in query or "\r" in query:
         return _err("invalid_argument", "Search query must be 1 to 200 characters")
     if not _valid_path_contains(path_contains):
         return _err("invalid_argument", "path_contains must be at most 200 characters without newlines")
@@ -2467,14 +2510,14 @@ def worker_context(
 
     def sink(raw: str, _chars: int, _truncated: bool) -> None:
         nonlocal total_matches, filtered_sensitive_matches
-        parsed = re.match(r"^(.+?):(\d+):", raw)
-        if not parsed or safe_search_candidate(project, parsed.group(1)) is None:
+        parsed = _parse_grep_sink(raw)
+        if parsed is None or safe_search_candidate(project, parsed[0]) is None:
             filtered_sensitive_matches += 1
             return
-        if path_contains and path_contains not in parsed.group(1):
+        if path_contains and path_contains not in parsed[0]:
             return
         if offset <= total_matches < offset + safe_limit:
-            window.append((parsed.group(1), int(parsed.group(2))))
+            window.append(parsed)
         total_matches += 1
 
     grep = run_git(project, _search_grep_args(query, regex, ignore_case), output_limit=0, line_sink=sink)
@@ -3807,10 +3850,18 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
         entries = inventory["entries"]
         # Dirty files: hash current bytes now; the hash is the cache key.
         dirty_bytes: dict[str, bytes] = {}
+        dirty_total = 0
         try:
             for entry in entries:
                 if entry["dirty"]:
+                    if time.monotonic() > deadline:
+                        return {"error": "Symbol indexing exceeded its deadline; retry",
+                                "error_code": "symbol_timeout", "retryable": True}
                     data = _symbol_worktree_bytes(project, entry["path"])
+                    dirty_total += len(data)
+                    if dirty_total > SYMBOL_MAX_TOTAL_BYTES:
+                        return {"error": "Source tree too large to index",
+                                "error_code": "index_too_large", "truncated": True}
                     dirty_bytes[entry["path"]] = data
                     entry["content_key"] = _git_blob_key(data, len(entry["oid"]))
                     entry["size"] = len(data)
@@ -3922,6 +3973,8 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
     then normally hits the index cache; on timeout it gets a
     retryable error instead of piling up duplicate work.
     """
+    if PROJECTS.get(project) is None:
+        return {"error": "Unknown project", "error_code": "unknown_project"}
     with _SYMBOL_BUILD_LOCKS_GUARD:
         lock = _SYMBOL_BUILD_LOCKS.setdefault(project, threading.Lock())
     if not lock.acquire(timeout=_SYMBOL_DEADLINE_SECONDS):
@@ -4328,10 +4381,16 @@ def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
         entries = [entry for entry in inventory["entries"]
                    if entry["language"] == "python"]
         dirty_bytes: dict[str, bytes] = {}
+        dirty_total = 0
         try:
             for entry in entries:
                 if entry["dirty"]:
                     data = _symbol_worktree_bytes(project, entry["path"])
+                    dirty_total += len(data)
+                    if dirty_total > SYMBOL_MAX_TOTAL_BYTES:
+                        return {"error": "Source tree too large to index",
+                                "error_code": "index_too_large",
+                                "truncated": True}
                     dirty_bytes[entry["path"]] = data
                     entry["content_key"] = _git_blob_key(
                         data, len(entry["oid"]))
@@ -6710,7 +6769,12 @@ def apply_unified_patch(
         return _err("invalid_argument", "Patch must be 1 to 500000 bytes", stage="preflight")
     if "\x00" in patch_text or "diff --git " not in patch_text:
         return _err("invalid_patch", "Invalid unified Git patch", stage="preflight")
-    if re.search(SECRET_PATTERN, patch_text, flags=re.IGNORECASE):
+    # Scan only added lines: removing or editing beside an existing
+    # secret must stay possible; context/deleted lines add nothing.
+    added_text = "\n".join(
+        line[1:] for line in patch_text.splitlines()
+        if line.startswith("+") and not line.startswith("+++"))
+    if re.search(SECRET_PATTERN, added_text, flags=re.IGNORECASE):
         return _err("secret_detected", "Possible secret detected; patch blocked", stage="preflight")
     unsafe_markers = ("rename " + "from ", "rename " + "to ", "copy " + "from ", "copy " + "to ",
                       "GIT binary " + "patch", "Binary files ")
@@ -6907,6 +6971,8 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
     clean_message = message.strip()
     if len(clean_message) < 5 or len(clean_message) > 120 or "\n" in clean_message or "\r" in clean_message:
         return _err("invalid_argument", "Commit message must be 5 to 120 characters", stage="commit")
+    if re.search(SECRET_PATTERN, clean_message, flags=re.IGNORECASE):
+        return _err("secret_detected", "Possible secret detected; commit blocked", stage="commit")
     if expected_head and not re.fullmatch(r"[0-9a-f]{40,64}", expected_head):
         return _err("invalid_argument", "expected_head must be a commit SHA", stage="identity")
     requested = list(dict.fromkeys(paths))
@@ -6961,7 +7027,7 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
             return staged_check
         secret_scan = run_git(
             project,
-            ["grep", "--cached", "-I", "-n", "-E", "-e", GIT_SECRET_PATTERN, "--", *commit_paths],
+            ["grep", "--cached", "-n", "-E", "-e", GIT_SECRET_PATTERN, "--", *commit_paths],
             output_limit=1_000,
         )
         if secret_scan["exit_code"] == 0:
