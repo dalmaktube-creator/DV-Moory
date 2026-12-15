@@ -38,7 +38,7 @@ Secretها هنگام ورود مخفی هستند و با دسترسی محدو
 
 ## منوی مدیریت
 
-منو شامل Status، افزودن/فهرست/حذف Repository، تنظیم GitHub، اطلاعات اتصال Notion، Logها، Backup، Rotate Token، Restart و Update است.
+منو شامل Status، افزودن/فهرست/حذف Repository، تنظیم GitHub، اطلاعات اتصال هوش‌های مصنوعی (Connection info)، Logها، Backup، Rotate Token، Restart و Update است.
 
 ## مراحل دستی اجتناب‌ناپذیر
 
@@ -46,7 +46,7 @@ Secretها هنگام ورود مخفی هستند و با دسترسی محدو
 - انتخاب Repositoryهای مجاز
 - افزودن Public Deploy Key به Repository
 - اشاره DNS به VPS در حالت Domain اختصاصی
-- افزودن URL و Bearer Token نهایی به Custom MCP در Notion
+- افزودن آدرس MCP به هوش مصنوعی موردنظر و تایید اتصال با کد یک‌بارمصرف یا پس‌کی (گزینه ۱۶ منو)
 
 Moory برای این مراحل توضیح، مقدار لازم و توقف برای تأیید را داخل Wizard نمایش می‌دهد.
 

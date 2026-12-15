@@ -12,4 +12,4 @@ Report security issues privately to the repository owner. Do not open a public i
 
 ## Supported deployment
 
-Only the latest release is supported. Rotate the Notion bearer token and GitHub App key after suspected exposure. GitHub App installation must remain limited to explicitly selected repositories.
+Only the latest release is supported. Rotate agent tokens, OAuth connections and the GitHub App key after suspected exposure. GitHub App installation must remain limited to explicitly selected repositories.
