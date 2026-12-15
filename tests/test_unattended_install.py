@@ -67,6 +67,8 @@ elif name == 'curl':
         if os.environ.get('MOCK_METADATA_FAIL') == '1':
             sys.exit(22)
         print('{"authorization_servers":["https://mcp.example.test"]}')
+    elif url.endswith('/connect'):
+        print('<h1>Connect an AI to Moory</h1>')
     elif '--data' not in args:
         print(os.environ.get('MOCK_UNAUTH_CODE', '401'))
     elif 'initialize' in args[args.index('--data') + 1]:
