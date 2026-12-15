@@ -585,7 +585,7 @@ class OAuthHandler:
 <h1>Authorize {html.escape(client['client_name'])}</h1>
 <p>This client asks to connect to your Moory server.</p>
 <div id=login>
-<p>Owner approval: in the Moory menu choose <b>16 Connect an AI</b>,
+<p>Owner approval: in the Moory menu choose <b>16 Connection info</b>, then <b>1 Connect an AI</b>,
 then type the short code here. It works once and expires in 10 minutes.</p>
 <input id=ownercode inputmode=numeric autocomplete=one-time-code
  placeholder="8-digit code" maxlength=9>
@@ -634,7 +634,7 @@ document.getElementById('passkey').onclick=async()=>{{
             return
         form = await self._form(receive)
         if not self._session_ok(scope):
-            await self._html(send, 401, "<h1>Approve with the owner code first</h1><p>Moory menu: 16 Connect an AI.</p>")
+            await self._html(send, 401, "<h1>Approve with the owner code first</h1><p>Moory menu: 16 Connection info, then 1 Connect an AI.</p>")
             return
         valid, error = self._validate_authorize(form)
         if valid is None:
@@ -720,7 +720,7 @@ code,pre{{background:#f2f2f2;border-radius:6px}}code{{padding:2px 6px}}pre{{padd
 <p>One address for every AI:</p><pre>{mcp}</pre>
 <p><b>Safe default:</b> read-only. Write is off unless you tick it while approving.
 No passkey is required: when an AI asks to connect, open the Moory menu,
-choose <b>16 Connect an AI</b>, and type the short one-time code on the approval page.</p>
+choose <b>16 Connection info</b>, then <b>1 Connect an AI</b>, and type the short one-time code on the approval page.</p>
 <div class=card><h2>ChatGPT / Claude</h2>
 <p>Add a custom connector / custom MCP server and paste only this URL:</p><pre>{mcp}</pre>
 <p>Then approve with the owner code. No token to copy.</p></div>

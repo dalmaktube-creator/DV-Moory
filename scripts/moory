@@ -214,20 +214,85 @@ PY
 
 show_logs() { header; journalctl -u "$SERVICE" --no-pager -n 60; footer; }
 restart_service() { need_root; systemctl restart "$SERVICE"; sleep 2; systemctl is-active "$SERVICE"; }
-show_connection() {
-  need_root; header
-  printf "\n${C_BOLD}  CONNECT AN AI${C_RESET}\n\n"
+connection_addresses() {
   if [[ -n $DOMAIN ]]; then
-    info "Connect page: https://${AUTHORITY}/connect"
     info "MCP URL:      https://${AUTHORITY}/mcp"
+    info "Connect page: https://${AUTHORITY}/connect"
     info "ChatGPT/Claude: paste only the MCP URL, no token."
     info "Default access is read-only; write stays off unless you tick it."
-    if [[ -t 0 && -t 1 ]] && confirm "Show a one-time owner approval code now?"; then
-      auth_cli oauth.py approve-code || warn "Could not create an approval code; run Update Moory first."
-    fi
   else
     warn "Public domain is not configured"
   fi
+}
+connected_ais() {
+  header
+  printf "\n${C_BOLD}  CONNECTED AIS${C_RESET}\n\n"
+  info "OAuth clients (ChatGPT, Claude and similar):"
+  auth_cli oauth.py list-clients || warn "Could not list OAuth clients; run Update Moory first."
+  printf "\n"
+  info "Agent tokens:"
+  auth_cli identity.py list || warn "Could not list agent tokens; run Update Moory first."
+  footer
+}
+revoke_ai_connection() {
+  header
+  printf "\n${C_BOLD}  REVOKE AN AI CONNECTION${C_RESET}\n\n"
+  printf "  1) OAuth client (ChatGPT, Claude and similar)\n"
+  printf "  2) Agent token\n"
+  printf "  0) Back\n\n"
+  local kind id
+  kind=$(ask "Choose an option")
+  case "$kind" in
+    1) id=$(ask "OAuth client ID from Connected AIs") ;;
+    2) id=$(ask "Agent token ID from Connected AIs") ;;
+    0) return ;;
+    *) warn "Invalid option"; return ;;
+  esac
+  if [[ ! $id =~ ^[A-Za-z0-9._-]+$ ]]; then
+    warn "Invalid ID; nothing was revoked"
+    return
+  fi
+  if ! confirm "Revoke '$id'? That AI will lose access"; then
+    warn "Nothing was revoked"
+    return
+  fi
+  if [[ $kind == 1 ]]; then
+    auth_cli oauth.py revoke-client "$id" && ok "OAuth client revoked"
+  else
+    auth_cli identity.py revoke "$id" && ok "Agent token revoked"
+  fi
+  footer
+}
+connection_menu() {
+  need_root
+  while true; do
+    header
+    printf "\n${C_BOLD}  CONNECTION INFO / CONNECT AN AI${C_RESET}\n\n"
+    connection_addresses
+    printf "\n  1) Connect an AI (one-time approval code)\n"
+    printf "  2) Connected AIs\n"
+    printf "  3) Revoke an AI connection\n"
+    printf "  4) Connection details & tokens\n"
+    printf "  0) Back\n\n"
+    local choice; choice=$(ask "Choose an option")
+    case "$choice" in
+      1)
+        if [[ -n $DOMAIN ]]; then
+          auth_cli oauth.py approve-code || warn "Could not create an approval code; run Update Moory first."
+        else
+          warn "Public domain is not configured"
+        fi
+        pause ;;
+      2) connected_ais; pause ;;
+      3) revoke_ai_connection; pause ;;
+      4) show_connection_details; pause ;;
+      0) return ;;
+      *) warn "Invalid option"; sleep 1 ;;
+    esac
+  done
+}
+show_connection_details() {
+  need_root; header
   printf "\n${C_BOLD}  CONNECTION DETAILS${C_RESET}\n\n"
   if [[ -n $DOMAIN ]]; then info "MCP URL: https://${AUTHORITY}/mcp"; else warn "Public domain is not configured"; fi
   if [[ -r /etc/moory/caddy.env ]]; then
@@ -664,7 +729,7 @@ render_menu() {
   menu_box_bottom
   menu_box_top 'CONNECTION & SECURITY'
   menu_box_item 15 'GitHub authentication'
-  menu_box_item 16 'Connect an AI'
+  menu_box_item 16 'Connection info'
   menu_box_item 17 'Rotate Bearer token'
   menu_box_item 18 'Domain, port & HTTPS'
   menu_box_bottom
@@ -715,7 +780,7 @@ main_menu() {
       13) test_execution_status_menu; pause;;
       14) recent_test_jobs; pause;;
       15) /usr/local/bin/moory-setup; pause;;
-      16) show_connection; pause;; 17) rotate_token; pause;;
+      16) connection_menu;; 17) rotate_token; pause;;
       18) configure_endpoint; pause;;
       19) domain=$(ask "Lab domain (separate from Moory)"); /opt/moory/scripts/install-lab.sh "$domain"; pause;;
       20) domain=$(ask "Lab domain"); /opt/moory/scripts/configure-lab-caddy.sh "$domain"; pause;;
@@ -939,6 +1004,6 @@ test_execution_cli() {
 }
 
 case ${1:-menu} in
-  menu) main_menu;; status) system_status;; add) add_project;; list) list_projects;; remove) remove_project;; logs) show_logs;; restart) restart_service;; connection) show_connection;; fetch) safe_fetch_menu;; backup) backup_config;; restore) restore_config;; rotate-token) rotate_token;; update) need_root; /usr/local/lib/moory/update.sh;; token) shift; auth_cli identity.py "$@";; oauth) shift; auth_cli oauth.py "$@";; lab-install) /opt/moory/scripts/install-lab.sh "${2:-}";; lab-enable) /opt/moory/scripts/configure-lab-caddy.sh "${2:-}";; test-execution) shift; test_execution_cli "$@";;
-  *) echo "Usage: moory [menu|transfer|status|add|list|remove|logs|restart|connection|fetch|backup|restore|rotate-token|update|token create|list|revoke|rotate|oauth enroll-passkey|list-clients|revoke-client|report|lab-install DOMAIN|lab-enable DOMAIN|test-execution status|self-test|enable|disable|provision|resources|set-resources CPU_CORES RAM_MB|apply-resources]"; exit 2;;
+  menu) main_menu;; status) system_status;; add) add_project;; list) list_projects;; remove) remove_project;; logs) show_logs;; restart) restart_service;; connection) connection_menu;; fetch) safe_fetch_menu;; backup) backup_config;; restore) restore_config;; rotate-token) rotate_token;; update) need_root; /usr/local/lib/moory/update.sh;; token) shift; auth_cli identity.py "$@";; oauth) shift; auth_cli oauth.py "$@";; lab-install) /opt/moory/scripts/install-lab.sh "${2:-}";; lab-enable) /opt/moory/scripts/configure-lab-caddy.sh "${2:-}";; test-execution) shift; test_execution_cli "$@";;
+  *) echo "Usage: moory [menu|transfer|status|add|list|remove|logs|restart|connection|fetch|backup|restore|rotate-token|update|token create|list|revoke|rotate|oauth enroll-passkey|approve-code|connect|list-clients|revoke-client|report|lab-install DOMAIN|lab-enable DOMAIN|test-execution status|self-test|enable|disable|provision|resources|set-resources CPU_CORES RAM_MB|apply-resources]"; exit 2;;
 esac
