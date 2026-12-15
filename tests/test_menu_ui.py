@@ -213,7 +213,7 @@ class MenuUITests(unittest.TestCase):
         self.assertIn('https://lab.example.org/mcp',hidden)
         self.assertNotIn('old-placeholder',hidden)
         self.assertNotIn('lab-placeholder',hidden)
-        lab_only = self.run_shell('\nconfirm() { [[ "$1" == *"lab token"* ]]; }; show_connection_details\n')
+        lab_only = self.run_shell('\nconfirm() { [[ "$1" == *"Moory Desktop token"* ]]; }; show_connection_details\n')
         self.assertNotIn('old-placeholder',lab_only)
         self.assertIn('lab-placeholder',lab_only)
         old_only = self.run_shell('\nconfirm() { [[ "$1" == *"Moory token"* ]]; }; show_connection_details\n')
@@ -223,7 +223,7 @@ class MenuUITests(unittest.TestCase):
     def test_without_lab_is_graceful(self):
         self.lab.unlink()
         out = self.run_shell('\nconfirm() { return 1; }; show_connection_details\n')
-        self.assertIn('Laptop lab is not installed',out)
+        self.assertIn('Moory Desktop is not installed',out)
         self.assertNotIn('lab-placeholder',out)
 
     def test_no_persian_in_menu_or_cli_output(self):
