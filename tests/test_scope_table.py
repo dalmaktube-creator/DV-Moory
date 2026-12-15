@@ -113,6 +113,73 @@ class ScopeTableTests(unittest.TestCase):
         self.assertEqual(masked, ordinary)
         self.assertEqual(spans, [])
 
+    def test_scanner_variants_fourth_check(self):
+        # Samples are built dynamically so this file itself does
+        # not contain secret-looking literals.
+        samples = [
+            "gh" + prefix + "_" + "a" * 36
+            for prefix in ("p", "o", "u", "s", "r")
+        ] + [
+            "https://user:" + "pass" + "@example.test/x",
+            "postgres://user:" + "pass" + "@db.test/app",
+            "Authorization: Bearer " + "a" * 32,
+            "MOORY_TOKEN=" + '"' + "a" * 32 + '"',
+            "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN " + "DSA PRIVATE KEY-----",
+            "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----",
+        ]
+        import subprocess
+        for sample in samples:
+            self.assertTrue(
+                re.search(self.m.SECRET_PATTERN, sample,
+                          re.IGNORECASE), sample[:20])
+            proc = subprocess.run(
+                ["grep", "-E", "-e", self.m.GIT_SECRET_PATTERN],
+                input=sample, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, sample[:20])
+            masked, spans = self.m._mask_sensitive_text(
+                f"value {sample} end")
+            self.assertNotIn(sample, masked, sample[:20])
+            self.assertTrue(spans, sample[:20])
+        # Fixed-length patterns must mask the whole longer string,
+        # not leave a suffix behind.
+        for sample in ("AKIA" + "A" * 20, "npm_" + "a" * 40,
+                       "AIza" + "a" * 40):
+            masked, _spans = self.m._mask_sensitive_text(
+                f"value {sample} end")
+            self.assertNotIn(sample[-8:], masked, sample[:8])
+
+    def test_titles_commit_message_and_patch_added_lines(self):
+        token = "moory_" + "a1b2c3d4_" + "x" * 43
+        with self.assertRaises(ValueError):
+            self.m.validate_title(f"fix {token}")
+        self.assertEqual(
+            self.m.validate_title("fix the thing"), "fix the thing")
+        result = self.m.commit_changes("dv-moory", f"fix {token}")
+        self.assertEqual(result["error_code"], "secret_detected")
+        # Removing an existing secret via patch stays possible;
+        # adding one is blocked. Scan runs before project guard,
+        # so the removal patch must not fail as secret_detected.
+        def patch(sign):
+            return (
+                "diff --git a/a.txt b/a.txt\n"
+                "--- a/a.txt\n+++ b/a.txt\n"
+                "@@ -1,1 +1,1 @@\n"
+                f"{sign}{token}\n"
+                f"{'+' if sign == '-' else '-'}clean\n")
+        removed = self.m.apply_unified_patch(
+            "dv-moory", patch("-"), check_only=True)
+        self.assertNotEqual(
+            removed.get("error_code"), "secret_detected")
+        added = self.m.apply_unified_patch(
+            "dv-moory", patch("+"), check_only=True)
+        self.assertEqual(added["error_code"], "secret_detected")
+        # Commit scan must not skip binary files.
+        import inspect
+        source = inspect.getsource(self.m.commit_changes)
+        self.assertIn('"grep", "--cached"', source)
+        self.assertNotIn('"-I"', source)
+
 
 if __name__ == "__main__":
     unittest.main()

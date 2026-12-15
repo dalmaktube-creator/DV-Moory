@@ -19,6 +19,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_STYLE = {"test_runtime_security.py", "test_static_security.py"}
 OUTSIDE_TESTS = {"desktop-worker/tests/test_signed_exec.py"}
+# Production modules that happen to be named test_*.py; enumerated
+# explicitly so a new test file under src/ cannot hide behind a
+# blanket src/ exemption and silently never run.
+PRODUCTION_TEST_MODULES = {
+    "src/moory/test_activation.py",
+    "src/moory/test_broker.py",
+    "src/moory/test_profiles.py",
+    "src/moory/test_runner.py",
+}
 
 
 def contributes_tests(path: Path) -> bool:
@@ -41,15 +50,45 @@ def contributes_tests(path: Path) -> bool:
     # emptying one must fail the guard, not pass by basename.
     if path.name not in SCRIPT_STYLE:
         return False
-    stack = list(tree.body)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Assert):
-            return True
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                 ast.ClassDef)):
-            stack.extend(ast.iter_child_nodes(node))
-    return False
+    # Only asserts that actually execute at import count: a dead
+    # assert under `if False:`, `if __name__ == "__main__":` or a
+    # swallowed `except AssertionError: pass` runs nothing under
+    # discover and must not satisfy the guard.
+    def live(body) -> bool:
+        for node in body:
+            if isinstance(node, ast.Assert):
+                return True
+            if isinstance(node, ast.If):
+                test = node.test
+                if isinstance(test, ast.Constant):
+                    if live(node.body if test.value else node.orelse):
+                        return True
+                elif "__main__" in ast.unparse(test):
+                    if live(node.orelse):
+                        return True
+                continue
+            if isinstance(node, ast.Try):
+                swallowed = any(
+                    handler.type is None
+                    or "AssertionError" in ast.unparse(handler.type)
+                    or "Exception" in ast.unparse(handler.type)
+                    for handler in node.handlers)
+                if not swallowed and live(node.body):
+                    return True
+                if live(node.finalbody):
+                    return True
+                continue
+            if isinstance(node, (ast.With, ast.For, ast.AsyncFor)):
+                if live(node.body):
+                    return True
+                continue
+            if isinstance(node, ast.While):
+                if not (isinstance(node.test, ast.Constant)
+                        and not node.test.value) and live(node.body):
+                    return True
+                continue
+        return False
+    return live(tree.body)
 
 
 class TestDiscoveryTests(unittest.TestCase):
@@ -64,10 +103,19 @@ class TestDiscoveryTests(unittest.TestCase):
             self.assertNotIn("tests/test_", line)
 
     def test_every_test_file_is_discoverable(self):
-        files = sorted((ROOT / "tests").glob("test_*.py"))
+        # Recursive: a nested tests/sub/test_x.py without a package
+        # is not discovered and must fail here, not orphan silently.
+        files = sorted((ROOT / "tests").rglob("test_*.py"))
         self.assertGreaterEqual(len(files), 40)
         for path in files:
-            self.assertTrue(path.name.startswith("test_"), path)
+            self.assertEqual(
+                path.parent, ROOT / "tests",
+                f"{path.relative_to(ROOT)} is nested; discover "
+                "only runs top-level tests/test_*.py")
+        # The *_test.py suffix style is never discovered either.
+        suffix = [p.relative_to(ROOT).as_posix()
+                  for p in ROOT.rglob("*_test.py")]
+        self.assertEqual(suffix, [])
 
     def test_every_test_file_contributes_tests(self):
         for path in sorted((ROOT / "tests").glob("test_*.py")):
@@ -101,12 +149,25 @@ class TestDiscoveryTests(unittest.TestCase):
                 probe = Path(tmp) / name
                 probe.write_text(body)
                 self.assertFalse(contributes_tests(probe), name)
+            # Dead asserts in a script-style file run nothing.
+            for body in (
+                "if False:\n    assert False\n",
+                "if __name__ == '__main__':\n    assert False\n",
+                "try:\n    assert False\n"
+                "except AssertionError:\n    pass\n",
+            ):
+                probe = Path(tmp) / "test_runtime_security.py"
+                probe.write_text(body)
+                self.assertFalse(contributes_tests(probe), body)
+            probe.write_text("assert True\n")
+            self.assertTrue(contributes_tests(probe))
 
     def test_no_unlisted_test_files_outside_tests_dir(self):
         found = set()
         for path in ROOT.rglob("test_*.py"):
             rel = path.relative_to(ROOT).as_posix()
-            if rel.startswith(("tests/", "src/")):
+            if rel.startswith("tests/") \
+                    or rel in PRODUCTION_TEST_MODULES:
                 continue
             found.add(rel)
         self.assertEqual(found, OUTSIDE_TESTS)
