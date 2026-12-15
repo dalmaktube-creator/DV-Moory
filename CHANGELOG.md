@@ -1,6 +1,31 @@
 # Changelog
 
-## 2.1.0 — unreleased
+## 2.2.0 — unreleased
+
+- **Every test runs in CI.** `scripts/test.sh` auto-discovers all test
+  files; a hand-maintained list had silently orphaned 8 files (95
+  tests: update, healthcheck, lab-queue and transfer gates). The
+  orphaned tests were fixed at the root: stale bootstrap/healthcheck
+  expectations, idempotent lab-health repair, and explicit
+  `MOORY_PUBLIC_IP` documentation ranges no longer falling through
+  to an echo service.
+- **Secret scanner knows Moory's own tokens.** Per-agent
+  (`moory_…`), OAuth access/refresh tokens and JWTs are now caught
+  in patches, commits and read masking.
+- **Explicit tool-scope table.** All 138 tools carry an explicit
+  read/write/admin/execute scope instead of inheriting one from
+  their name; behaviour is unchanged and unknown tools fail closed.
+- **Admission control.** Heavy tools share a small gate and all
+  tools a global concurrency cap; excess load gets a retryable
+  `tool_busy` instead of piling up on a quarter-core server.
+- **Faster reads and search.** Secret masking is cached by content
+  hash, the worktree fingerprint uses one porcelain-v2 status call,
+  and search previews verify candidate paths in one git call.
+- **Symbol index single-flight.** Concurrent cold builds for one
+  project no longer parse the tree twice; builds have a deadline
+  and assembly no longer holds the shared cache lock.
+
+## 2.1.0 — 2026-12-15
 
 - **Moory Desktop rename (display only).** The optional isolated VM worker
   formerly shown as "Laptop Lab" / "Moory Lab" is now **Moory Desktop** in
