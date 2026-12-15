@@ -573,6 +573,11 @@ mcp = CompactMCPServer(
         "offline on a snapshot with hard caps and never replaces full CI. A dirty tree that must be "
         "abandoned is recovered with discard_local_changes: preview first (check_only), then execute "
         "with its required_confirmation; untracked files need include_untracked=true. "
+        "Before pushing Python changes, select the affected tests with affected_tests and, when "
+        "moory:execute and an enabled profile are available, run them with run_tests; full CI "
+        "remains the final gate. Code for test discoverability: prefer direct imports over "
+        "dynamic/hidden loading, name tests test_foo.py for foo.py, and keep modules small and "
+        "focused instead of giant central files. "
         + OPERATION_AUTHORIZATION_GUIDANCE
     ),
 )
@@ -1989,8 +1994,14 @@ def moory_capabilities() -> dict:
             "escalate to evidence and read exact target lines",
             "dry-run and apply a bounded patch",
             "validate and review the diff",
+            "before pushing Python changes, select affected tests with affected_tests and run them with run_tests when moory:execute and an enabled profile are available; full CI remains the final gate",
             "commit, push, and inspect CI",
         ],
+        "test_discoverability": (
+            "Code so affected tests stay findable: prefer direct imports over dynamic/hidden "
+            "loading, name tests test_foo.py for foo.py, and keep modules small and focused "
+            "instead of giant central files."
+        ),
         "test_execution": "run_tests/test_job_status/cancel_test_job require the separate moory:execute scope and an operator-enabled profile (see list_projects test_profiles); the agent sends only profile_id and Python test-file selectors, execution is offline on a read-only snapshot in a systemd sandbox (operator-allocated CPU/RAM, default 1 core/1024MB, minimum 0.25 core/256MB, maximum server capacity; 5 minutes, one job server-wide), results parse unittest output with up to 3 root causes at summary/evidence/full detail, and full CI remains the final gate. Disabled by default.",
         "heavy_work": "Use GitHub Actions for APKs, binaries, emulators, matrices, and long tests; sandboxed run_tests is only for the enabled python-unit profile.",
     }

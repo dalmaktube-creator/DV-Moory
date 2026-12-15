@@ -51,6 +51,21 @@ class Discoverability(unittest.TestCase):
                       "name-only", "review_diff", "root causes", "expected_head"):
             self.assertIn(token, text)
 
+    def test_capabilities_teach_test_workflow_and_discoverability(self):
+        caps = self.m.moory_capabilities()
+        workflow = " ".join(caps["change_workflow"])
+        for token in ("before pushing", "affected_tests", "run_tests",
+                      "moory:execute", "full CI remains the final gate"):
+            self.assertIn(token, workflow)
+        guidance = caps["test_discoverability"]
+        for token in ("direct imports", "dynamic/hidden loading",
+                      "test_foo.py", "foo.py", "small and focused",
+                      "giant central files"):
+            self.assertIn(token, guidance)
+        for token in ("Before pushing Python changes", "affected_tests",
+                      "run_tests", "direct imports", "test_foo.py"):
+            self.assertIn(token, self.m.mcp.instructions)
+
 
 if __name__ == "__main__":
     unittest.main()
