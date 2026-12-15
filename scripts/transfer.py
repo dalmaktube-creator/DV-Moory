@@ -849,24 +849,22 @@ def _explicit_ip(value: str) -> str:
     tests, which silently fell through to an echo service and could
     pin the bootstrap to a different address than configured. The
     TLS hostname + certificate pin still protect the token, so an
-    explicit address only needs to not be private/loopback/local.
+    explicit address may be global or documentation space only.
+    (Checking is_private instead let CGNAT 100.64.0.0/10 through:
+    it is neither private nor global in ipaddress.)
     """
     import ipaddress
     try:
         ip = ipaddress.ip_address((value or "").strip())
     except ValueError:
         return ""
-    if ip.is_loopback or ip.is_link_local or ip.is_multicast \
-            or ip.is_unspecified:
-        return ""
-    if ip.is_private and not ip.is_global:
-        # Documentation ranges report is_private in modern Python;
-        # real RFC1918/ULA space must still be rejected.
-        nets = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
-                "2001:db8::/32")
-        if not any(ip in ipaddress.ip_network(n) for n in nets):
-            return ""
-    return str(ip)
+    if ip.is_global:
+        return str(ip)
+    nets = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
+            "2001:db8::/32")
+    if any(ip in ipaddress.ip_network(n) for n in nets):
+        return str(ip)
+    return ""
 
 
 def detect_public_ip(layout: Layout | None = None) -> str:
