@@ -244,7 +244,7 @@ class OAuthTests(unittest.TestCase):
             "GET", "/oauth/authorize", query=query)
         page = payload.decode()
         self.assertEqual(status, 200)
-        self.assertIn("one-time code", page)
+        self.assertIn("16 Connect an AI", page)
         self.assertIn("off by default", page)
         self.assertNotIn("name=scope_write checked", page)
 
