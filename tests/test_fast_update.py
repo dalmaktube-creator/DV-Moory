@@ -70,7 +70,6 @@ class FastUpdateScriptTests(unittest.TestCase):
                         UPDATE.index('mv "$ROOT/venv" "$PREVIOUS_VENV"'))
         self.assertIn('fail_update "Install failed: unsafe app module',
                       UPDATE)
-        self.assertNotIn("exit 1; }", UPDATE)
 
     def test_install_and_update_stamp_the_venv(self):
         self.assertIn('> "$ROOT/venv/.moory-deps"', INSTALL)

@@ -28,9 +28,12 @@ def contributes_tests(path: Path) -> bool:
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             bases = [ast.unparse(b) for b in node.bases]
-            if any(b == "TestCase" or b.endswith(".TestCase")
-                   for b in bases):
-                if any(isinstance(n, ast.FunctionDef)
+            names = {b.rsplit(".", 1)[-1] for b in bases}
+            if names & {"TestCase", "IsolatedAsyncioTestCase"}:
+                kinds = (ast.FunctionDef, ast.AsyncFunctionDef) \
+                    if "IsolatedAsyncioTestCase" in names \
+                    else (ast.FunctionDef,)
+                if any(isinstance(n, kinds)
                        and n.name.startswith("test_")
                        for n in node.body):
                     return True
