@@ -247,6 +247,10 @@ class OAuthTests(unittest.TestCase):
         self.assertIn("16 Connection info", page)
         self.assertIn("1 Connect an AI", page)
         self.assertIn("off by default", page)
+        self.assertIn("prefers-color-scheme:dark", page)
+        self.assertIn("width=device-width", page)
+        self.assertIn('class="card"', page)
+        self.assertIn("Approve with code", page)
         self.assertNotIn("name=scope_write checked", page)
 
     def test_passkey_enroll_and_login(self):

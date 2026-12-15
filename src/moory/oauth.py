@@ -50,6 +50,73 @@ SESSION_TTL = 3600
 OWNER_CODE_TTL = 600
 OWNER_CODE_MAX_ATTEMPTS = 5
 
+_PAGE_CSS = """
+:root{color-scheme:light dark;--bg:#eef3f1;--card:#ffffff;--ink:#14201c;--muted:#5b6b66;
+--line:#dce6e1;--accent:#0f766e;--accent-ink:#ffffff;--soft:#e6f4f1;--code:#f1f5f3;
+--danger:#b42318;--ok:#067647;--shadow:0 24px 60px rgba(16,42,36,.14)}
+@media (prefers-color-scheme:dark){:root{--bg:#0b100f;--card:#141b19;--ink:#edf4f1;
+--muted:#9db0a8;--line:#26332f;--accent:#2dd4bf;--accent-ink:#06231f;--soft:#122a26;
+--code:#0e1513;--danger:#f97066;--ok:#32d583;--shadow:0 24px 60px rgba(0,0,0,.45)}}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;
+padding:28px 16px;background:radial-gradient(900px 500px at 50% -10%,var(--soft),transparent),var(--bg);
+color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.card{width:100%;max-width:480px;background:var(--card);border:1px solid var(--line);
+border-radius:24px;box-shadow:var(--shadow);padding:34px 34px 30px}
+.card.wide{max-width:860px}
+.brand{display:flex;align-items:center;gap:10px;margin-bottom:26px;font-weight:700;letter-spacing:.14em;font-size:13px}
+.mark{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--accent);
+color:var(--accent-ink);font-size:19px;font-weight:800;letter-spacing:0}
+h1{font-size:30px;line-height:1.15;margin:0 0 10px;letter-spacing:-.02em}
+h2{font-size:17px;margin:0 0 8px}.sub{color:var(--muted);margin:0 0 22px}
+.steps{background:var(--soft);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin:0 0 18px}
+.steps p{margin:0}.steps b{color:var(--ink)}
+label.field{display:block;font-size:13px;font-weight:650;margin:0 0 8px;color:var(--muted)}
+.coderow{display:flex;gap:10px}
+input[type=text],input:not([type]){width:100%;padding:13px 14px;border:1px solid var(--line);
+border-radius:12px;background:var(--code);color:var(--ink);font-size:20px;letter-spacing:.22em;text-align:center}
+input:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
+button{font:inherit;font-weight:650;border-radius:12px;padding:13px 18px;cursor:pointer;border:1px solid transparent}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.primary{background:var(--accent);color:var(--accent-ink);white-space:nowrap}
+.primary:hover{filter:brightness(1.07)}
+.ghost{background:transparent;color:var(--ink);border-color:var(--line)}
+.ghost:hover{background:var(--soft)}
+.wide-btn{width:100%;margin-top:12px}
+.divider{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:13px;margin:20px 0}
+.divider:before,.divider:after{content:"";flex:1;height:1px;background:var(--line)}
+#status{min-height:24px;margin:14px 0 0;font-size:14px}
+#status.ok{color:var(--ok)}#status.err{color:var(--danger)}
+.access{display:grid;gap:10px;margin:4px 0 20px}
+.access label{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--line);
+border-radius:14px;padding:14px 16px;cursor:pointer;background:var(--card)}
+.access label:has(input:checked){border-color:var(--accent);background:var(--soft)}
+.access input{margin-top:3px;width:18px;height:18px;accent-color:var(--accent)}
+.access small{display:block;color:var(--muted)}
+.actions{display:flex;gap:10px}.actions .primary{flex:1}
+.foot{color:var(--muted);font-size:13px;margin:18px 0 0;text-align:center}
+.url{background:var(--code);border:1px solid var(--line);border-radius:14px;padding:14px 16px;
+font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;overflow-wrap:anywhere;margin:0 0 18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:18px}
+.tile{border:1px solid var(--line);border-radius:16px;padding:18px;background:var(--card)}
+.tile p{color:var(--muted);margin:6px 0 0;font-size:14px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em;background:var(--code);
+padding:2px 6px;border-radius:6px}
+pre{background:var(--code);border:1px solid var(--line);border-radius:12px;padding:12px;
+overflow:auto;font-size:13px;margin:10px 0 0}
+@media (max-width:560px){body{padding:14px 10px}.card{padding:26px 20px 22px;border-radius:20px}
+h1{font-size:26px}.coderow{flex-direction:column}.coderow .primary{width:100%}}
+"""
+
+
+def _page(title: str, body: str, wide: bool = False) -> str:
+    cls = "card wide" if wide else "card"
+    return f"""<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>{html.escape(title)}</title><style>{_PAGE_CSS}</style></head><body>
+<main class="{cls}"><div class=brand><span class=mark>M</span>MOORY</div>
+{body}</main></body></html>"""
+
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -574,45 +641,53 @@ class OAuthHandler:
             scope.get("query_string", b"").decode()).items()}
         valid, error = self._validate_authorize(params)
         if valid is None:
-            await self._html(send, 400, f"<h1>Moory OAuth</h1><p>{html.escape(error)}</p>")
+            await self._html(send, 400, _page("Moory — error", f"<h1>Connection problem</h1><p class=sub>{html.escape(error)}</p>"))
             return
         client = valid["client"]
         hidden = "".join(
             f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
             for k, v in params.items())
-        page = f"""<!doctype html><html><head><meta charset=utf-8>
-<title>Moory — authorize</title></head><body>
-<h1>Authorize {html.escape(client['client_name'])}</h1>
-<p>This client asks to connect to your Moory server.</p>
+        body = f"""<h1>Authorize {html.escape(client['client_name'])}</h1>
+<p class=sub>{html.escape(client['client_name'])} asks to connect to your Moory server.
+Approve only if you started this connection.</p>
+<div class=steps><p><b>Owner approval.</b> In the Moory menu choose
+<b>16 Connection info</b>, then <b>1 Connect an AI</b>, and type the short
+code here. It works once and expires in 10 minutes.</p></div>
 <div id=login>
-<p>Owner approval: in the Moory menu choose <b>16 Connection info</b>, then <b>1 Connect an AI</b>,
-then type the short code here. It works once and expires in 10 minutes.</p>
-<input id=ownercode inputmode=numeric autocomplete=one-time-code
+<label class=field for=ownercode>One-time owner code</label>
+<div class=coderow>
+<input id=ownercode type=text inputmode=numeric autocomplete=one-time-code
  placeholder="8-digit code" maxlength=9>
-<button id=codego type=button>Approve with code</button>
-<p>Optional: <button id=passkey type=button>Sign in with passkey</button></p>
-<p id=status></p></div>
+<button id=codego class=primary type=button>Approve with code</button></div>
+<button id=passkey class="ghost wide-btn" type=button>Sign in with passkey (optional)</button>
+<p id=status aria-live=polite></p></div>
+<div class=divider>Access</div>
 <form method=post action=/oauth/authorize id=consent>
 {hidden}
-<label><input type=checkbox name=scope_read checked disabled> Read (moory:read)</label><br>
-<label><input type=checkbox name=scope_write> Write (moory:write) — off by default</label><br>
-<button name=decision value=approve>Approve</button>
-<button name=decision value=deny>Decline</button>
+<div class=access>
+<label><input type=checkbox name=scope_read checked disabled>
+<span><b>Read</b> <code>moory:read</code><small>See projects and code. Recommended.</small></span></label>
+<label><input type=checkbox name=scope_write>
+<span><b>Write</b> <code>moory:write</code><small>Change code and push — off by default.</small></span></label>
+</div>
+<div class=actions>
+<button class=primary name=decision value=approve>Approve</button>
+<button class=ghost name=decision value=deny>Decline</button></div>
 </form>
+<p class=foot>You can revoke this connection any time in the Moory menu.</p>
 <script>
+const say=(t,ok)=>{{const st=document.getElementById('status');st.textContent=t;st.className=ok?'ok':'err';}};
 document.getElementById('codego').onclick=async()=>{{
- const status=document.getElementById('status');
  try{{
   const code=document.getElementById('ownercode').value.trim();
   const res=await fetch('/oauth/owner-code/verify',{{method:'POST',
    headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{code}})}});
-  status.textContent=res.ok?'Approved. Now choose access and press Approve.':'Code is wrong or expired. Get a new code from the Moory menu.';
- }}catch(e){{status.textContent='Approval failed: '+e.message;}}
+  say(res.ok?'Approved. Now choose access and press Approve.':'Code is wrong or expired. Get a new code from the Moory menu.',res.ok);
+ }}catch(e){{say('Approval failed: '+e.message,false);}}
 }};
 const b64u=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0));
 const enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
 document.getElementById('passkey').onclick=async()=>{{
- const status=document.getElementById('status');
  try{{
   const opts=await (await fetch('/oauth/passkey/authenticate/options',{{method:'POST'}})).json();
   opts.challenge=b64u(opts.challenge);
@@ -622,23 +697,24 @@ document.getElementById('passkey').onclick=async()=>{{
     authenticatorData:enc(cred.response.authenticatorData),signature:enc(cred.response.signature)}}}};
   const res=await fetch('/oauth/passkey/authenticate/verify',{{method:'POST',
     headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}});
-  status.textContent=res.ok?'Signed in. Now choose access and press Approve.':'Passkey sign-in failed.';
- }}catch(e){{status.textContent='Passkey sign-in failed: '+e.message;}}
+  say(res.ok?'Signed in. Now choose access and press Approve.':'Passkey sign-in failed.',res.ok);
+ }}catch(e){{say('Passkey sign-in failed: '+e.message,false);}}
 }};
-</script></body></html>"""
+</script>"""
+        page = _page("Moory — authorize", body)
         await self._html(send, 200, page)
 
     async def _authorize_submit(self, scope, receive, send) -> None:
         if self.base and self._headers(scope).get("origin") not in {None, self.base}:
-            await self._html(send, 403, "<h1>Cross-origin request rejected</h1>")
+            await self._html(send, 403, _page("Moory — error", "<h1>Request rejected</h1><p class=sub>Cross-origin request rejected.</p>"))
             return
         form = await self._form(receive)
         if not self._session_ok(scope):
-            await self._html(send, 401, "<h1>Approve with the owner code first</h1><p>Moory menu: 16 Connection info, then 1 Connect an AI.</p>")
+            await self._html(send, 401, _page("Moory — approve first", "<h1>Approve first</h1><p class=sub>Approve with the owner code first. Moory menu: <b>16 Connection info</b>, then <b>1 Connect an AI</b>.</p>"))
             return
         valid, error = self._validate_authorize(form)
         if valid is None:
-            await self._html(send, 400, f"<h1>Moory OAuth</h1><p>{html.escape(error)}</p>")
+            await self._html(send, 400, _page("Moory — error", f"<h1>Connection problem</h1><p class=sub>{html.escape(error)}</p>"))
             return
         redirect = form["redirect_uri"]
         query = {"iss": self.base}
@@ -710,39 +786,38 @@ document.getElementById('passkey').onclick=async()=>{{
     async def _connect_page(self, send) -> None:
         base = html.escape(self.base or "https://YOUR-MOORY-DOMAIN")
         mcp = f"{base}/mcp"
-        page = f"""<!doctype html><html lang=en><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>Connect an AI to Moory</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.55}}
-code,pre{{background:#f2f2f2;border-radius:6px}}code{{padding:2px 6px}}pre{{padding:12px;overflow:auto}}
-.card{{border:1px solid #ddd;border-radius:12px;padding:14px 16px;margin:14px 0}}</style></head><body>
-<h1>Connect an AI to Moory</h1>
-<p>One address for every AI:</p><pre>{mcp}</pre>
-<p><b>Safe default:</b> read-only. Write is off unless you tick it while approving.
-No passkey is required: when an AI asks to connect, open the Moory menu,
-choose <b>16 Connection info</b>, then <b>1 Connect an AI</b>, and type the short one-time code on the approval page.</p>
-<div class=card><h2>ChatGPT / Claude</h2>
+        body = f"""<h1>Connect an AI to Moory</h1>
+<p class=sub>One address for every AI. Paste it into the client, then approve
+with the short owner code — no token to copy, no passkey required.</p>
+<p class=url>{mcp}</p>
+<div class=steps><p><b>Safe default: read-only.</b> Write stays off unless you
+tick it while approving. When an AI asks to connect, open the Moory menu,
+choose <b>16 Connection info</b>, then <b>1 Connect an AI</b>, and type the
+one-time code on the approval page.</p></div>
+<div class=grid>
+<div class=tile><h2>ChatGPT / Claude</h2>
 <p>Add a custom connector / custom MCP server and paste only this URL:</p><pre>{mcp}</pre>
-<p>Then approve with the owner code. No token to copy.</p></div>
-<div class=card><h2>Claude Code</h2><pre>claude mcp add --transport http moory {mcp}</pre>
+<p>Then approve with the owner code.</p></div>
+<div class=tile><h2>Claude Code</h2><pre>claude mcp add --transport http moory {mcp}</pre>
 <p>Then run <code>/mcp</code> and sign in in the browser with the owner code.</p></div>
-<div class=card><h2>Codex</h2><p>Add to <code>~/.codex/config.toml</code>:</p>
+<div class=tile><h2>Codex</h2><p>Add to <code>~/.codex/config.toml</code>:</p>
 <pre>[mcp_servers.moory]
 url = "{mcp}"</pre><p>Then run <code>codex mcp login moory</code> and approve with the owner code.</p></div>
-<div class=card><h2>Cursor / VS Code</h2><p>Add this MCP server entry:</p>
+<div class=tile><h2>Cursor / VS Code</h2><p>Add this MCP server entry:</p>
 <pre>{{"mcpServers":{{"moory":{{"url":"{mcp}"}}}}}}</pre>
 <p>Cursor: <code>~/.cursor/mcp.json</code>. VS Code: <code>.vscode/mcp.json</code>
 (use <code>"servers"</code> instead of <code>"mcpServers"</code> there).
 Sign in in the browser with the owner code when asked.</p></div>
-<div class=card><h2>Gemini CLI</h2><p>Add to <code>~/.gemini/settings.json</code>:</p>
+<div class=tile><h2>Gemini CLI</h2><p>Add to <code>~/.gemini/settings.json</code>:</p>
 <pre>{{"mcpServers":{{"moory":{{"httpUrl":"{mcp}"}}}}}}</pre>
 <p>Then run <code>/mcp auth moory</code> and approve with the owner code.</p></div>
-<div class=card><h2>Other MCP clients / Muse</h2>
+<div class=tile><h2>Other MCP clients / Muse</h2>
 <p>Use the same URL with OAuth if the client supports it. If it only accepts a
 fixed token, create a separate limited token in the Moory menu/server
 (<code>moory token create NAME --scopes moory:read --projects '*'</code>)
 and paste it only into that client's private token form — never into chat.</p></div>
-</body></html>"""
+</div>"""
+        page = _page("Connect an AI to Moory", body, wide=True)
         await self._html(send, 200, page)
 
     @staticmethod
@@ -840,12 +915,13 @@ and paste it only into that client's private token form — never into chat.</p>
         return self.store.mutate(pop)
 
     async def _enroll_page(self, scope, send) -> None:
-        page = """<!doctype html><html><head><meta charset=utf-8>
-<title>Moory — enroll passkey</title></head><body>
-<h1>Enroll owner passkey</h1>
-<p>Enter the one-time enrollment code from <code>moory token enroll-passkey</code>.</p>
-<input id=code placeholder="enrollment code">
-<button id=go type=button>Create passkey</button><p id=status></p>
+        body = """<h1>Enroll owner passkey</h1>
+<p class=sub>Enter the one-time enrollment code from
+<code>moory token enroll-passkey</code>.</p>
+<label class=field for=code>Enrollment code</label>
+<div class=coderow><input id=code type=text placeholder="enrollment code">
+<button id=go class=primary type=button>Create passkey</button></div>
+<p id=status aria-live=polite></p>
 <script>
 const b64u=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0));
 const enc=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
@@ -863,9 +939,11 @@ document.getElementById('go').onclick=async()=>{
   const res=await fetch('/oauth/passkey/register/verify',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   status.textContent=res.ok?'Passkey enrolled.':'Enrollment failed.';
- }catch(e){status.textContent='Enrollment failed: '+e.message;}
+  status.className=res.ok?'ok':'err';
+ }catch(e){status.textContent='Enrollment failed: '+e.message;status.className='err';}
 };
-</script></body></html>"""
+</script>"""
+        page = _page("Moory — enroll passkey", body)
         await self._html(send, 200, page)
 
     async def _passkey(self, scope, receive, send) -> None:
