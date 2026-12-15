@@ -63,6 +63,13 @@ class FastUpdateScriptTests(unittest.TestCase):
         self.assertIn(
             'fail_update "Updated runtime failed end-to-end health checks',
             UPDATE)
+        # Swap flag set before the first mv, so an interrupt
+        # between the moves still rolls the old venv back; the
+        # unsafe-module check must roll back, not exit past it.
+        self.assertLess(UPDATE.index("VENV_SWAPPED=1"),
+                        UPDATE.index('mv "$ROOT/venv" "$PREVIOUS_VENV"'))
+        self.assertIn('fail_update "Install failed: unsafe app module',
+                      UPDATE)
 
     def test_install_and_update_stamp_the_venv(self):
         self.assertIn('> "$ROOT/venv/.moory-deps"', INSTALL)

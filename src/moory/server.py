@@ -381,7 +381,9 @@ _MASK_CACHE_MIN_CHARS = 4096
 def _mask_cache_entry_size(masked: str, spans: list[dict[str, int]]) -> int:
     # Count the span dicts too: a secret-dense file can carry
     # ~100k spans whose dicts dwarf the masked text itself.
-    return len(masked.encode("utf-8", "surrogatepass")) + 72 * len(spans) + 128
+    # Measured ~248 bytes/span (dict + two ints + list slot);
+    # 72 undercounted ~3.4x, so the 8MB cap held ~23MB real.
+    return len(masked.encode("utf-8", "surrogatepass")) + 256 * len(spans) + 128
 
 
 def _mask_sensitive_text_cached(text: str) -> tuple[str, list[dict[str, int]]]:
@@ -543,9 +545,16 @@ HEAVY_TOOLS = frozenset({
     "repo_map", "find_symbol", "find_references", "affected_tests",
     "affected_tests_shadow", "validate_project", "review_diff",
     "worker_benchmark", "read_tracked_files",
+    # Log download+expand+redact (20MB zip / 25MB text) is the
+    # same pile-up profile the gate exists for.
+    "github_get_actions_log", "inspect_ci_failure",
 })
 _HEAVY_GATE = threading.BoundedSemaphore(2)
-_GLOBAL_GATE = threading.BoundedSemaphore(16)
+# 12, not 16: each git tool costs its anyio thread + git process
+# + 2 reader threads, so 16 concurrent git tools alone exceed
+# the unit's TasksMax=64 before staging threads; 12 fits with
+# headroom and still far exceeds real agent parallelism.
+_GLOBAL_GATE = threading.BoundedSemaphore(12)
 
 
 class CompactMCPServer(MCPServer):
@@ -1796,7 +1805,8 @@ def _tracked_file_bytes(project: ProjectName, path: str, ref: str, _preverified:
         if isinstance(_preverified, dict) and path in _preverified:
             mode, kind, oid = _preverified[path]
         else:
-            entry = run_git(project, ["ls-tree", resolved_ref, "--", path])
+            entry = run_git(project, ["ls-tree", resolved_ref, "--",
+                                      f":(literal){path}"])
             fields = entry.get("output", "").rstrip("\n").split("\t", 1)
             if not entry.get("ok") or len(fields) != 2 or fields[1] != path:
                 raise ValueError("File is not tracked on that ref")
@@ -1827,7 +1837,8 @@ def _tracked_file_bytes(project: ProjectName, path: str, ref: str, _preverified:
         if path not in _preverified:
             raise ValueError("File is not tracked or does not exist")
     else:
-        tracked = run_git(project, ["ls-files", "--error-unmatch", "--", path])
+        tracked = run_git(project, ["ls-files", "--error-unmatch", "--",
+                                    f":(literal){path}"])
         if not tracked.get("ok"):
             raise ValueError("File is not tracked or does not exist")
     if not candidate.is_file():
@@ -1928,9 +1939,18 @@ def _preverify_tracked(project, paths, ref):
     unique = sorted({p for p in paths if p and not is_sensitive_path(p)})
     if not unique:
         return {} if ref else set()
+    # Paths are data, not pathspecs: one tracked file named like
+    # ":(badmagic)x.txt" made git exit 128 and poisoned the whole
+    # batch (every preview unavailable, cursor consumed them).
+    literal = [f":(literal){p}" for p in unique]
+    # Size the output cap to the candidates so long paths cannot
+    # silently truncate tail entries out of the verified set.
+    limit = max(200_000, sum(len(p) + 64 for p in unique))
     if ref:
-        result = run_git(project, ["ls-tree", ref, "--", *unique],
-                         output_limit=200_000)
+        result = run_git(project, ["ls-tree", ref, "--", *literal],
+                         output_limit=limit)
+        if not result.get("ok") or result.get("output_truncated"):
+            return None  # caller falls back to per-file checks
         verified = {}
         for line in result.get("output", "").splitlines():
             fields = line.split("\t", 1)
@@ -1939,7 +1959,10 @@ def _preverify_tracked(project, paths, ref):
                 if len(parts) == 3:
                     verified[fields[1]] = tuple(parts)
         return verified
-    result = run_git(project, ["ls-files", "--", *unique], output_limit=200_000)
+    result = run_git(project, ["ls-files", "--", *literal],
+                     output_limit=limit)
+    if not result.get("ok") or result.get("output_truncated"):
+        return None  # caller falls back to per-file checks
     return set(result.get("output", "").splitlines())
 
 
@@ -2463,7 +2486,9 @@ def worker_context(
         return _err("cursor_invalid", "Cursor offset is beyond the result set; restart without cursor", stage="pagination")
     matches: list[dict[str, Any]] = []
     context_radius = 0 if detail == "summary" else 3 if detail == "evidence" else 12
-    source_cache: dict = {}
+    source_cache: dict = {
+        "__preverified__": _preverify_tracked(
+            project, [path for path, _ in window], "")}
     unavailable = 0
     snippets_truncated = False
     returned_chars = 0

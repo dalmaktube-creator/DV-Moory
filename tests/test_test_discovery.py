@@ -23,15 +23,33 @@ OUTSIDE_TESTS = {"desktop-worker/tests/test_signed_exec.py"}
 
 def contributes_tests(path: Path) -> bool:
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
+    # Top-level only: a TestCase nested in a function or under
+    # `if False:` is never collected by discover.
+    for node in tree.body:
         if isinstance(node, ast.ClassDef):
             bases = [ast.unparse(b) for b in node.bases]
-            if any("TestCase" in b for b in bases):
-                if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            names = {b.rsplit(".", 1)[-1] for b in bases}
+            if names & {"TestCase", "IsolatedAsyncioTestCase"}:
+                kinds = (ast.FunctionDef, ast.AsyncFunctionDef) \
+                    if "IsolatedAsyncioTestCase" in names \
+                    else (ast.FunctionDef,)
+                if any(isinstance(n, kinds)
                        and n.name.startswith("test_")
                        for n in node.body):
                     return True
-    return path.name in SCRIPT_STYLE
+    # Script-style files must still contain top-level asserts;
+    # emptying one must fail the guard, not pass by basename.
+    if path.name not in SCRIPT_STYLE:
+        return False
+    stack = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Assert):
+            return True
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(node))
+    return False
 
 
 class TestDiscoveryTests(unittest.TestCase):
@@ -70,6 +88,19 @@ class TestDiscoveryTests(unittest.TestCase):
                 "class T(unittest.TestCase):\n"
                 "    def test_x(self):\n        pass\n")
             self.assertTrue(contributes_tests(real))
+            for name, body in (
+                ("test_runtime_security.py", "# emptied\n"),
+                ("test_nested_probe.py",
+                 "import unittest\ndef make():\n"
+                 "    class T(unittest.TestCase):\n"
+                 "        def test_x(self): pass\n"),
+                ("test_async_probe.py",
+                 "import unittest\nclass T(unittest.TestCase):\n"
+                 "    async def test_x(self): pass\n"),
+            ):
+                probe = Path(tmp) / name
+                probe.write_text(body)
+                self.assertFalse(contributes_tests(probe), name)
 
     def test_no_unlisted_test_files_outside_tests_dir(self):
         found = set()

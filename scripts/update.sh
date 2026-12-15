@@ -298,8 +298,10 @@ cp -a /etc/systemd/system/moory.service "$BACKUP/moory.service"
 rollback() {
   [[ -z $NEXT_VENV ]] || rm -rf "$NEXT_VENV"
   if (( VENV_SWAPPED )); then
-    rm -rf "$ROOT/venv"
-    mv "$PREVIOUS_VENV" "$ROOT/venv"
+    if [[ -d $PREVIOUS_VENV ]]; then
+      rm -rf "$ROOT/venv"
+      mv "$PREVIOUS_VENV" "$ROOT/venv"
+    fi
   fi
   # Restore the whole app directory so modules added by the failed
   # update do not linger beside the rolled-back server.
@@ -401,9 +403,11 @@ else
   run_step Install "$STEP_CHECK" "$INSTALL_TOTAL" "checking new code" \
     "$NEXT_VENV/bin/python" -m py_compile "$SOURCE"/src/moory/*.py \
     || fail_update "Install failed: the new code does not compile." $?
+  # Flag before the first mv: an interrupt between the two moves
+  # must still roll the old venv back instead of orphaning it.
+  VENV_SWAPPED=1
   mv "$ROOT/venv" "$PREVIOUS_VENV"
   mv "$NEXT_VENV" "$ROOT/venv"
-  VENV_SWAPPED=1
   # Console scripts keep the staging path in their shebangs; rewrite
   # those paths and prove pip runs from the final location instead of
   # reinstalling every package a second time.
@@ -453,7 +457,7 @@ for stale in "$ROOT"/app/*.py; do
 done
 for module in "$SOURCE"/src/moory/*.py; do
   name=$(basename "$module")
-  [[ $name =~ ^(__init__|[a-z][a-z0-9_]*)\.py$ && ! -L $module ]] || { echo "Unsafe app module: $module" >&2; exit 1; }
+  [[ $name =~ ^(__init__|[a-z][a-z0-9_]*)\.py$ && ! -L $module ]] || fail_update "Install failed: unsafe app module $name."
   install -o moory -g moory -m 640 "$module" "$ROOT/app/$name"
 done
 # Prove every installed module is byte-identical to the downloaded
