@@ -553,11 +553,11 @@ HEAVY_TOOLS = frozenset({
     "github_get_actions_log", "inspect_ci_failure",
 })
 _HEAVY_GATE = threading.BoundedSemaphore(2)
-# 12, not 16: each git tool costs its anyio thread + git process
-# + 2 reader threads, so 16 concurrent git tools alone exceed
-# the unit's TasksMax=64 before staging threads; 12 fits with
-# headroom and still far exceeds real agent parallelism.
-_GLOBAL_GATE = threading.BoundedSemaphore(12)
+# 10, not 12/16: each git tool costs its anyio thread + git
+# process + 2 reader threads (4 tasks), and up to 4 run_tests
+# staging threads run outside this gate with the same git cost.
+# 1 + 10*4 + 4*4 = 57 < TasksMax=64; 12 would reach 65.
+_GLOBAL_GATE = threading.BoundedSemaphore(10)
 
 
 class CompactMCPServer(MCPServer):
@@ -1434,8 +1434,18 @@ def run_git(
                    threading.Thread(target=read_stderr, daemon=True)]
         if input_text is not None:
             threads.append(threading.Thread(target=write_stdin, daemon=True))
-        for thread in threads:
-            thread.start()
+        try:
+            for thread in threads:
+                thread.start()
+        except RuntimeError:
+            # Thread creation failed (TasksMax): never leave the
+            # git process orphaned on a full pipe.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait()
+            raise
         try:
             returncode = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -3837,10 +3847,18 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
         entries = inventory["entries"]
         # Dirty files: hash current bytes now; the hash is the cache key.
         dirty_bytes: dict[str, bytes] = {}
+        dirty_total = 0
         try:
             for entry in entries:
                 if entry["dirty"]:
+                    if time.monotonic() > deadline:
+                        return {"error": "Symbol indexing exceeded its deadline; retry",
+                                "error_code": "symbol_timeout", "retryable": True}
                     data = _symbol_worktree_bytes(project, entry["path"])
+                    dirty_total += len(data)
+                    if dirty_total > SYMBOL_MAX_TOTAL_BYTES:
+                        return {"error": "Source tree too large to index",
+                                "error_code": "index_too_large", "truncated": True}
                     dirty_bytes[entry["path"]] = data
                     entry["content_key"] = _git_blob_key(data, len(entry["oid"]))
                     entry["size"] = len(data)
@@ -3952,6 +3970,8 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
     then normally hits the index cache; on timeout it gets a
     retryable error instead of piling up duplicate work.
     """
+    if PROJECTS.get(project) is None:
+        return {"error": "Unknown project", "error_code": "unknown_project"}
     with _SYMBOL_BUILD_LOCKS_GUARD:
         lock = _SYMBOL_BUILD_LOCKS.setdefault(project, threading.Lock())
     if not lock.acquire(timeout=_SYMBOL_DEADLINE_SECONDS):
@@ -4358,10 +4378,16 @@ def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
         entries = [entry for entry in inventory["entries"]
                    if entry["language"] == "python"]
         dirty_bytes: dict[str, bytes] = {}
+        dirty_total = 0
         try:
             for entry in entries:
                 if entry["dirty"]:
                     data = _symbol_worktree_bytes(project, entry["path"])
+                    dirty_total += len(data)
+                    if dirty_total > SYMBOL_MAX_TOTAL_BYTES:
+                        return {"error": "Source tree too large to index",
+                                "error_code": "index_too_large",
+                                "truncated": True}
                     dirty_bytes[entry["path"]] = data
                     entry["content_key"] = _git_blob_key(
                         data, len(entry["oid"]))
