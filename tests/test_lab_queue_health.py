@@ -24,6 +24,18 @@ GROUP = grp.getgrgid(os.getgid()).gr_name
 
 class LabHealthTests(unittest.TestCase):
     def setUp(self):
+        # The Moory test sandbox forbids setgid chmod; lab-health
+        # legitimately requires mode 2770, so these tests cannot
+        # run there. CI (no such restriction) runs them in full.
+        probe = tempfile.mkdtemp()
+        try:
+            os.chmod(probe, 0o2770)
+            if stat.S_IMODE(os.stat(probe).st_mode) != 0o2770:
+                self.skipTest("setgid chmod not permitted in this environment")
+        except OSError:
+            self.skipTest("setgid chmod not permitted in this environment")
+        finally:
+            os.rmdir(probe)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)

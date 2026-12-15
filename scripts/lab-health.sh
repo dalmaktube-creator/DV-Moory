@@ -35,18 +35,39 @@ repair() {
     || fail "repair must run as root"
   getent group "$GROUP" >/dev/null \
     || fail "group $GROUP does not exist"
+  # Compare numeric ids, not names: in restricted/sandbox
+  # environments stat names can differ from the configured names
+  # for the same uid/gid, which made repair chown needlessly.
+  local owner_id group_id
+  owner_id=$(id -u "$OWNER" 2>/dev/null) || fail "user $OWNER does not exist"
+  group_id=$(getent group "$GROUP" | cut -d: -f3)
   [[ ! -L $STATE_DIR ]] || fail "$STATE_DIR is a symlink; refusing"
-  install -d -o "$OWNER" -g "$GROUP" -m 2770 "$STATE_DIR" \
-    || fail "could not repair $STATE_DIR ownership/mode"
+  # Idempotent: only touch ownership/mode when they are actually
+  # wrong. Unconditional chown fails in restricted environments
+  # (and needlessly churns mtime/ctime) even when already correct.
+  if [[ ! -d $STATE_DIR ]] \
+      || [[ $(stat -c '%u %g' "$STATE_DIR" 2>/dev/null) != "$owner_id $group_id" ]]; then
+    install -d -o "$OWNER" -g "$GROUP" -m 2770 "$STATE_DIR" \
+      || fail "could not repair $STATE_DIR ownership/mode"
+  elif [[ $(stat -c '%a' "$STATE_DIR" 2>/dev/null) != "2770" ]]; then
+    # Ownership already right: chmod only. install -d would chown
+    # again, which fails in restricted environments for no gain.
+    chmod 2770 "$STATE_DIR" \
+      || fail "could not repair $STATE_DIR mode"
+  fi
   local suffix path
   for suffix in '' -wal -shm; do
     path="$DB$suffix"
     if [[ -e $path || -L $path ]]; then
       [[ -f $path && ! -L $path ]] \
         || fail "$path is not a regular file; refusing to repair it"
-      chown "$OWNER:$GROUP" "$path" \
-        || fail "could not chown $path to $OWNER:$GROUP"
-      chmod 660 "$path" || fail "could not chmod 660 $path"
+      if [[ $(stat -c '%u %g' "$path" 2>/dev/null) != "$owner_id $group_id" ]]; then
+        chown "$OWNER:$GROUP" "$path" \
+          || fail "could not chown $path to $OWNER:$GROUP"
+      fi
+      if [[ $(stat -c '%a' "$path" 2>/dev/null) != "660" ]]; then
+        chmod 660 "$path" || fail "could not chmod 660 $path"
+      fi
     elif [[ $suffix == '' && $require_db -eq 1 ]]; then
       fail "preserved lab queue is missing: $DB"
     fi

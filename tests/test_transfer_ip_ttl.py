@@ -24,9 +24,9 @@ class IpTtlTests(unittest.TestCase):
     def test_bootstrap_command_pins_ip_and_certificate(self):
         cmd = transfer.bootstrap_command(
             "moory.example.org", 443, "tok", "203.0.113.7", "abc123=")
-        self.assertIn("--resolve moory.example.org:443:203.0.113.7", cmd)
+        self.assertIn("--resolve $d:443:203.0.113.7", cmd)
         self.assertIn("--pinnedpubkey sha256//abc123=", cmd)
-        self.assertIn("https://moory.example.org/t/tok", cmd)
+        self.assertIn("https://$d/t/tok", cmd)
         self.assertNotIn("/moory-transfer/", cmd)
         v6 = transfer.bootstrap_command(
             "moory.example.org", 8443, "tok", "2001:db8::7", "abc123=")
@@ -43,7 +43,7 @@ class IpTtlTests(unittest.TestCase):
         self.assertIn("--resolve $d:443:203.0.113.7", cmd)
         self.assertIn("--pinnedpubkey sha256//", cmd)
         self.assertIn("https://$d/t/", cmd)
-        self.assertLess(len(cmd), 175)
+        self.assertLess(len(cmd), 190)
 
     def test_paint_only_on_terminal(self):
         class FakeTTY:

@@ -275,6 +275,12 @@ SECRET_PATTERN = (
     r"|pypi-[A-Za-z0-9_-]{40,}"
     r"|npm_[A-Za-z0-9]{36}"
     r"|(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?):\/\/[^\s:/]+:[^\s@/]+@"
+    # Moory's own credentials: per-agent tokens (identity.py),
+    # OAuth access/refresh tokens (oauth.py) and JWTs. Without
+    # these a patch/commit carrying a raw Moory token passed the
+    # scanner and reads did not mask it.
+    r"|moory_(?:oauth_|refresh_)?[a-z0-9]{8}_[A-Za-z0-9_-]{32,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
 
 GIT_SECRET_PATTERN = (
@@ -289,6 +295,8 @@ GIT_SECRET_PATTERN = (
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|pypi-[A-Za-z0-9_-]{40,}"
     r"|npm_[A-Za-z0-9]{36}"
+    r"|moory_(oauth_|refresh_)?[a-z0-9]{8}_[A-Za-z0-9_-]{32,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
 
 # Configuration is operator-controlled, not a mutable tool argument.
@@ -385,7 +393,7 @@ def _safe_payload(value: Any) -> tuple[Any, int]:
 
 
 def _is_read_tool(name: str) -> bool:
-    return name in LOCAL_READ_TOOLS or name in {"github_health", "github_permission_diagnostics", "github_repo_summary"} or name.startswith(("github_get_", "github_list_"))
+    return name in READ_TOOLS
 
 
 def _tool_exposed(name: str) -> bool:
@@ -400,24 +408,69 @@ def _tool_exposed(name: str) -> bool:
     return name.startswith("github_") or name in {"server_diagnostics", "moory_capabilities", "moory_tool_catalog"}
 
 
-# Phase 2b job tools run repository code: they require the separate
-# moory:execute scope, never plain write/admin (see identity.has_scope).
-EXECUTE_TOOLS = frozenset({"run_tests", "test_job_status", "cancel_test_job"})
-
-ADMIN_TOOL_MARKERS = ("repository_settings", "collaborator", "ruleset",
-                      "environments", "environment", "actions_variable",
-                      "secret_scanning", "code_scanning", "dependabot",
-                      "pages", "deployment", "custom_property", "invitation")
-
+# Explicit scope table for every registered tool. This replaces the
+# old prefix/marker heuristics, under which a newly added tool
+# silently inherited a scope from its name (merge/delete-branch/
+# release are plain "write" today; moving destructive operations to
+# admin is an owner decision, not done here). Behaviour is unchanged
+# for all current tools; tests/test_scope_table.py fails if a tool
+# is registered without an explicit entry.
+READ_TOOLS = frozenset({
+    "list_projects", "git_status", "list_branches", "recent_commits",
+    "git_diff", "list_tracked_files", "read_tracked_file", "read_tracked_files",
+    "search_tracked_code", "moory_capabilities", "code_outline", "server_diagnostics",
+    "moory_tool_catalog", "worker_context", "prepare_change_context", "worker_benchmark",
+    "find_symbol", "find_references", "repo_map", "affected_tests",
+    "affected_tests_shadow", "review_diff", "validate_changes", "validate_project",
+    "github_health", "github_permission_diagnostics", "github_repo_summary", "github_list_issues",
+    "github_get_issue", "github_list_pull_requests", "github_get_pull_request", "release_readiness",
+    "github_list_releases", "github_get_release", "github_list_workflow_runs", "github_get_workflow_run",
+    "github_get_actions_log", "inspect_ci_failure", "github_list_artifacts", "github_list_deployments",
+    "github_get_deployment", "github_list_environments", "github_get_environment", "github_list_actions_variables",
+    "github_get_pages", "github_list_workflows", "github_get_workflow", "github_list_commit_checks",
+    "github_get_check_run", "github_list_commit_statuses", "github_list_repository_artifacts", "github_get_artifact",
+    "github_list_secret_scanning_alerts", "github_get_secret_scanning_alert", "github_list_secret_scanning_locations", "github_list_code_scanning_alerts",
+    "github_get_code_scanning_alert", "github_list_dependabot_alerts", "github_get_dependabot_alert", "github_list_code_quality_findings",
+    "github_list_secret_scanning_bypass_requests", "github_get_secret_scanning_bypass_request", "github_list_repository_security_advisories", "github_get_repository_security_advisory",
+    "github_get_sbom", "github_list_attestations", "github_list_packages", "github_list_package_versions",
+    "github_list_artifact_metadata", "github_list_labels", "github_list_milestones", "github_get_requested_reviewers",
+    "github_list_discussions", "github_get_discussion", "github_get_pull_request_queue_state", "github_get_repository_settings",
+    "github_list_collaborators", "github_list_repository_invitations", "github_list_rulesets", "github_get_ruleset",
+    "github_get_custom_property_values",
+})
+WRITE_TOOLS = frozenset({
+    "sync_project", "checkout_branch", "create_branch", "delete_branch",
+    "discard_local_changes", "apply_unified_patch", "apply_change_set", "commit_changes",
+    "push_project", "github_create_issue", "github_update_issue", "github_comment_issue",
+    "github_create_pull_request", "github_mark_pull_request_ready", "github_update_pull_request", "github_comment_pull_request",
+    "github_comment_pull_request_line", "github_submit_pull_request_review", "github_merge_pull_request", "github_rerun_workflow",
+    "github_cancel_workflow", "github_dispatch_workflow", "github_create_release", "github_update_release",
+    "github_set_workflow_state", "github_create_check_run", "github_update_check_run", "github_create_commit_status",
+    "github_create_repository_security_advisory", "github_update_repository_security_advisory", "github_create_attestation", "github_submit_dependency_snapshot",
+    "github_create_artifact_storage_record", "github_upsert_label", "github_upsert_milestone", "github_request_pull_request_reviewers",
+    "github_add_issue_assignees", "github_create_discussion", "github_comment_discussion", "github_set_pull_request_queue_state",
+    "github_update_discussion",
+})
+ADMIN_TOOLS = frozenset({
+    "github_create_deployment", "github_create_deployment_status", "github_upsert_environment", "github_upsert_actions_variable",
+    "github_configure_pages", "github_request_pages_build", "github_update_secret_scanning_alert", "github_update_code_scanning_alert",
+    "github_create_artifact_deployment_record", "github_update_repository_settings", "github_upsert_collaborator", "github_upsert_ruleset",
+    "github_update_custom_property_values",
+})
+EXECUTE_TOOLS = frozenset({
+    "run_tests", "test_job_status", "cancel_test_job",
+})
+TOOL_SCOPES = {
+    **{name: "moory:read" for name in READ_TOOLS},
+    **{name: "moory:write" for name in WRITE_TOOLS},
+    **{name: "moory:admin" for name in ADMIN_TOOLS},
+    **{name: "moory:execute" for name in EXECUTE_TOOLS},
+}
 
 def _required_scope(name: str) -> str:
-    if name in EXECUTE_TOOLS:
-        return "moory:execute"
-    if _is_read_tool(name):
-        return "moory:read"
-    if any(marker in name for marker in ADMIN_TOOL_MARKERS):
-        return "moory:admin"
-    return "moory:write"
+    # Unknown names fail closed as admin instead of inheriting a
+    # scope from their spelling.
+    return TOOL_SCOPES.get(name, "moory:admin")
 
 
 def _identity_tool_allowed(name: str, identity: Identity | None) -> bool:

@@ -841,6 +841,34 @@ def _global_ip(value: str) -> str:
     return str(ip) if ip.is_global else ""
 
 
+def _explicit_ip(value: str) -> str:
+    """Operator-supplied MOORY_PUBLIC_IP.
+
+    is_global rejects documentation ranges (203.0.113.0/24,
+    2001:db8::/32) that operators legitimately use in staging and
+    tests, which silently fell through to an echo service and could
+    pin the bootstrap to a different address than configured. The
+    TLS hostname + certificate pin still protect the token, so an
+    explicit address only needs to not be private/loopback/local.
+    """
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return ""
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast \
+            or ip.is_unspecified:
+        return ""
+    if ip.is_private and not ip.is_global:
+        # Documentation ranges report is_private in modern Python;
+        # real RFC1918/ULA space must still be rejected.
+        nets = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
+                "2001:db8::/32")
+        if not any(ip in ipaddress.ip_network(n) for n in nets):
+            return ""
+    return str(ip)
+
+
 def detect_public_ip(layout: Layout | None = None) -> str:
     """This server's public IP, independent of the domain's DNS record.
 
@@ -854,8 +882,8 @@ def detect_public_ip(layout: Layout | None = None) -> str:
     explicit = os.environ.get("MOORY_PUBLIC_IP", "")
     if layout is not None:
         explicit = explicit or layout.install_env().get("MOORY_PUBLIC_IP", "")
-    if _global_ip(explicit):
-        return _global_ip(explicit)
+    if _explicit_ip(explicit):
+        return _explicit_ip(explicit)
     if layout is not None and str(layout.prefix) != "/":
         return ""
     for url in ("https://api4.ipify.org", "https://api.ipify.org",
