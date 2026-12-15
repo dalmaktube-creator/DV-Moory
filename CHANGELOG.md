@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0 — unreleased
+
+- **Debian and Ubuntu 22.04 support.** Moory now installs on Ubuntu 22.04,
+  Ubuntu 24.04, Debian 12 and Debian 13, using each distribution's own
+  Python. The real minimum is Python 3.10 (`mcp` needs 3.10+, PyJWT 3.9+);
+  the only newer-stdlib use was `tomllib`, which now falls back to the
+  pinned `tomli` on Python 3.10. Ubuntu 22.04 has no Caddy package, so
+  there the installer adds Caddy's official signed APT repository; on the
+  other platforms Caddy comes from the distribution archive. Transfer
+  destination preflight accepts the same four platforms. CI runs the full
+  test suite plus installer/package smoke checks in containers for all
+  four platforms.
+
 ## 2.0.0 — 2026-12-15
 
 Moory 2.0 is the multi-agent release: one self-hosted MCP endpoint that any

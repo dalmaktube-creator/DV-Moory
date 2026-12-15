@@ -19,3 +19,42 @@ jobs:
       - run: python -m pip install -r requirements.lock
       - run: python -m pip check
       - run: ./scripts/test.sh
+
+  platform:
+    name: platform (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Installer gate accepts this platform
+        run: |
+          ./install.sh --help >/dev/null
+          ./scripts/install.sh --help >/dev/null
+      - name: System packages (same set as the installer)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-venv python3-pip git \
+            openssh-client curl ca-certificates openssl age iproute2
+          ./scripts/ensure-caddy.sh
+          python3 --version
+          caddy version
+          age --version
+      - name: Python dependencies and import smoke
+        run: |
+          python3 -m venv /tmp/moory-venv
+          /tmp/moory-venv/bin/pip install -r requirements.lock
+          /tmp/moory-venv/bin/pip check
+          PYTHONPATH=src /tmp/moory-venv/bin/python -c \
+            "import moory.server; print(moory.server.GH_USER_AGENT)"
+      - name: Full test suite as a non-root user
+        run: |
+          useradd --create-home tester
+          chown -R tester:tester .
+          su tester -c "cd $PWD && PATH=/tmp/moory-venv/bin:$PATH HOME=/home/tester ./scripts/test.sh"

@@ -6,8 +6,8 @@ Moory is a self-hosted [MCP](https://modelcontextprotocol.io) server that lets A
 
 [![CI](https://github.com/dalmaktube-creator/DV-Moory/actions/workflows/ci.yml/badge.svg)](https://github.com/dalmaktube-creator/DV-Moory/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
-[![Ubuntu 24.04](https://img.shields.io/badge/platform-Ubuntu%2024.04-orange.svg)](#quick-start)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![Ubuntu 22.04/24.04 · Debian 12/13](https://img.shields.io/badge/platform-Ubuntu%2022.04%2F24.04%20%C2%B7%20Debian%2012%2F13-orange.svg)](#quick-start)
 
 ## Why Moory
 
@@ -20,7 +20,7 @@ Moory is a self-hosted [MCP](https://modelcontextprotocol.io) server that lets A
 
 ## Quick start
 
-On a fresh Ubuntu 24.04 server:
+On a fresh Ubuntu 22.04, Ubuntu 24.04, Debian 12 or Debian 13 server:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/dalmaktube-creator/DV-Moory/main/install.sh | sudo bash
@@ -86,7 +86,7 @@ An optional, experimental laptop lab (isolated VM worker behind a relay) is docu
 
 ## Limits, honestly
 
-- Ubuntu 24.04 with systemd and Caddy is the supported platform.
+- Supported platforms: Ubuntu 22.04, Ubuntu 24.04, Debian 12 and Debian 13 (systemd, distribution Python 3.10+). On Ubuntu 22.04, which has no Caddy package, the installer adds Caddy's official signed APT repository; elsewhere Caddy comes from the distribution archive.
 - One writing agent per project at a time; parallel reads on separate projects are fine.
 - Static validation parses code — it is not a test run. Sandboxed execution covers the Python `python-unit` profile; heavy builds belong in GitHub Actions.
 - A few GitHub surfaces are intentionally unsupported (repository deletion/archive/visibility, retired Classic Projects) or need specific credentials (Packages, organization custom properties).
