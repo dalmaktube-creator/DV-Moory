@@ -367,6 +367,42 @@ def _mask_sensitive_text(text: str) -> tuple[str, list[dict[str, int]]]:
     return "".join(chunks), [{"start": start, "end": end} for start, end in merged]
 
 
+# Masking is the most expensive part of a large read (five regexes
+# over the whole file) and chunked reads/search previews repeat it
+# for identical bytes. Cache by content hash, byte-capped LRU;
+# semantics are identical to _mask_sensitive_text.
+_MASK_CACHE: OrderedDict[str, tuple[str, list[dict[str, int]]]] = OrderedDict()
+_MASK_CACHE_LOCK = threading.Lock()
+_MASK_CACHE_MAX_BYTES = 8_000_000
+_MASK_CACHE_BYTES = 0
+_MASK_CACHE_MIN_CHARS = 4096
+
+
+def _mask_sensitive_text_cached(text: str) -> tuple[str, list[dict[str, int]]]:
+    global _MASK_CACHE_BYTES
+    if len(text) < _MASK_CACHE_MIN_CHARS:
+        return _mask_sensitive_text(text)
+    key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    with _MASK_CACHE_LOCK:
+        hit = _MASK_CACHE.get(key)
+        if hit is not None:
+            _MASK_CACHE.move_to_end(key)
+            return hit[0], [dict(span) for span in hit[1]]
+    masked, spans = _mask_sensitive_text(text)
+    size = len(masked.encode("utf-8", "surrogatepass"))
+    if size <= _MASK_CACHE_MAX_BYTES:
+        with _MASK_CACHE_LOCK:
+            old = _MASK_CACHE.pop(key, None)
+            if old is not None:
+                _MASK_CACHE_BYTES -= len(old[0].encode("utf-8", "surrogatepass"))
+            _MASK_CACHE[key] = (masked, [dict(span) for span in spans])
+            _MASK_CACHE_BYTES += size
+            while _MASK_CACHE_BYTES > _MASK_CACHE_MAX_BYTES and len(_MASK_CACHE) > 1:
+                _, evicted = _MASK_CACHE.popitem(last=False)
+                _MASK_CACHE_BYTES -= len(evicted[0].encode("utf-8", "surrogatepass"))
+    return masked, spans
+
+
 def _safe_payload(value: Any) -> tuple[Any, int]:
     if isinstance(value, str):
         clean, spans = _mask_sensitive_text(value)
@@ -490,6 +526,22 @@ def _identity_tool_allowed(name: str, identity: Identity | None) -> bool:
     return True
 
 
+# Admission control: the service runs under CPUQuota=25% (a quarter
+# core) with a 40-thread anyio pool and no global cap, so a burst of
+# heavy calls piled up threads/processes and starved light calls
+# (the affected_tests incident). Heavy tools get a small gate,
+# everything gets a generous global cap; excess load is shed with a
+# retryable error instead of queueing unbounded duplicate work.
+HEAVY_TOOLS = frozenset({
+    "search_tracked_code", "worker_context", "prepare_change_context",
+    "repo_map", "find_symbol", "find_references", "affected_tests",
+    "affected_tests_shadow", "validate_project", "review_diff",
+    "worker_benchmark", "read_tracked_files",
+})
+_HEAVY_GATE = threading.BoundedSemaphore(2)
+_GLOBAL_GATE = threading.BoundedSemaphore(16)
+
+
 class CompactMCPServer(MCPServer):
     """Compact and sanitize text outputs; preserve schemas and structured content."""
 
@@ -521,6 +573,7 @@ class CompactMCPServer(MCPServer):
         result = None
         redactions = 0
         failed = False
+        _gate_acquired = []
         try:
             # Explicit defense if a client retained an old write schema.
             if not _tool_exposed(name):
@@ -547,6 +600,25 @@ class CompactMCPServer(MCPServer):
                                stage="authorization")
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
+            if name in HEAVY_TOOLS:
+                if not _HEAVY_GATE.acquire(blocking=False):
+                    failed = True
+                    payload = _err("tool_busy",
+                                   f"Another heavy tool is already running; retry {name} shortly",
+                                   retryable=True, stage="admission",
+                                   retry_after_seconds=2)
+                    result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
+                    return result
+                _gate_acquired.append(_HEAVY_GATE)
+            if not _GLOBAL_GATE.acquire(blocking=False):
+                failed = True
+                payload = _err("tool_busy",
+                               "Server is at its concurrency cap; retry shortly",
+                               retryable=True, stage="admission",
+                               retry_after_seconds=2)
+                result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
+                return result
+            _gate_acquired.append(_GLOBAL_GATE)
             result = await super().call_tool(name, arguments, context)
             if not isinstance(result, CallToolResult):
                 return result
@@ -587,6 +659,8 @@ class CompactMCPServer(MCPServer):
             result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))])
             return result
         finally:
+            for _gate in _gate_acquired:
+                _gate.release()
             elapsed = round((time.monotonic() - started) * 1000, 3)
             size = sum(len(block.text.encode("utf-8")) for block in result.content if isinstance(block, TextContent)) if isinstance(result, CallToolResult) else 0
             with METRICS_LOCK:
@@ -622,7 +696,7 @@ CI_BATCHING_GUIDANCE = (
 
 mcp = CompactMCPServer(
     name="Moory",
-    version="2.1.0",
+    version="2.2.0",
     description="Deterministic self-hosted MCP worker for bounded context, guarded changes, CI inspection, and curated GitHub operations.",
     instructions=(
         "Moory executes deterministic work; the connected agent reasons and decides. Start context work with "
@@ -656,7 +730,7 @@ mcp = CompactMCPServer(
 
 GH_API_BASE = "https://api.github.com"
 GH_API_VERSION = "2022-11-28"
-GH_USER_AGENT = "Moory/2.1.0"
+GH_USER_AGENT = "Moory/2.2.0"
 MAX_GH_JSON_BYTES = 5_000_000
 MAX_GH_LOG_ZIP_BYTES = 20_000_000
 MAX_GH_LOG_TEXT_BYTES = 25_000_000
@@ -1700,7 +1774,7 @@ def list_tracked_files(
                              if next_offset < total else None)
     return result
 
-def _tracked_file_bytes(project: ProjectName, path: str, ref: str) -> tuple[bytes, str, str]:
+def _tracked_file_bytes(project: ProjectName, path: str, ref: str, _preverified: Any = None) -> tuple[bytes, str, str]:
     config = PROJECTS.get(project)
     if config is None:
         raise ValueError("Unknown project")
@@ -1713,11 +1787,14 @@ def _tracked_file_bytes(project: ProjectName, path: str, ref: str) -> tuple[byte
         raise ValueError(resolved_ref)
     root = config["path"].resolve()
     if resolved_ref:
-        entry = run_git(project, ["ls-tree", resolved_ref, "--", path])
-        fields = entry.get("output", "").rstrip("\n").split("\t", 1)
-        if not entry.get("ok") or len(fields) != 2 or fields[1] != path:
-            raise ValueError("File is not tracked on that ref")
-        mode, kind, oid = fields[0].split()
+        if isinstance(_preverified, dict) and path in _preverified:
+            mode, kind, oid = _preverified[path]
+        else:
+            entry = run_git(project, ["ls-tree", resolved_ref, "--", path])
+            fields = entry.get("output", "").rstrip("\n").split("\t", 1)
+            if not entry.get("ok") or len(fields) != 2 or fields[1] != path:
+                raise ValueError("File is not tracked on that ref")
+            mode, kind, oid = fields[0].split()
         if kind != "blob" or mode == "120000" or not re.fullmatch(r"[0-9a-f]{40,64}", oid):
             raise ValueError("Symbolic links are not readable")
         size = run_git(project, ["cat-file", "-s", oid])
@@ -1766,7 +1843,7 @@ def read_tracked_file(
         digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 and digest != expected_sha256:
             return _err("source_changed", "Source changed; restart the read", stage="identity", sha256=digest)
-        text, redaction_spans = _mask_sensitive_text(data.decode("utf-8"))
+        text, redaction_spans = _mask_sensitive_text_cached(data.decode("utf-8"))
         lines = text.splitlines(keepends=True)
         if start_line < 1 or start_column < 0 or start_line > max(1, len(lines) + 1):
             raise ValueError("Invalid read cursor")
@@ -1830,12 +1907,34 @@ def read_tracked_files(project: ProjectName, requests: list[dict[str, Any]], ref
             "truncated": any(r.get("truncated") or not r.get("ok") for r in results)}
 
 
+def _preverify_tracked(project, paths, ref):
+    """One git call verifying every candidate path (was one ls-files
+    per previewed file). Returns a set of tracked paths for the
+    worktree, or {path: (mode, kind, oid)} for a ref."""
+    unique = sorted({p for p in paths if p and not is_sensitive_path(p)})
+    if not unique:
+        return {} if ref else set()
+    if ref:
+        result = run_git(project, ["ls-tree", ref, "--", *unique],
+                         output_limit=200_000)
+        verified = {}
+        for line in result.get("output", "").splitlines():
+            fields = line.split("\t", 1)
+            if len(fields) == 2:
+                parts = fields[0].split()
+                if len(parts) == 3:
+                    verified[fields[1]] = tuple(parts)
+        return verified
+    result = run_git(project, ["ls-files", "--", *unique], output_limit=200_000)
+    return set(result.get("output", "").splitlines())
+
+
 def _masked_search_source(project, path, ref, cache):
     """Mask the complete bounded source before extracting any search snippet."""
     key = (path, ref)
     if key not in cache:
-        data, _, _ = _tracked_file_bytes(project, path, ref)
-        text, spans = _mask_sensitive_text(data.decode("utf-8"))
+        data, _, _ = _tracked_file_bytes(project, path, ref, _preverified=cache.get("__preverified__"))
+        text, spans = _mask_sensitive_text_cached(data.decode("utf-8"))
         value = (text.splitlines(), hashlib.sha256(data).hexdigest(), bool(spans))
         # Bound per-call retained source text, even for searches spanning many files.
         if len(cache) >= 4:
@@ -1892,28 +1991,41 @@ def _decode_cursor(cursor: str, tool: str, project: str, fingerprint: str, query
 
 
 def _repo_fingerprint(project: ProjectName, resolved_ref: str = "", *, content: bool = True) -> str:
-    """Fingerprint the exact result set: tree for refs, HEAD+index+dirty diff for worktree."""
+    """Fingerprint the exact result set: tree for refs, HEAD+index+dirty diff for worktree.
+
+    Worktree path uses one `status --porcelain=v2` call (branch OID
+    plus per-entry HEAD/index OIDs) instead of rev-parse + ls-files
+    + status; the binary diff hash is added only when unstaged
+    changes exist, since v2 does not hash worktree content.
+    """
     parts: list[str] = []
     if resolved_ref:
         parts.append(resolved_ref)
         listed = run_git(project, ["ls-tree", "-r", resolved_ref], output_limit=0, hash_output=True)
         parts.append(listed.get("output_sha256", ""))
-    else:
+    elif not content:
         head = run_git(project, ["rev-parse", "HEAD"], output_limit=200)
         parts.append(head.get("output", "").strip())
-        if content:
-            index = run_git(project, ["ls-files", "-s"], output_limit=0, hash_output=True)
-            parts.append(index.get("output_sha256", ""))
-            status = run_git(project, ["status", "--porcelain=v1", "-z"], output_limit=0, hash_output=True)
-            parts.append(status.get("output_sha256", ""))
-            if status.get("output_characters"):
-                diff = run_git(project, ["diff", "--binary"], output_limit=0, hash_output=True)
-                parts.append(diff.get("output_sha256", ""))
-        else:
-            listed = run_git(project, ["ls-files"], output_limit=0, hash_output=True)
-            parts.append(listed.get("output_sha256", ""))
-    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
+        listed = run_git(project, ["ls-files"], output_limit=0, hash_output=True)
+        parts.append(listed.get("output_sha256", ""))
+    else:
+        unstaged = []
 
+        def _sink(line, _chars, _truncated):
+            # Porcelain v2: "1 XY ...", "2 XY ...", "u XY ...";
+            # Y is the worktree status ('.' = unchanged).
+            if len(line) > 3 and line[0] in "12u" and line[1] == " " \
+                    and line[3] != ".":
+                unstaged.append(1)
+
+        status = run_git(project, ["status", "--porcelain=v2", "--branch",
+                                   "--untracked-files=no"],
+                         output_limit=0, hash_output=True, line_sink=_sink)
+        parts.append(status.get("output_sha256", ""))
+        if unstaged:
+            diff = run_git(project, ["diff", "--binary"], output_limit=0, hash_output=True)
+            parts.append(diff.get("output_sha256", ""))
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 @mcp.tool()
 def search_tracked_code(
@@ -1984,7 +2096,9 @@ def search_tracked_code(
     redacted = False
     returned_chars = 0
     consumed = 0
-    source_cache: dict = {}
+    source_cache: dict = {
+        "__preverified__": _preverify_tracked(
+            project, [path for path, _ in candidates], resolved_ref)}
     for path, number in candidates:
         try:
             lines, _digest, masked = _masked_search_source(project, path, resolved_ref, source_cache)
@@ -3630,7 +3744,7 @@ def _symbol_cache_put(key: tuple[str, str], record: dict[str, Any]) -> None:
             + len(evicted["imports"]) + len(evicted.get("literals", [])))
 
 
-def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
+def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> dict[str, Any]:
     """{index, meta} or {error,...}. Working-tree builds re-check the
     inventory fingerprint once, so a concurrent edit cannot silently mix
     two snapshots; a resolved ref is immutable and needs no re-check."""
@@ -3640,6 +3754,9 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
     if not ref_ok:
         return {"error": resolved_ref, "error_code": "unknown_ref"}
     for _attempt in range(2):
+        if time.monotonic() > deadline:
+            return {"error": "Symbol indexing exceeded its deadline; retry",
+                    "error_code": "symbol_timeout", "retryable": True}
         inventory = _symbol_inventory(project, resolved_ref)
         if "error" in inventory:
             return {"error": inventory["error"], "error_code": "inventory_incomplete",
@@ -3694,6 +3811,9 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
             parsed: dict[str, dict[str, Any]] = {}
             fetched_bytes = 0
             for entry in misses:
+                if time.monotonic() > deadline:
+                    return {"error": "Symbol indexing exceeded its deadline; retry",
+                            "error_code": "symbol_timeout", "retryable": True}
                 if resolved_ref:
                     data = blob_bytes[entry["oid"]]
                 elif entry["path"] in dirty_bytes:
@@ -3713,7 +3833,11 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
                 _symbol_cache_put((entry["content_key"], entry["language"]), parsed[entry["path"]])
             for entry in entries:
                 entry["record"] = parsed.get(entry["path"]) or hit_records[entry["path"]]
-            index = _assemble_symbol_index(entries)
+        # Assemble outside the shared cache lock: it is pure CPU over
+        # this build's entries and previously blocked affected_tests
+        # and every other symbol caller for its whole duration.
+        index = _assemble_symbol_index(entries)
+        with SYMBOL_CACHE_LOCK:
             _SYMBOL_INDEX_CACHE[cache_key] = index
             while len(_SYMBOL_INDEX_CACHE) > SYMBOL_INDEX_CACHE_MAX:
                 _SYMBOL_INDEX_CACHE.popitem(last=False)
@@ -3740,6 +3864,31 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
             _SYMBOL_INDEX_CACHE.pop(cache_key, None)
     return {"error": "Working tree changed during indexing; retry",
             "error_code": "source_changed", "retryable": True}
+
+
+_SYMBOL_BUILD_LOCKS: dict[str, threading.Lock] = {}
+_SYMBOL_BUILD_LOCKS_GUARD = threading.Lock()
+_SYMBOL_DEADLINE_SECONDS = 20.0
+
+
+def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
+    """Single-flight per project with a deadline.
+
+    Two cold calls for the same project previously parsed the whole
+    tree twice. Now the second waits (bounded by the deadline) and
+    then normally hits the index cache; on timeout it gets a
+    retryable error instead of piling up duplicate work.
+    """
+    with _SYMBOL_BUILD_LOCKS_GUARD:
+        lock = _SYMBOL_BUILD_LOCKS.setdefault(project, threading.Lock())
+    deadline = time.monotonic() + _SYMBOL_DEADLINE_SECONDS
+    if not lock.acquire(timeout=_SYMBOL_DEADLINE_SECONDS):
+        return {"error": "Symbol indexing already running for this project; retry",
+                "error_code": "symbol_busy", "retryable": True}
+    try:
+        return _get_symbol_index_inner(project, ref, deadline)
+    finally:
+        lock.release()
 
 
 _SYMBOL_KINDS = {"any", "class", "interface", "object", "typealias", "function", "async_function",
