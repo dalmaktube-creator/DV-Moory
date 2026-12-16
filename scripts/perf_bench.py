@@ -26,14 +26,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Budgets in milliseconds per op. Calibrated from real CI runs; see
-# the commit that sets them for the measured baseline and margin.
+# Budgets in milliseconds per op, calibrated 2026-12-16 from two
+# real CI runs (49920988272, 49921009155; best-of-5-rounds, run to
+# run spread under 9%): mask 90.5-90.8, search_parse 4.4-4.8,
+# symbol_index 95.1-100.5, repo_map 0.78-0.82, admission 6.7-6.9.
+# Budgets are ~4x the measured baseline (repo_map ~5x, sub-ms), so
+# only a multi-x regression trips them, never CI noise.
 BUDGETS_MS = {
-    "mask_200kb": None,
-    "search_parse_20k": None,
-    "symbol_index_60_files": None,
-    "repo_map_render": None,
-    "admission_park_resume_2k": None,
+    "mask_200kb": 360.0,
+    "search_parse_20k": 20.0,
+    "symbol_index_60_files": 400.0,
+    "repo_map_render": 4.0,
+    "admission_park_resume_2k": 28.0,
 }
 
 ROUNDS = 5

@@ -43,11 +43,10 @@ class PerfBenchTests(unittest.TestCase):
             "repo_map_render", "admission_park_resume_2k",
         })
         for budget in perf.BUDGETS_MS.values():
-            # None = report-only while calibrating on CI; a set
-            # budget must be a positive number.
-            if budget is not None:
-                self.assertIsInstance(budget, (int, float))
-                self.assertGreater(budget, 0)
+            # Every bench carries a calibrated budget; report-only
+            # (None) was only for the calibration commit.
+            self.assertIsInstance(budget, (int, float))
+            self.assertGreater(budget, 0)
 
     def test_check_budgets_flags_only_overruns(self):
         budgets = {"a": 10.0, "b": None, "c": 5.0}

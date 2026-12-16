@@ -18,15 +18,20 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install --require-hashes -r requirements.lock
       - run: python -m pip check
-      - run: ./scripts/test.sh
-      # Perf regression bench + coverage report, test job only:
-      # platform jobs below stay the plain full-suite gate on each
-      # supported OS, so these add seconds, not matrix minutes.
-      # Stdlib only (sys.monitoring), no new pinned dependency.
+      # Same checks as scripts/test.sh, but the suite runs once,
+      # under stdlib coverage (sys.monitoring): measured 62.94%
+      # in-process on 2026-12-16 (529 tests, ~102s), floor 57%
+      # leaves ~6 points of margin for a real drop, not noise.
+      # Platform jobs below still run plain ./scripts/test.sh on
+      # every supported OS, so no gate is lost. Perf bench budgets
+      # are ~4x the measured CI baseline (see scripts/perf_bench.py).
+      - run: |
+          bash -n install.sh scripts/*.sh scripts/moory scripts/moory-setup
+          python3 -m py_compile src/moory/server.py
+      - name: Test suite with coverage report
+        run: python3 scripts/coverage_report.py --fail-under 57
       - name: Performance regression bench
         run: python3 scripts/perf_bench.py --check
-      - name: Coverage report
-        run: python3 scripts/coverage_report.py
 
   platform:
     name: platform (${{ matrix.image }})
