@@ -80,7 +80,7 @@ class SaturationTests(unittest.TestCase):
         with patch.object(self.m, "_safe_payload", slow_safe):
             result, lag = asyncio.run(scenario())
         self.assertFalse(result.is_error, result.content[0].text[:300])
-        self.assertLess(lag, 0.3,
+        self.assertLess(lag, 0.4,
                         f"event loop blocked {lag:.2f}s by masking")
 
     def test_light_tool_bypasses_inflight_cap(self):

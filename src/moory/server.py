@@ -1363,9 +1363,17 @@ class CompactMCPServer(MCPServer):
                 # slots accounted until it stops, bounded so
                 # shutdown still finishes inside TimeoutStopSec.
                 _cancel_event.set()
+                # Poll instead of wait_for: after cancellation is
+                # delivered, a timeout context may expire at once
+                # (Python 3.13), releasing slots while the worker
+                # still runs.
+                _grace_deadline = (asyncio.get_running_loop().time()
+                                   + _CANCEL_GRACE_SECONDS)
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(_task), _CANCEL_GRACE_SECONDS)
+                    while not _task.done() and \
+                            asyncio.get_running_loop().time() \
+                            < _grace_deadline:
+                        await asyncio.sleep(0.01)
                 except BaseException:
                     pass
                 raise
