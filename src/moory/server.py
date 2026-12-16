@@ -817,6 +817,7 @@ def _parked_admission():
     finally:
         handle.resume()
 
+
 class CompactMCPServer(MCPServer):
     """Compact and sanitize text outputs; preserve schemas and structured content."""
 
