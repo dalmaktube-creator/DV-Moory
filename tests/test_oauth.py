@@ -224,10 +224,11 @@ class OAuthTests(unittest.TestCase):
         self.assertEqual(status, 200)
         # Repeated stale-token recoveries are capped...
         for _ in range(oauth_mod.REFRESH_GRACE_MAX_RECOVERIES):
-            status, latest = self._refresh(
+            status, recovered = self._refresh(
                 tokens["refresh_token"], "client-a")
             if status == 400:
                 break
+            latest = recovered
         self.assertEqual(status, 400)
         # ...but exhausting grace never tears down the live connection:
         # the newest token still rotates normally.
