@@ -480,8 +480,9 @@ class AdmissionCacheTests(unittest.TestCase):
         finally:
             release.set(); holder.join(5)
         self.assertEqual(shed, 20 - cap)
-        self.assertEqual(
-            self._payload(light)["error_code"], "tool_busy")
+        # Light reads bypass the in-flight cap (parked waiters do
+        # no work); the global gate still bounds execution.
+        self.assertFalse(light.is_error, light.content[0].text[:300])
         codes = [self._payload(r)["error_code"] for r in results]
         self.assertEqual(codes.count("tool_busy"), 20 - cap)
         self.assertEqual(
