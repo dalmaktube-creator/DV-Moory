@@ -605,20 +605,38 @@ def _encoded_spans(text, depth, budget):
 
 def _split_spans(text):
     spans = []
-    for match in _SPLIT_SECRET_RE.finditer(text):
+    position = 0
+    while position < len(text):
+        match = _SPLIT_SECRET_RE.search(text, position)
+        if match is None:
+            break
         raw = match.group(0)
-        joined = re.sub(_SPLIT_SEP, "", raw)
-        joined = re.sub(r"[ \t\r\n]+(?=\.)|(?<=\.)[ \t\r\n]+", "", joined)
-        if joined == raw:
-            continue  # plain form already covered by _SECRET_RE
-        if not _SECRET_RE.search(joined):
-            continue
-        # Prose after a prefix word joins into lowercase words only;
-        # a real token body carries a digit, capital or -/_.
-        body = joined.split("_", 1)[-1] if "_" in joined else joined
-        if not any(c.isdigit() or c.isupper() or c in "-_" for c in body):
-            continue
-        spans.append(match.span())
+        parts = re.split("(" + _SPLIT_SEP + ")", raw)
+        joined = ""
+        offset = 0
+        separator_seen = False
+        resume = len(raw)
+        for index in range(0, len(parts), 2):
+            joined += parts[index]
+            offset += len(parts[index])
+            cleaned = re.sub(
+                r"[ \t\r\n]+(?=\.)|(?<=\.)[ \t\r\n]+", "", joined)
+            if _SECRET_RE.search(cleaned):
+                # Shortest sufficient prefix: do not swallow the
+                # following lines/words into this span, and resume
+                # after it so a later split form is still found.
+                resume = offset
+                body = (cleaned.split("_", 1)[-1]
+                        if "_" in cleaned else cleaned)
+                if separator_seen and any(
+                        c.isdigit() or c.isupper() or c in "-_"
+                        for c in body):
+                    spans.append((match.start(), match.start() + offset))
+                break
+            if index + 1 < len(parts):
+                separator_seen = True
+                offset += len(parts[index + 1])
+        position = match.start() + max(resume, 1)
     return spans
 
 

@@ -79,8 +79,8 @@ class EncodedSecretScannerTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
-        cls.repo = root / "repo"
-        cls.repo.mkdir()
+        cls.repo = root / "repos" / "demo"
+        cls.repo.mkdir(parents=True)
         (root / "config").mkdir()
         (root / "logs").mkdir()
         config = {"demo": {"repo": "example/demo", "branch": "main",
