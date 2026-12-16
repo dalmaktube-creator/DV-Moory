@@ -143,6 +143,7 @@ class Sandbox:
         text = text.replace('^/srv/', f'^{root}/srv/')
         text = text.replace('/etc/', f'{root}/etc/')
         text = text.replace('/usr/local/', f'{root}/usr/local/')
+        text = text.replace('/var/lib/', f'{root}/var/lib/')
         text = text.replace('/root/', f'{root}/root/')
         text = text.replace('[[ ! -e /$path ]]', f'[[ ! -e {root}/$path ]]')
         text = text.replace('rm -f "/$path"', f'rm -f "{root}/$path"')
