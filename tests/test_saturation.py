@@ -51,8 +51,13 @@ class SaturationTests(unittest.TestCase):
         # Masking a large result is CPU work; on the event loop it
         # stalls admission shedding, light tools and shutdown.
         real_safe = self.m._safe_payload
+        slept = []
         def slow_safe(value):
-            time.sleep(0.4)
+            # _safe_payload recurses through the module global;
+            # sleep once, for the top-level payload only.
+            if not slept:
+                slept.append(1)
+                time.sleep(0.4)
             return real_safe(value)
         async def scenario():
             lag = [0.0]

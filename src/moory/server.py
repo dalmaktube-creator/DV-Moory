@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import binascii
 import bisect
@@ -1181,6 +1182,68 @@ def _parked_admission():
         handle.resume()
 
 
+# Cooperative cancellation: a sync worker thread cannot be killed,
+# so a disconnected client sets this event and heavy loops / git
+# waits stop at their next checkpoint. Admission stays accounted
+# until the worker actually stops (bounded by the grace below);
+# releasing slots while abandoned work kept burning the quarter
+# core let retries pile new work on top and saturated the server.
+_CURRENT_CANCEL: contextvars.ContextVar[threading.Event | None] = \
+    contextvars.ContextVar("moory_cancel", default=None)
+_CANCEL_GRACE_SECONDS = 5.0
+
+
+def _cancel_requested() -> bool:
+    event = _CURRENT_CANCEL.get()
+    return event is not None and event.is_set()
+
+
+def _sanitize_result(result: Any) -> tuple[Any, int, bool]:
+    """Mask a tool result; CPU work, run off the event loop.
+
+    Masking on the loop stalled admission shedding, light tools
+    and shutdown under load. structured_content and the text block
+    usually carry the same dict: mask it once and reuse.
+    Returns (result, redactions, failed).
+    """
+    structured, count = _safe_payload(result.structured_content)
+    redactions = count
+    failed = False
+    blocks = []
+    for block in result.content:
+        if not isinstance(block, TextContent):
+            blocks.append(block)
+            continue
+        try:
+            parsed = json.loads(block.text)
+        except (ValueError, TypeError):
+            text, spans = _mask_sensitive_text(block.text)
+            redactions += len(spans)
+        else:
+            if isinstance(parsed, dict) and \
+                    parsed == result.structured_content and \
+                    isinstance(structured, dict):
+                safe = dict(structured)
+            else:
+                safe, count = _safe_payload(parsed)
+                redactions += count
+            if isinstance(safe, dict) and safe.get("ok") is False and "error_code" not in safe:
+                safe = {**safe, "error_code": "operation_failed", "retryable": False,
+                        "stage": safe.get("stage", "internal")}
+            failed = failed or isinstance(safe, dict) and safe.get("ok") is False
+            try:
+                text = json.dumps(safe, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            except (ValueError, TypeError):
+                text, spans = _mask_sensitive_text(block.text)
+                redactions += len(spans)
+        blocks.append(block.model_copy(update={"text": text}))
+    if redactions:
+        blocks.append(TextContent(type="text", text="Moory masked detected credential content. Masked values are not available through this tool."))
+    return (result.model_copy(update={"content": blocks,
+                                      "structured_content": structured}),
+            redactions, failed)
+
+
 class CompactMCPServer(MCPServer):
     """Compact and sanitize text outputs; preserve schemas and structured content."""
 
@@ -1214,6 +1277,7 @@ class CompactMCPServer(MCPServer):
         failed = False
         _admission = None
         _admission_token = None
+        _cancel_token = None
         _inflight = False
         _gates = []
         try:
@@ -1242,7 +1306,13 @@ class CompactMCPServer(MCPServer):
                                stage="authorization")
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
-            if not _INFLIGHT_GATE.acquire(blocking=False):
+            # Light reads bypass the in-flight cap: parked lock
+            # waiters fill it while doing no work, and the global
+            # gate still bounds how many light tools execute.
+            _needs_inflight = name in HEAVY_TOOLS or \
+                not _is_read_tool(name)
+            if _needs_inflight and \
+                    not _INFLIGHT_GATE.acquire(blocking=False):
                 failed = True
                 payload = _err("tool_busy",
                                "Server is at its concurrency cap; retry shortly",
@@ -1250,7 +1320,7 @@ class CompactMCPServer(MCPServer):
                                retry_after_seconds=2)
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
-            _inflight = True
+            _inflight = _needs_inflight
             if name in HEAVY_TOOLS:
                 if not _HEAVY_GATE.acquire(blocking=False):
                     failed = True
@@ -1272,37 +1342,33 @@ class CompactMCPServer(MCPServer):
             _gates.append(_GLOBAL_GATE)
             _admission = _AdmissionHandle(_gates)
             _admission_token = _CURRENT_ADMISSION.set(_admission)
-            result = await super().call_tool(name, arguments, context)
-            if not isinstance(result, CallToolResult):
-                return result
-            structured, count = _safe_payload(result.structured_content)
-            redactions += count
-            blocks = []
-            for block in result.content:
-                if not isinstance(block, TextContent):
-                    blocks.append(block)
-                    continue
+            _cancel_event = threading.Event()
+            _cancel_token = _CURRENT_CANCEL.set(_cancel_event)
+
+            async def _run() -> Any:
+                inner = await super(CompactMCPServer, self).call_tool(
+                    name, arguments, context)
+                if not isinstance(inner, CallToolResult):
+                    return inner, 0, False
+                return await asyncio.to_thread(_sanitize_result, inner)
+
+            _task = asyncio.ensure_future(_run())
+            try:
+                result, redactions, _failed = \
+                    await asyncio.shield(_task)
+                failed = failed or _failed
+            except asyncio.CancelledError:
+                # Client disconnected (or shutdown): stop the
+                # worker cooperatively and keep its admission
+                # slots accounted until it stops, bounded so
+                # shutdown still finishes inside TimeoutStopSec.
+                _cancel_event.set()
                 try:
-                    parsed = json.loads(block.text)
-                except (ValueError, TypeError):
-                    text, spans = _mask_sensitive_text(block.text)
-                    redactions += len(spans)
-                else:
-                    safe, count = _safe_payload(parsed)
-                    redactions += count
-                    if isinstance(safe, dict) and safe.get("ok") is False and "error_code" not in safe:
-                        safe = {**safe, "error_code": "operation_failed", "retryable": False,
-                                "stage": safe.get("stage", "internal")}
-                    failed = failed or isinstance(safe, dict) and safe.get("ok") is False
-                    try:
-                        text = json.dumps(safe, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                    except (ValueError, TypeError):
-                        text, spans = _mask_sensitive_text(block.text)
-                        redactions += len(spans)
-                blocks.append(block.model_copy(update={"text": text}))
-            if redactions:
-                blocks.append(TextContent(type="text", text="Moory masked detected credential content. Masked values are not available through this tool."))
-            result = result.model_copy(update={"content": blocks, "structured_content": structured})
+                    await asyncio.wait_for(
+                        asyncio.shield(_task), _CANCEL_GRACE_SECONDS)
+                except BaseException:
+                    pass
+                raise
             return result
         except Exception as error:
             failed = True
@@ -1314,6 +1380,8 @@ class CompactMCPServer(MCPServer):
         finally:
             if _admission_token is not None:
                 _CURRENT_ADMISSION.reset(_admission_token)
+            if _cancel_token is not None:
+                _CURRENT_CANCEL.reset(_cancel_token)
             if _admission is not None:
                 _admission.release_all()
             else:
@@ -1976,6 +2044,7 @@ def run_git(
               "error_characters": 0, "output_lines": 0}
     digest = hashlib.sha256() if hash_output else None
     timed_out = False
+    cancelled = False
     returncode = -1
     try:
         proc = subprocess.Popen(
@@ -2092,9 +2161,19 @@ def run_git(
             proc.wait()
             raise
         try:
-            returncode = proc.wait(timeout=timeout)
+            _deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    returncode = proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if _cancel_requested():
+                        cancelled = True
+                        raise
+                    if time.monotonic() >= _deadline:
+                        raise
         except subprocess.TimeoutExpired:
-            timed_out = True
+            timed_out = not cancelled
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
@@ -2125,10 +2204,11 @@ def run_git(
     output_truncated = counts["output_characters"] > len(output)
     error_truncated = counts["error_characters"] > len(stderr_tail)
     result = {
-        "ok": returncode == 0 and not timed_out,
-        "exit_code": -1 if timed_out else returncode,
+        "ok": returncode == 0 and not timed_out and not cancelled,
+        "exit_code": -1 if timed_out or cancelled else returncode,
         "output": output,
-        "error": "Command timed out" if timed_out else stderr_tail,
+        "error": ("Cancelled" if cancelled else
+                  "Command timed out" if timed_out else stderr_tail),
         "truncated": output_truncated or error_truncated,
         "output_truncated": output_truncated,
         "error_truncated": error_truncated,
@@ -2137,6 +2217,9 @@ def run_git(
     }
     if digest is not None:
         result["output_sha256"] = digest.hexdigest()
+    if cancelled:
+        result.update({"error_code": "cancelled", "retryable": True,
+                       "stage": "git"})
     if timed_out:
         mutation = bool(arguments) and arguments[0] in {"push", "commit", "merge", "fetch", "checkout", "apply", "restore", "add"}
         result.update({"error_code": "git_timeout", "retryable": False,
@@ -2821,6 +2904,9 @@ def search_tracked_code(
         "__preverified__": _preverify_tracked(
             project, [path for path, _ in candidates], resolved_ref)}
     for path, number in candidates:
+        if _cancel_requested():
+            return _err("cancelled", "Cancelled", retryable=True,
+                        stage="search")
         try:
             lines, _digest, masked = _masked_search_source(project, path, resolved_ref, source_cache)
             preview = lines[number - 1]
@@ -2968,6 +3054,10 @@ def code_outline(project: ProjectName, path: str, ref: str = "", offset: int = 0
 async def server_diagnostics() -> dict:
     """Read build/schema identity and bounded aggregate metrics; never return arguments, tokens or payloads."""
     tools = await mcp.list_tools()
+    return await asyncio.to_thread(_diagnostics_payload, tools)
+
+
+def _diagnostics_payload(tools: Any) -> dict:
     schemas = [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools]
     fingerprint = hashlib.sha256(json.dumps(schemas, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     try:
@@ -4645,7 +4735,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
     if not ref_ok:
         return {"error": resolved_ref, "error_code": "unknown_ref"}
     for _attempt in range(2):
-        if time.monotonic() > deadline:
+        if _cancel_requested() or time.monotonic() > deadline:
             return {"error": "Symbol indexing exceeded its deadline; retry",
                     "error_code": "symbol_timeout", "retryable": True}
         inventory = _symbol_inventory(project, resolved_ref)
@@ -4659,7 +4749,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
         try:
             for entry in entries:
                 if entry["dirty"]:
-                    if time.monotonic() > deadline:
+                    if _cancel_requested() or time.monotonic() > deadline:
                         return {"error": "Symbol indexing exceeded its deadline; retry",
                                 "error_code": "symbol_timeout", "retryable": True}
                     data = _symbol_worktree_bytes(project, entry["path"])
@@ -4710,7 +4800,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
         if misses:
             still_missing = []
             for entry in misses:
-                if time.monotonic() > deadline:
+                if _cancel_requested() or time.monotonic() > deadline:
                     return {"error": "Symbol indexing exceeded its deadline; retry",
                             "error_code": "symbol_timeout", "retryable": True}
                 record = _symbol_disk_get(
@@ -4736,7 +4826,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
             parsed: dict[str, dict[str, Any]] = {}
             fetched_bytes = 0
             for entry in misses:
-                if time.monotonic() > deadline:
+                if _cancel_requested() or time.monotonic() > deadline:
                     return {"error": "Symbol indexing exceeded its deadline; retry",
                             "error_code": "symbol_timeout", "retryable": True}
                 if resolved_ref:
@@ -10466,7 +10556,14 @@ def build_app() -> Any:
 def main() -> None:
     """Run the hardened local Streamable HTTP MCP transport."""
     import uvicorn
-    uvicorn.run(build_app(), host="127.0.0.1", port=PORT, log_level="warning")
+    # Bounded graceful shutdown: the unit's TimeoutStopSec=20
+    # must not be spent waiting forever on stuck connections
+    # (that ended in SIGKILL). limit_concurrency sheds excess
+    # connections at the socket instead of queueing tasks that
+    # only burn the quarter core; admission caps stay lower.
+    uvicorn.run(build_app(), host="127.0.0.1", port=PORT,
+                log_level="warning", timeout_graceful_shutdown=10,
+                limit_concurrency=32)
 
 
 if __name__ == "__main__":
