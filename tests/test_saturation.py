@@ -52,11 +52,13 @@ class SaturationTests(unittest.TestCase):
         # stalls admission shedding, light tools and shutdown.
         real_safe = self.m._safe_payload
         slept = []
+        sanitize_threads = []
         def slow_safe(value):
             # _safe_payload recurses through the module global;
             # sleep once, for the top-level payload only.
             if not slept:
                 slept.append(1)
+                sanitize_threads.append(threading.get_ident())
                 time.sleep(0.8)
             return real_safe(value)
         async def scenario():
@@ -80,7 +82,11 @@ class SaturationTests(unittest.TestCase):
         with patch.object(self.m, "_safe_payload", slow_safe):
             result, lag = asyncio.run(scenario())
         self.assertFalse(result.is_error, result.content[0].text[:300])
-        self.assertLess(lag, 0.4,
+        # Deterministic proof: masking ran off the loop thread.
+        self.assertTrue(sanitize_threads)
+        self.assertNotEqual(sanitize_threads[0],
+                            threading.get_ident())
+        self.assertLess(lag, 0.6,
                         f"event loop blocked {lag:.2f}s by masking")
 
     def test_light_tool_bypasses_inflight_cap(self):
