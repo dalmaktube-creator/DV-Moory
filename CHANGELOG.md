@@ -54,6 +54,13 @@
 - **Admission control.** Heavy tools share a small gate and all
   tools a global concurrency cap; excess load gets a retryable
   `tool_busy` instead of piling up on a quarter-core server.
+- **Fair admission queue.** A call waiting on a project or symbol
+  lock now parks its admission slots instead of holding them, so
+  one writer plus its waiters no longer shed light tools or other
+  projects. Parked waiters resume through strict FIFO gates (no
+  barging, no starvation), project/symbol locks themselves are
+  FIFO, and total in-flight calls stay capped for the systemd
+  task budget. No server was updated.
 - **Faster reads and search.** Secret masking is cached by content
   hash, the worktree fingerprint uses one porcelain-v2 status call,
   and search previews verify candidate paths in one git call.

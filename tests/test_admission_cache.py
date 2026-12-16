@@ -317,6 +317,211 @@ class AdmissionCacheTests(unittest.TestCase):
         self.assertNotIn(
             "no-such-project-xyz", self.m._SYMBOL_BUILD_LOCKS)
 
+    # --- Admission fairness: lock waiters must not hold slots ---
+    def _register_queue_projects(self):
+        for name in ("queue-demo", "queue-other"):
+            self.m.PROJECTS[name] = {"path": Path(self.tmp.name)}
+        self.addCleanup(lambda: [self.m.PROJECTS.pop(n, None) for n in
+                                 ("queue-demo", "queue-other")])
+
+    def _hold_project_lock(self, project):
+        entered, release = threading.Event(), threading.Event()
+        def hold():
+            with self.m.project_lock(project):
+                entered.set()
+                release.wait(15)
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        self.assertTrue(entered.wait(5))
+        return release, thread
+
+    @staticmethod
+    def _payload(result):
+        return json.loads(result.content[0].text)
+
+    def test_project_lock_waiters_do_not_hold_admission_slots(self):
+        # Stress: 1 writer holding the project lock + 12 waiters on
+        # the same project. Before the fix the waiters filled all
+        # 10 global slots (2 shed) and a light tool got tool_busy
+        # although only the writer was doing work. Waiters must
+        # park their slots, finish in FIFO order, and leak none.
+        self._register_queue_projects()
+        release, holder = self._hold_project_lock("queue-demo")
+        order = []
+        async def scenario():
+            async def waiter(index):
+                result = await self.m.mcp.call_tool(
+                    "checkout_branch",
+                    {"project": "queue-demo", "branch": "main"})
+                order.append(index)
+                return result
+            tasks = []
+            for index in range(12):
+                tasks.append(asyncio.create_task(waiter(index)))
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.5)
+            # Another project and a light tool proceed meanwhile.
+            other = await asyncio.wait_for(self.m.mcp.call_tool(
+                "checkout_branch",
+                {"project": "queue-other", "branch": "main"}), 5)
+            light = await asyncio.wait_for(self.m.mcp.call_tool(
+                "moory_capabilities", {}), 5)
+            release.set()
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks), 15)
+            return other, light, results
+        try:
+            other, light, results = asyncio.run(scenario())
+        finally:
+            release.set(); holder.join(5)
+        self.assertNotEqual(
+            self._payload(other).get("error_code"), "tool_busy")
+        self.assertFalse(light.is_error, light.content[0].text[:300])
+        for result in results:
+            self.assertEqual(self._payload(result)["error_code"],
+                             "confirmation_mismatch")
+        self.assertEqual(order, list(range(12)))
+        for gate, capacity in ((self.m._GLOBAL_GATE, 10),
+                               (self.m._HEAVY_GATE, 2)):
+            if hasattr(gate, "available"):
+                self.assertEqual(gate.available(), capacity)
+                self.assertEqual(gate.waiting(), 0)
+
+    def test_symbol_waiters_do_not_hold_heavy_slots(self):
+        # 1 symbol builder + 4 waiters on the same project must
+        # not fill the heavy gate (cap 2): a heavy tool for
+        # another project is admitted, waiters finish FIFO.
+        self._register_queue_projects()
+        building, release = threading.Event(), threading.Event()
+        def fake_inner(project, ref, deadline):
+            building.set()
+            release.wait(15)
+            return {"index": {"by_name": {}, "defs": [],
+                              "parse_errors": []},
+                    "meta": {"skipped": {"too_large": False}}}
+        order = []
+        async def scenario():
+            async def waiter(index):
+                result = await self.m.mcp.call_tool(
+                    "find_symbol",
+                    {"project": "queue-demo", "name": "thing"})
+                order.append(index)
+                return result
+            builder = asyncio.create_task(waiter(-1))
+            while not building.is_set():
+                await asyncio.sleep(0.01)
+            tasks = []
+            for index in range(4):
+                tasks.append(asyncio.create_task(waiter(index)))
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.5)
+            heavy = await asyncio.wait_for(self.m.mcp.call_tool(
+                "search_tracked_code",
+                {"project": "queue-other", "text": "x"}), 5)
+            light = await asyncio.wait_for(self.m.mcp.call_tool(
+                "moory_capabilities", {}), 5)
+            release.set()
+            results = await asyncio.wait_for(
+                asyncio.gather(builder, *tasks), 15)
+            return heavy, light, results
+        try:
+            with patch.object(self.m, "_get_symbol_index_inner",
+                              fake_inner):
+                release.set()
+                single = self.m.find_symbol("queue-demo", "thing")
+                self.assertTrue(single["ok"], single)
+                building.clear(); release.clear()
+                heavy, light, results = asyncio.run(scenario())
+        finally:
+            release.set()
+        self.assertNotEqual(
+            self._payload(heavy).get("error_code"), "tool_busy")
+        self.assertFalse(light.is_error, light.content[0].text[:300])
+        for result in results:
+            self.assertTrue(self._payload(result)["ok"],
+                            result.content[0].text[:300])
+        self.assertEqual(order, [-1, 0, 1, 2, 3])
+        if hasattr(self.m._HEAVY_GATE, "available"):
+            self.assertEqual(self.m._HEAVY_GATE.available(), 2)
+            self.assertEqual(self.m._HEAVY_GATE.waiting(), 0)
+
+    def test_parked_queue_is_bounded_for_tasksmax(self):
+        # Parked waiters still occupy anyio pool threads, so the
+        # total in-flight calls stay capped (TasksMax=64):
+        # excess arrivals shed retryable instead of queueing
+        # unbounded threads, and admitted waiters all complete.
+        self._register_queue_projects()
+        cap = getattr(self.m, "_MAX_INFLIGHT_CALLS", 14)
+        release, holder = self._hold_project_lock("queue-demo")
+        async def scenario():
+            tasks = []
+            for _ in range(20):
+                tasks.append(asyncio.create_task(self.m.mcp.call_tool(
+                    "checkout_branch",
+                    {"project": "queue-demo", "branch": "main"})))
+                # Let each waiter reach the lock queue and park
+                # before the next admission decision.
+                await asyncio.sleep(0.03)
+            deadline = asyncio.get_event_loop().time() + 5
+            while sum(t.done() for t in tasks) < 20 - cap:
+                if asyncio.get_event_loop().time() > deadline:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.5)
+            shed_while_held = sum(t.done() for t in tasks)
+            light = await asyncio.wait_for(self.m.mcp.call_tool(
+                "moory_capabilities", {}), 5)
+            release.set()
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks), 15)
+            return shed_while_held, light, results
+        try:
+            shed, light, results = asyncio.run(scenario())
+        finally:
+            release.set(); holder.join(5)
+        self.assertEqual(shed, 20 - cap)
+        self.assertEqual(
+            self._payload(light)["error_code"], "tool_busy")
+        codes = [self._payload(r)["error_code"] for r in results]
+        self.assertEqual(codes.count("tool_busy"), 20 - cap)
+        self.assertEqual(
+            codes.count("confirmation_mismatch"), cap)
+        # No leaked slot after the burst drains.
+        result = asyncio.run(self.m.mcp.call_tool(
+            "moory_capabilities", {}))
+        self.assertFalse(result.is_error, result.content[0].text[:300])
+
+    def test_fair_gate_fifo_and_no_barging(self):
+        gate_cls = getattr(self.m, "_FairGate", None)
+        self.assertIsNotNone(gate_cls, "fair FIFO gate missing")
+        gate = gate_cls(1)
+        self.assertTrue(gate.acquire(blocking=False))
+        order = []
+        def waiter(index):
+            gate.acquire()
+            order.append(index)
+            gate.release()
+        threads = []
+        for index in range(3):
+            thread = threading.Thread(target=waiter, args=(index,))
+            thread.start(); threads.append(thread)
+            deadline = threading.Event()
+            while gate.waiting() < index + 1:
+                self.assertFalse(deadline.wait(0.01))
+        # A newcomer may not barge ahead of the queued waiters,
+        # even in the instant a slot is released to the head.
+        gate.release()
+        self.assertFalse(gate.acquire(blocking=False))
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(order, [0, 1, 2])
+        self.assertEqual(gate.available(), 1)
+        self.assertEqual(gate.waiting(), 0)
+        # Over-release is a leak bug and must stay loud.
+        with self.assertRaises(ValueError):
+            gate.release()
+
 
 if __name__ == "__main__":
     unittest.main()

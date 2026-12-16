@@ -4,6 +4,7 @@ import ast
 import base64
 import codecs
 import contextlib
+import contextvars
 import signal
 import sys
 from collections import OrderedDict, deque
@@ -203,20 +204,41 @@ OAUTH_STORE = OAuthStore(ROOT / "state/oauth.json")
 AUDIT_LOG = ROOT / "logs/audit.jsonl"
 PATCH_TMP_DIR = ROOT / "logs"
 GITHUB_AUTH_CONFIG = ROOT / "config/github-auth.env"
-_PROJECT_LOCKS: dict[str, threading.RLock] = {}
+_PROJECT_LOCKS: dict[str, Any] = {}
 _PROJECT_LOCKS_GUARD = threading.Lock()
 AUDIT_LOCK = threading.Lock()
 
 
+@contextlib.contextmanager
 def project_lock(project: str):
-    """Per-project write lock; unknown projects get a no-op (bodies re-validate)."""
+    """Per-project FIFO write lock; unknown projects get a no-op.
+
+    Bodies re-validate the project. While queued, the call parks
+    its admission slots (see _parked_admission) so waiters never
+    starve running work or other projects; slots resume in FIFO
+    order once the lock is held. Reentrant for the owner thread,
+    which neither parks nor queues behind itself.
+    """
     if project not in PROJECTS:
-        return contextlib.nullcontext()
+        yield
+        return
     with _PROJECT_LOCKS_GUARD:
         lock = _PROJECT_LOCKS.get(project)
         if lock is None:
-            lock = _PROJECT_LOCKS[project] = threading.RLock()
-    return lock
+            lock = _PROJECT_LOCKS[project] = _FairLock(reentrant=True)
+    if lock.owned_by_current():
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+        return
+    with _parked_admission():
+        lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _err(error_code: str, error: str, *, retryable: bool = False, stage: str = "input", **extra: Any) -> dict:
@@ -546,6 +568,16 @@ def _identity_tool_allowed(name: str, identity: Identity | None) -> bool:
 # (the affected_tests incident). Heavy tools get a small gate,
 # everything gets a generous global cap; excess load is shed with a
 # retryable error instead of queueing unbounded duplicate work.
+#
+# A call waiting on a project/symbol lock does no work, so it must
+# not hold admission slots: one writer plus nine same-project
+# waiters used to fill the global cap and shed light tools and
+# other projects. Such waiters park their slots while queued and
+# resume through a strict FIFO gate queue (no barging, so a queued
+# waiter cannot starve under a stream of newcomers). Parking is
+# deadlock-free: lock waiters hold no slots, slot holders either
+# run to completion or park before waiting on a lock, and gates
+# are always resumed heavy-before-global, the admission order.
 HEAVY_TOOLS = frozenset({
     "search_tracked_code", "worker_context", "prepare_change_context",
     "repo_map", "find_symbol", "find_references", "affected_tests",
@@ -555,12 +587,235 @@ HEAVY_TOOLS = frozenset({
     # same pile-up profile the gate exists for.
     "github_get_actions_log", "inspect_ci_failure",
 })
-_HEAVY_GATE = threading.BoundedSemaphore(2)
+
+
+class _FairGate:
+    """Bounded semaphore with a strict FIFO queue and no barging.
+
+    A non-blocking acquire only succeeds when a slot is free and
+    nobody is queued; blocking acquires (parked lock waiters
+    resuming) are served in arrival order. Over-release raises,
+    like BoundedSemaphore, so slot leaks stay loud.
+    """
+
+    def __init__(self, capacity: int):
+        self._capacity = capacity
+        self._available = capacity
+        self._queue: deque = deque()
+        self._cond = threading.Condition()
+
+    def acquire(self, blocking: bool = True,
+                timeout: float | None = None) -> bool:
+        with self._cond:
+            if not blocking:
+                if self._available > 0 and not self._queue:
+                    self._available -= 1
+                    return True
+                return False
+            ticket = object()
+            self._queue.append(ticket)
+            deadline = (None if timeout is None
+                        else time.monotonic() + timeout)
+            try:
+                while True:
+                    if self._available > 0 and self._queue[0] is ticket:
+                        self._queue.popleft()
+                        self._available -= 1
+                        # More slots may serve the next head too.
+                        self._cond.notify_all()
+                        return True
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._cond.wait(remaining)
+                    else:
+                        self._cond.wait()
+            finally:
+                if ticket in self._queue:
+                    self._queue.remove(ticket)
+                    self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            if self._available >= self._capacity:
+                raise ValueError("FairGate released too many times")
+            self._available += 1
+            self._cond.notify_all()
+
+    def available(self) -> int:
+        with self._cond:
+            return self._available
+
+    def waiting(self) -> int:
+        with self._cond:
+            return len(self._queue)
+
+
+class _FairLock:
+    """FIFO lock; optionally reentrant for the owning thread.
+
+    threading.Lock/RLock let newcomers barge ahead of queued
+    waiters, so under a steady stream a waiter can starve. Here
+    only the queue head may take a free lock. Release by another
+    thread is allowed, matching threading.Lock.
+    """
+
+    def __init__(self, reentrant: bool = False):
+        self._reentrant = reentrant
+        self._owner: int | None = None
+        self._depth = 0
+        self._queue: deque = deque()
+        self._cond = threading.Condition()
+
+    def owned_by_current(self) -> bool:
+        with self._cond:
+            return self._depth > 0 and self._owner == threading.get_ident()
+
+    def locked(self) -> bool:
+        with self._cond:
+            return self._depth > 0
+
+    def acquire(self, blocking: bool = True,
+                timeout: float | None = None) -> bool:
+        me = threading.get_ident()
+        with self._cond:
+            if self._reentrant and self._depth > 0 and self._owner == me:
+                self._depth += 1
+                return True
+            if not blocking:
+                if self._depth == 0 and not self._queue:
+                    self._owner, self._depth = me, 1
+                    return True
+                return False
+            ticket = object()
+            self._queue.append(ticket)
+            deadline = (None if timeout is None
+                        else time.monotonic() + timeout)
+            try:
+                while True:
+                    if self._depth == 0 and self._queue[0] is ticket:
+                        self._queue.popleft()
+                        self._owner, self._depth = me, 1
+                        return True
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._cond.wait(remaining)
+                    else:
+                        self._cond.wait()
+            finally:
+                if ticket in self._queue:
+                    self._queue.remove(ticket)
+                    self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            if self._depth == 0:
+                raise RuntimeError("release unlocked _FairLock")
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._cond.notify_all()
+
+    def __enter__(self) -> "_FairLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.release()
+
+
+_HEAVY_GATE = _FairGate(2)
 # 10, not 12/16: each git tool costs its anyio thread + git
 # process + 2 reader threads (4 tasks), and up to 4 run_tests
 # staging threads run outside this gate with the same git cost.
-# 1 + 10*4 + 4*4 = 57 < TasksMax=64; 12 would reach 65.
-_GLOBAL_GATE = threading.BoundedSemaphore(10)
+_GLOBAL_GATE = _FairGate(10)
+# Parked lock waiters still occupy anyio pool threads, so total
+# in-flight calls (running + parked + resuming) stay capped:
+# 1 main + 14 in-flight + 10 active git tools * 3 extra tasks
+# (git + 2 readers) + 4 staging * 4 = 61 < TasksMax=64.
+_MAX_INFLIGHT_CALLS = 14
+_INFLIGHT_GATE = _FairGate(_MAX_INFLIGHT_CALLS)
+
+
+class _AdmissionHandle:
+    """One call's parkable admission slots (heavy, then global).
+
+    park() releases the slots while the call waits on a lock;
+    resume() reacquires them in FIFO order before work resumes.
+    release_all() at call end is idempotent and closes the
+    handle, so a worker thread abandoned by cancellation can
+    neither leak nor reacquire a slot afterwards.
+    """
+
+    def __init__(self, gates: list[_FairGate]):
+        self._gates = gates
+        self._held = [True] * len(gates)
+        self._park_depth = 0
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def park(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._park_depth += 1
+            if self._park_depth > 1:
+                return
+            releasing = [gate for gate, held
+                         in zip(self._gates, self._held) if held]
+            self._held = [False] * len(self._gates)
+        for gate in reversed(releasing):
+            gate.release()
+
+    def resume(self) -> None:
+        with self._lock:
+            if self._closed or self._park_depth == 0:
+                return
+            self._park_depth -= 1
+            if self._park_depth > 0:
+                return
+            pending = [(index, gate) for index, gate
+                       in enumerate(self._gates) if not self._held[index]]
+        for index, gate in pending:
+            gate.acquire()
+            with self._lock:
+                closed = self._closed
+                if not closed:
+                    self._held[index] = True
+            if closed:
+                gate.release()
+                return
+
+    def release_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._park_depth = 0
+            releasing = [gate for gate, held
+                         in zip(self._gates, self._held) if held]
+            self._held = [False] * len(self._gates)
+        for gate in reversed(releasing):
+            gate.release()
+
+
+_CURRENT_ADMISSION: contextvars.ContextVar[_AdmissionHandle | None] = \
+    contextvars.ContextVar("moory_admission", default=None)
+
+
+@contextlib.contextmanager
+def _parked_admission():
+    """Release this call's admission slots for the block's wait."""
+    handle = _CURRENT_ADMISSION.get()
+    if handle is None:
+        yield
+        return
+    handle.park()
+    try:
+        yield
+    finally:
+        handle.resume()
 
 
 class CompactMCPServer(MCPServer):
@@ -594,7 +849,10 @@ class CompactMCPServer(MCPServer):
         result = None
         redactions = 0
         failed = False
-        _gate_acquired = []
+        _admission = None
+        _admission_token = None
+        _inflight = False
+        _gates = []
         try:
             # Explicit defense if a client retained an old write schema.
             if not _tool_exposed(name):
@@ -621,6 +879,15 @@ class CompactMCPServer(MCPServer):
                                stage="authorization")
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
+            if not _INFLIGHT_GATE.acquire(blocking=False):
+                failed = True
+                payload = _err("tool_busy",
+                               "Server is at its concurrency cap; retry shortly",
+                               retryable=True, stage="admission",
+                               retry_after_seconds=2)
+                result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
+                return result
+            _inflight = True
             if name in HEAVY_TOOLS:
                 if not _HEAVY_GATE.acquire(blocking=False):
                     failed = True
@@ -630,7 +897,7 @@ class CompactMCPServer(MCPServer):
                                    retry_after_seconds=2)
                     result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                     return result
-                _gate_acquired.append(_HEAVY_GATE)
+                _gates.append(_HEAVY_GATE)
             if not _GLOBAL_GATE.acquire(blocking=False):
                 failed = True
                 payload = _err("tool_busy",
@@ -639,7 +906,9 @@ class CompactMCPServer(MCPServer):
                                retry_after_seconds=2)
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
-            _gate_acquired.append(_GLOBAL_GATE)
+            _gates.append(_GLOBAL_GATE)
+            _admission = _AdmissionHandle(_gates)
+            _admission_token = _CURRENT_ADMISSION.set(_admission)
             result = await super().call_tool(name, arguments, context)
             if not isinstance(result, CallToolResult):
                 return result
@@ -680,8 +949,18 @@ class CompactMCPServer(MCPServer):
             result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))])
             return result
         finally:
-            for _gate in _gate_acquired:
-                _gate.release()
+            if _admission_token is not None:
+                _CURRENT_ADMISSION.reset(_admission_token)
+            if _admission is not None:
+                _admission.release_all()
+            else:
+                # Shed after taking a gate but before the handle
+                # existed (heavy/global gate full): release what
+                # was taken so no slot leaks.
+                for _gate in reversed(_gates):
+                    _gate.release()
+            if _inflight:
+                _INFLIGHT_GATE.release()
             elapsed = round((time.monotonic() - started) * 1000, 3)
             size = sum(len(block.text.encode("utf-8")) for block in result.content if isinstance(block, TextContent)) if isinstance(result, CallToolResult) else 0
             with METRICS_LOCK:
@@ -4156,7 +4435,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
             "error_code": "source_changed", "retryable": True}
 
 
-_SYMBOL_BUILD_LOCKS: dict[str, threading.Lock] = {}
+_SYMBOL_BUILD_LOCKS: dict[str, Any] = {}
 _SYMBOL_BUILD_LOCKS_GUARD = threading.Lock()
 _SYMBOL_DEADLINE_SECONDS = 20.0
 
@@ -4172,8 +4451,12 @@ def _get_symbol_index(project: ProjectName, ref: str) -> dict[str, Any]:
     if PROJECTS.get(project) is None:
         return {"error": "Unknown project", "error_code": "unknown_project"}
     with _SYMBOL_BUILD_LOCKS_GUARD:
-        lock = _SYMBOL_BUILD_LOCKS.setdefault(project, threading.Lock())
-    if not lock.acquire(timeout=_SYMBOL_DEADLINE_SECONDS):
+        lock = _SYMBOL_BUILD_LOCKS.setdefault(project, _FairLock())
+    # Park admission slots while queued behind the builder: a
+    # waiter must not fill the heavy gate for other projects.
+    with _parked_admission():
+        acquired = lock.acquire(timeout=_SYMBOL_DEADLINE_SECONDS)
+    if not acquired:
         return {"error": "Symbol indexing already running for this project; retry",
                 "error_code": "symbol_busy", "retryable": True}
     try:
