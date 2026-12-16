@@ -72,7 +72,7 @@ main() {
   local PATHS=(
     /opt/moory /opt/moory-lab
     /etc/moory /etc/moory-lab
-    /var/lib/moory-lab /var/lib/moory-test-broker /var/lib/moory-test-jobs
+    /var/lib/moory /var/lib/moory-lab /var/lib/moory-test-broker /var/lib/moory-test-jobs
     /var/log/moory
     /run/moory-test-broker
     /run/lock/moory-lab-caddy.lock /run/lock/moory-test-execution.lock

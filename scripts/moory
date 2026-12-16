@@ -887,7 +887,8 @@ test_execution_cli() {
   case $action in
     enable|disable|set-resources|apply-resources|provision)
       if [[ -z ${TEST_EXEC_LOCK_HELD:-} ]]; then
-        exec 9>/run/lock/moory-test-execution.lock
+        install -d -o root -g root -m 700 /var/lib/moory
+        exec 9>/var/lib/moory/test-execution.lock
         if ! flock -n 9; then
           error "Another test-execution operation is already running"
           return 1
