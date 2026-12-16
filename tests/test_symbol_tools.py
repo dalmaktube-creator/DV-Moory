@@ -137,6 +137,13 @@ class ToolLayerTests(unittest.TestCase):
         server._SYMBOL_FILE_CACHE.clear()
         server._SYMBOL_INDEX_CACHE.clear()
         server._SYMBOL_FILE_CACHE_RECORDS = 0
+        # Isolate the persistent symbol cache per test, or one
+        # test's disk entries become another test's file hits.
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.object(server, "ROOT", Path(self._tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_working_tree_dirty_file_reparses_only_itself(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -194,6 +201,96 @@ class ToolLayerTests(unittest.TestCase):
             self.assertIn(name, server.moory_tool_catalog("core")["tools"]["core"])
         self.assertIn("symbols", server.moory_capabilities())
 
+
+
+class DiskCacheTests(unittest.TestCase):
+    """Persistent symbol cache: blob-SHA keyed, per-project, capped,
+    corrupt entries rebuilt instead of trusted."""
+
+    def setUp(self):
+        server._SYMBOL_FILE_CACHE.clear()
+        server._SYMBOL_INDEX_CACHE.clear()
+        server._SYMBOL_FILE_CACHE_RECORDS = 0
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(server, "ROOT", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.key = "a" * 40
+        self.record = server._parse_symbol_file(
+            "python", "def helper():\n    return 1\nhelper()\n")
+
+    def test_put_get_roundtrip_and_project_isolation(self):
+        server._symbol_disk_put("demo", self.key, "python", self.record)
+        got = server._symbol_disk_get("demo", self.key, "python")
+        self.assertEqual(got["defs"][0]["name"], "helper")
+        # No cross-project leakage, no language confusion.
+        self.assertIsNone(server._symbol_disk_get("other", self.key, "python"))
+        self.assertIsNone(server._symbol_disk_get("demo", self.key, "kotlin"))
+        self.assertIsNone(server._symbol_disk_get("demo", "zz", "python"))
+        self.assertIsNone(server._symbol_disk_get("../etc", self.key, "python"))
+
+    def test_corrupt_entry_deleted_and_rebuilt(self):
+        server._symbol_disk_put("demo", self.key, "python", self.record)
+        path = server._symbol_disk_path("demo", self.key, "python")
+        path.write_text("{corrupt", encoding="utf-8")
+        self.assertIsNone(server._symbol_disk_get("demo", self.key, "python"))
+        self.assertFalse(path.exists())
+        # Wrong envelope (another blob's record) is also rejected.
+        server._symbol_disk_put("demo", self.key, "python", self.record)
+        import json as _json
+        envelope = _json.loads(path.read_text(encoding="utf-8"))
+        envelope["key"] = "b" * 40
+        path.write_text(_json.dumps(envelope), encoding="utf-8")
+        self.assertIsNone(server._symbol_disk_get("demo", self.key, "python"))
+
+    def test_byte_cap_prunes_oldest(self):
+        keys = [f"{n:040d}" for n in range(6)]
+        for key in keys:
+            server._symbol_disk_put("demo", key, "python", self.record)
+        directory = server._symbol_disk_dir("demo")
+        sizes = [entry.stat().st_size for entry in directory.iterdir()]
+        cap = max(sizes) * 2
+        with mock.patch.object(server, "SYMBOL_DISK_CACHE_MAX_BYTES", cap):
+            server._symbol_disk_prune("demo")
+        remaining = [entry for entry in directory.iterdir()
+                     if entry.name.endswith(".json")]
+        self.assertLessEqual(
+            sum(entry.stat().st_size for entry in remaining), cap)
+        self.assertGreaterEqual(len(remaining), 1)
+
+    def test_cold_process_loads_from_disk_instead_of_parsing(self):
+        root = Path(self.tmp.name) / "repo"
+        root.mkdir()
+        (root / "a.py").write_text("def helper():\n    return 1\n")
+        (root / "b.py").write_text("from a import helper\nhelper()\n")
+        oid_a = server._git_blob_key((root / "a.py").read_bytes())
+        oid_b = server._git_blob_key((root / "b.py").read_bytes())
+        listed = (f"100644 {oid_a} 0\ta.py\x00"
+                  f"100644 {oid_b} 0\tb.py\x00")
+
+        def fake_run_git(project, args, **kw):
+            output = listed if args[0] == "ls-files" else ""
+            return {"ok": True, "exit_code": 0, "output": output,
+                    "error": "", "truncated": False}
+
+        projects = {"demo": {"path": root, "repo": "x/y",
+                             "branch": "main"}}
+        with mock.patch.object(server, "PROJECTS", projects), \
+                mock.patch.object(server, "run_git", fake_run_git):
+            first = server.find_references("demo", "helper")
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["cache"]["file_misses"], 2)
+            self.assertEqual(first["cache"]["disk_hits"], 0)
+            # Simulate a restart: memory caches empty, disk remains.
+            server._SYMBOL_FILE_CACHE.clear()
+            server._SYMBOL_INDEX_CACHE.clear()
+            server._SYMBOL_FILE_CACHE_RECORDS = 0
+            second = server.find_references("demo", "helper")
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(second["cache"]["file_misses"], 0)
+            self.assertEqual(second["cache"]["disk_hits"], 2)
+            self.assertEqual(second["total"], first["total"])
 
 if __name__ == "__main__":
     unittest.main()
