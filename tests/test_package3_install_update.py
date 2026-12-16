@@ -93,6 +93,8 @@ class CompleteRollbackTests(unittest.TestCase):
                      "/etc/systemd/system/moory-fetch.timer",
                      "/etc/systemd/system/moory-test-broker.service",
                      "/etc/systemd/system/moory-tests.slice",
+                     "/etc/systemd/system/moory-update-recovery.service",
+                     "/etc/systemd/system/moory-update-recovery-health.service",
                      "/etc/moory/test-execution.json",
                      "/etc/moory/test-resources.json"):
             self.assertIn(path, UPDATE)
@@ -110,7 +112,10 @@ class CompleteRollbackTests(unittest.TestCase):
         rollback = UPDATE[UPDATE.index("rollback() {"):]
         self.assertIn("reset_source_if_downloaded", rollback)
         self.assertIn("prove_restored_healthy", rollback)
-        self.assertIn("healthcheck.sh --local", UPDATE)
+        self.assertIn('"$HEALTHCHECK" --local', UPDATE)
+        self.assertIn(
+            "HEALTHCHECK=${MOORY_HEALTHCHECK:-"
+            "/usr/local/lib/moory/healthcheck.sh}", UPDATE)
         self.assertIn("Previous version restored and healthy", UPDATE)
         self.assertIn("not proven healthy", UPDATE)
 

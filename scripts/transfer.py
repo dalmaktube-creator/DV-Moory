@@ -2639,6 +2639,8 @@ def receive(layout: Layout, server: str, token: str, *,
 # and the final delta bundle is built after the freeze so no write can
 # slip between the staged bundle and cutover.
 FENCE_UNITS = ["moory.service", "moory-fetch.timer", "moory-fetch.service",
+               "moory-update-recovery.service",
+               "moory-update-recovery-health.service",
                "moory-lab-mcp.service", "moory-lab-gateway.service"]
 ROLLBACK_KEEP_DAYS = 7
 

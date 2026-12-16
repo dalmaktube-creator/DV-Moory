@@ -64,6 +64,7 @@ main() {
   local UNITS=(
     moory.service moory-fetch.timer moory-fetch.service
     moory-test-broker.service moory-tests.slice
+    moory-update-recovery.service moory-update-recovery-health.service
     moory-lab-mcp.service moory-lab-gateway.service
     moory-transfer-cert.timer moory-transfer-cert.service
   )

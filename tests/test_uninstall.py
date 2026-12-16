@@ -69,6 +69,8 @@ def build_server(base: Path) -> Path:
     }
     for unit in ("moory.service", "moory-fetch.service", "moory-fetch.timer",
                  "moory-test-broker.service", "moory-tests.slice",
+                 "moory-update-recovery.service",
+                 "moory-update-recovery-health.service",
                  "moory-lab-gateway.service", "moory-transfer-cert.service",
                  "moory-transfer-cert.timer"):
         files[f"etc/systemd/system/{unit}"] = "[Unit]\n"
@@ -143,6 +145,8 @@ class FullUninstallTest(unittest.TestCase):
                     "etc/systemd/system/moory-fetch.timer",
                     "etc/systemd/system/moory-test-broker.service",
                     "etc/systemd/system/moory-tests.slice",
+                    "etc/systemd/system/moory-update-recovery.service",
+                    "etc/systemd/system/moory-update-recovery-health.service",
                     "etc/systemd/system/moory-tests.slice.d",
                     "etc/systemd/system/moory-lab-mcp.service",
                     "etc/systemd/system/moory-lab-gateway.service",

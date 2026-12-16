@@ -1,0 +1,15 @@
+[Unit]
+Description=Moory interrupted-update recovery (restore previous version before start)
+# Pulled in by moory.service (Wants=) on every start, never
+# enabled on its own. The journal condition makes it a no-op on
+# a healthy install: it only runs when an update was interrupted
+# (for example by a power loss) and left its journal behind.
+After=local-fs.target
+Before=moory.service moory-test-broker.service
+ConditionPathExists=/var/lib/moory/update-journal/journal
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/moory/update.sh --recover-at-boot
+TimeoutStartSec=300
+UMask=0077
