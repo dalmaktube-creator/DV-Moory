@@ -2,6 +2,13 @@
 
 ## 2.2.0 — 2026-12-16
 
+- **CI perf bench and coverage report.** The test job now runs a
+  stdlib-only performance-regression bench over the hot paths
+  (masking, search parsing, symbol indexing, repo_map rendering,
+  admission park/resume) with budgets calibrated from measured CI
+  baselines at several-x margin, plus an in-process line-coverage
+  report for `src/moory` via `sys.monitoring` (summary in the log
+  and job summary). No new dependency; platform jobs unchanged.
 - **Interrupted updates recover at boot.** The fsynced update
   journal is now acted on automatically when Moory starts, not
   only on the next update run: `moory.service` pulls in two
