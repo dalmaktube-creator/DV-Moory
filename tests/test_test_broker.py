@@ -709,14 +709,15 @@ class InstallerTests(unittest.TestCase):
             self.assertIn('"enabled": false', text)
             self.assertNotIn("systemctl enable moory-test-broker", text)
             self.assertNotIn("systemctl enable --now moory-test-broker", text)
-        self.assertIn('cp -a "$ROOT/app" "$BACKUP/app"', update)
+        self.assertIn('"$ROOT/app"', update)
+        self.assertIn('cp -a "$path" "$BACKUP/$index"', update)
         # Traversal-only install root so the sandbox DynamicUser
         # can execute the real $ROOT/venv/bin/python.
         self.assertIn('install -d -o moory -g moory -m 711 "$ROOT"',
                       install)
         self.assertIn('install -d -o moory -g moory -m 711 "$ROOT"',
                       update)
-        self.assertIn('rm -f "$ROOT"/app/*.py', update)
+        self.assertIn('rm -rf "$path"', update)
         unit = (ROOT / "systemd/moory-test-broker.service").read_text()
         self.assertIn("User=root", unit)
         self.assertIn("RestrictAddressFamilies=AF_UNIX", unit)

@@ -230,6 +230,23 @@ if [[ -n $REF ]]; then
     || die "Invalid --ref value"
 fi
 
+
+# One install/update at a time: concurrent maintenance can swap the
+# venv, app and units under each other. The lock is held on fd 9 for
+# the whole process; child installers inherit the marker (and fd), so
+# bootstrap -> installer and update -> lab update do not deadlock.
+acquire_maintenance_lock() {
+  [[ ${MOORY_MAINTENANCE_LOCK_HELD:-} == 1 ]] && return 0
+  command -v flock >/dev/null 2>&1 || {
+    echo "flock is required; no changes made" >&2; exit 1; }
+  exec 9>"${MOORY_MAINTENANCE_LOCK:-/run/lock/moory-maintenance.lock}"
+  flock -n 9 || {
+    echo "Another Moory install or update is already running." >&2
+    exit 1; }
+  export MOORY_MAINTENANCE_LOCK_HELD=1
+}
+acquire_maintenance_lock
+
 export DEBIAN_FRONTEND=noninteractive
 mq_init_log install
 download_packages() {

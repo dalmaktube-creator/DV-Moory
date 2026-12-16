@@ -2,6 +2,18 @@
 
 ## 2.2.0 — unreleased
 
+- **Package 3: install/update hardening.** One maintenance lock
+  serializes bootstrap, install, update and lab update (children of
+  the holder do not deadlock). Update rollback now covers every
+  managed path including fetch units, operator/policy files and the
+  venv stamp, restores recorded absence, puts a clean source checkout
+  back to the previous commit, and proves the restored runtime
+  healthy. Fresh installs preflight source, disk, memory, systemd
+  and ports before apt, and the manifest is recorded only after the
+  installed health check passes. `requirements.lock` is now the full
+  transitive closure with hashes (40 pinned requirements), installed
+  with `--require-hashes` and `pip check`; pip itself no longer
+  floats via an unpinned self-upgrade.
 - **Every test runs in CI.** `scripts/test.sh` auto-discovers all test
   files; a hand-maintained list had silently orphaned 8 files (95
   tests: update, healthcheck, lab-queue and transfer gates). The
