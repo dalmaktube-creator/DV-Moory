@@ -27,7 +27,10 @@ class MaintenanceLockTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn("acquire_maintenance_lock", text)
                 self.assertIn("flock -n 9", text)
-                self.assertIn("/run/lock/moory-maintenance.lock", text)
+                self.assertIn("/var/lib/moory/maintenance.lock", text)
+                # /run/lock is not reliably root-writable (sticky,
+                # host-owned in containers); option 5 died there.
+                self.assertNotIn("/run/lock/", text)
                 self.assertIn("MOORY_MAINTENANCE_LOCK_HELD", text)
                 self.assertIn(
                     "Another Moory install or update is already running",

@@ -12,7 +12,8 @@ systemctl is-active --quiet caddy || { echo 'Caddy is not active; no changes mad
 # A service with a different configuration path must not be modified.
 systemctl show caddy -p ExecStart --value | grep -q -- '--config /etc/caddy/Caddyfile' || { echo 'Unknown Caddy configuration path; no changes made' >&2; exit 1; }
 command -v flock >/dev/null || { echo 'flock is required; no changes made' >&2; exit 1; }
-exec 9>/run/lock/moory-lab-caddy.lock; flock -n 9 || { echo 'Another lab Caddy operation is running' >&2; exit 1; }
+install -d -o root -g root -m 700 /var/lib/moory
+exec 9>/var/lib/moory/lab-caddy.lock; flock -n 9 || { echo 'Another lab Caddy operation is running' >&2; exit 1; }
 # Refuse any existing exact or wildcard host match, including imported files.
 python3 - "$CFG" "$DOMAIN" <<'PY'
 import fnmatch,json,subprocess,sys

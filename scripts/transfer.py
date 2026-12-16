@@ -2871,7 +2871,7 @@ def maybe_complete_certificate(layout: Layout, *, new_ip: str = "",
     runner = runner or (lambda cmd: run(cmd, check=False,
                                         timeout=300).returncode)
     # One completer at a time (timer vs attended wait vs finish).
-    lock_path = layout.p("run/lock/moory-transfer-cert.lock")
+    lock_path = layout.p("var/lib/moory/transfer-cert.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fh = open(lock_path, "w")
     try:
