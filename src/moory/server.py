@@ -3830,6 +3830,169 @@ def _symbol_cache_put(key: tuple[str, str], record: dict[str, Any]) -> None:
             + len(evicted["imports"]) + len(evicted.get("literals", [])))
 
 
+# Persistent per-file symbol cache: a cold process (every restart /
+# update) used to re-parse the whole tree -- measured repo_map cold
+# 17.67s wall / ~14.5s server vs 3.25s warm on dv-moory.  Parse
+# records are path-independent and keyed by blob SHA, so they cache
+# safely on disk exactly like the affected-tests light records.
+# Isolated per project (no cross-project leakage), byte-capped, and
+# a corrupt entry is deleted and rebuilt, never trusted.
+SYMBOL_DISK_CACHE_VERSION = 1
+SYMBOL_DISK_CACHE_MAX_BYTES = 32 * 1024 * 1024
+SYMBOL_DISK_CACHE_MAX_RECORD_BYTES = 4 * 1024 * 1024
+
+
+def _symbol_disk_dir(project: str) -> Path | None:
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", project or ""):
+        return None
+    return ROOT / "state/symbol-cache" / project
+
+
+def _symbol_record_clean(raw: Any) -> dict[str, Any] | None:
+    """Validate a cached parse record's shape before trusting it."""
+    if not isinstance(raw, dict):
+        return None
+    clean: dict[str, Any] = {}
+    for key, cap in (("defs", 20_000), ("imports", 20_000),
+                     ("refs", SYMBOL_MAX_REFS_PER_FILE),
+                     ("literals", 20_000)):
+        value = raw.get(key)
+        if not isinstance(value, list) or len(value) > cap or \
+                not all(isinstance(item, dict) for item in value):
+            return None
+        clean[key] = value
+    if not all(isinstance(d.get("name"), str)
+               and isinstance(d.get("qualified_name"), str)
+               and isinstance(d.get("kind"), str) for d in clean["defs"]):
+        return None
+    if not all(isinstance(r.get("name"), str) for r in clean["refs"]):
+        return None
+    if not all(isinstance(i.get("imported"), str)
+               for i in clean["imports"]):
+        return None
+    scopes = raw.get("scopes")
+    if not isinstance(scopes, dict) or len(scopes) > 20_000 or \
+            not all(isinstance(k, str) and isinstance(v, dict)
+                    for k, v in scopes.items()):
+        return None
+    clean["scopes"] = scopes
+    error = raw.get("error")
+    if error is not None and not isinstance(error, dict):
+        return None
+    clean["error"] = error
+    clean["truncated"] = bool(raw.get("truncated"))
+    package = raw.get("package")
+    if package is not None:
+        if not isinstance(package, str) or len(package) > 300:
+            return None
+        clean["package"] = package
+    return clean
+
+
+def _symbol_disk_path(project: str, content_key: str,
+                      language: str) -> Path | None:
+    directory = _symbol_disk_dir(project)
+    if directory is None \
+            or not re.fullmatch(r"[0-9a-f]{40,64}", content_key or "") \
+            or language not in SYMBOL_LANGUAGES.values():
+        return None
+    return directory / (f"v{SYMBOL_DISK_CACHE_VERSION}-"
+                        f"{content_key}-{language}.json")
+
+
+def _symbol_disk_get(project: str, content_key: str,
+                     language: str) -> dict[str, Any] | None:
+    path = _symbol_disk_path(project, content_key, language)
+    if path is None:
+        return None
+    try:
+        if path.is_symlink() \
+                or path.stat().st_size > SYMBOL_DISK_CACHE_MAX_RECORD_BYTES:
+            raise ValueError("oversized cache entry")
+        envelope = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(envelope, dict) \
+                or envelope.get("v") != SYMBOL_DISK_CACHE_VERSION \
+                or envelope.get("key") != content_key \
+                or envelope.get("language") != language:
+            raise ValueError("cache envelope mismatch")
+        record = _symbol_record_clean(envelope.get("record"))
+        if record is None:
+            raise ValueError("cache record shape invalid")
+        return record
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        # Corrupt cache is rebuilt, never trusted and never fatal.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def _symbol_disk_put(project: str, content_key: str, language: str,
+                     record: dict[str, Any]) -> None:
+    """Best-effort atomic write; a cache failure never fails indexing."""
+    path = _symbol_disk_path(project, content_key, language)
+    if path is None:
+        return
+    try:
+        payload = json.dumps(
+            {"v": SYMBOL_DISK_CACHE_VERSION, "key": content_key,
+             "language": language, "record": record},
+            ensure_ascii=False)
+        if len(payload.encode("utf-8")) \
+                > SYMBOL_DISK_CACHE_MAX_RECORD_BYTES:
+            return
+        directory = path.parent
+        if directory.is_symlink() or directory.parent.is_symlink():
+            return
+        directory.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(directory), prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _symbol_disk_prune(project: str) -> None:
+    """Byte cap per project: oldest entries go first."""
+    directory = _symbol_disk_dir(project)
+    if directory is None:
+        return
+    try:
+        entries = []
+        total = 0
+        for entry in directory.iterdir():
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.name.startswith(".tmp-"):
+                if time.time() - entry.stat().st_mtime > 3600:
+                    entry.unlink(missing_ok=True)
+                continue
+            if not entry.name.endswith(".json"):
+                continue
+            size = entry.stat().st_size
+            entries.append((entry.stat().st_mtime, size, entry))
+            total += size
+        entries.sort(key=lambda item: item[0])
+        for _, size, entry in entries:
+            if total <= SYMBOL_DISK_CACHE_MAX_BYTES:
+                break
+            entry.unlink(missing_ok=True)
+            total -= size
+    except OSError:
+        pass
+
+
 def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> dict[str, Any]:
     """{index, meta} or {error,...}. Working-tree builds re-check the
     inventory fingerprint once, so a concurrent edit cannot silently mix
@@ -3879,7 +4042,8 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
                 "skipped": inventory["skipped"]}
         if cached is not None:
             return {"index": cached, "meta": {**meta, "cache": {"index_hit": True,
-                    "file_hits": len(entries), "file_misses": 0}}}
+                    "file_hits": len(entries), "file_misses": 0,
+                    "disk_hits": 0}}}
         total_bytes = sum(e["size"] or 0 for e in entries)
         if resolved_ref and total_bytes > SYMBOL_MAX_TOTAL_BYTES:
             return {"error": "Source tree too large to index", "error_code": "index_too_large",
@@ -3898,6 +4062,31 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
                 if key in _SYMBOL_FILE_CACHE:
                     _SYMBOL_FILE_CACHE.move_to_end(key)
                     hit_records[entry["path"]] = _SYMBOL_FILE_CACHE[key]
+        # Persistent cache: a cold process loads parse records by
+        # blob SHA instead of re-parsing the whole tree.
+        disk_hits = 0
+        if misses:
+            still_missing = []
+            for entry in misses:
+                if time.monotonic() > deadline:
+                    return {"error": "Symbol indexing exceeded its deadline; retry",
+                            "error_code": "symbol_timeout", "retryable": True}
+                record = _symbol_disk_get(
+                    project, entry["content_key"], entry["language"])
+                if record is None:
+                    still_missing.append(entry)
+                else:
+                    disk_hits += 1
+                    hit_records[entry["path"]] = record
+            misses = still_missing
+            hits += disk_hits
+            if disk_hits:
+                with SYMBOL_CACHE_LOCK:
+                    for entry in entries:
+                        if entry["path"] in hit_records:
+                            _symbol_cache_put(
+                                (entry["content_key"], entry["language"]),
+                                hit_records[entry["path"]])
         try:
             blob_bytes: dict[str, bytes] = {}
             if resolved_ref and misses:
@@ -3927,6 +4116,11 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
                 _symbol_cache_put((entry["content_key"], entry["language"]), parsed[entry["path"]])
             for entry in entries:
                 entry["record"] = parsed.get(entry["path"]) or hit_records[entry["path"]]
+        for entry in misses:
+            _symbol_disk_put(project, entry["content_key"],
+                             entry["language"], parsed[entry["path"]])
+        if misses:
+            _symbol_disk_prune(project)
         # Assemble outside the shared cache lock: it is pure CPU over
         # this build's entries and previously blocked affected_tests
         # and every other symbol caller for its whole duration.
@@ -3937,7 +4131,8 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
                 _SYMBOL_INDEX_CACHE.popitem(last=False)
         if resolved_ref:
             return {"index": index, "meta": {**meta, "cache": {"index_hit": False,
-                    "file_hits": hits, "file_misses": len(misses)}}}
+                    "file_hits": hits, "file_misses": len(misses),
+                    "disk_hits": disk_hits}}}
         # Working tree: confirm nothing changed while we read it.
         check = _symbol_inventory(project, "")
         if "error" not in check:
@@ -3953,7 +4148,8 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
                 f"{e['path']}\t{e['mode']}\t{e['content_key']}" for e in check_entries).encode()).hexdigest()
             if check_fingerprint == fingerprint:
                 return {"index": index, "meta": {**meta, "cache": {"index_hit": False,
-                        "file_hits": hits, "file_misses": len(misses)}}}
+                        "file_hits": hits, "file_misses": len(misses),
+                        "disk_hits": disk_hits}}}
         with SYMBOL_CACHE_LOCK:
             _SYMBOL_INDEX_CACHE.pop(cache_key, None)
     return {"error": "Working tree changed during indexing; retry",
