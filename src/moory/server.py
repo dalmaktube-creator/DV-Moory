@@ -419,7 +419,7 @@ _SPLIT_SECRET_RE = re.compile(
     r"(?:[A-Za-z0-9_-]{4,}|" + _SPLIT_SEP + r"[A-Za-z0-9_-]{4,}){1,6}"
 )
 _PASSPHRASE_RE = re.compile(
-    r"(?im)(?:^[ \t]{0,16}(?:export[ \t]+)?|[?&])"
+    r"(?im)(?:^[ \t]{0,16}(?:export[ \t]+)?|[ \t]|[?&])"
     r"[\"']?(?:password|passwd|passphrase|api_key|access_token"
     r"|client_secret|moory_token|github_token)[\"']?[ \t]*[:=][ \t]*"
     r"([A-Za-z0-9!@#$%^&*._+\-]{2,}"
