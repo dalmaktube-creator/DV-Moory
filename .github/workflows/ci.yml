@@ -19,6 +19,14 @@ jobs:
       - run: python -m pip install --require-hashes -r requirements.lock
       - run: python -m pip check
       - run: ./scripts/test.sh
+      # Perf regression bench + coverage report, test job only:
+      # platform jobs below stay the plain full-suite gate on each
+      # supported OS, so these add seconds, not matrix minutes.
+      # Stdlib only (sys.monitoring), no new pinned dependency.
+      - name: Performance regression bench
+        run: python3 scripts/perf_bench.py --check
+      - name: Coverage report
+        run: python3 scripts/coverage_report.py
 
   platform:
     name: platform (${{ matrix.image }})
