@@ -93,6 +93,8 @@ class CompleteRollbackTests(unittest.TestCase):
                      "/etc/systemd/system/moory-fetch.timer",
                      "/etc/systemd/system/moory-test-broker.service",
                      "/etc/systemd/system/moory-tests.slice",
+                     "/etc/systemd/system/moory-update-recovery.service",
+                     "/etc/systemd/system/moory-update-recovery-health.service",
                      "/etc/moory/test-execution.json",
                      "/etc/moory/test-resources.json"):
             self.assertIn(path, UPDATE)

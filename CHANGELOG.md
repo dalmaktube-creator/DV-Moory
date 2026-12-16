@@ -2,6 +2,21 @@
 
 ## 2.2.0 — 2026-12-16
 
+- **Interrupted updates recover at boot.** The fsynced update
+  journal is now acted on automatically when Moory starts, not
+  only on the next update run: `moory.service` pulls in two
+  journal-gated oneshot units that restore the previous version
+  before Moory starts (so a mixed half-updated runtime never
+  serves after a power loss) and prove the restored service
+  healthy afterwards, dropping the journal and backup only once
+  that proof passes. With no journal both units are skipped and
+  a healthy service is never touched; a committed journal is
+  only cleaned up; a failed restore or health proof fails the
+  unit loudly and keeps journal and backup for the next boot or
+  update. Recovery holds the maintenance lock and leaves the
+  journal to a running install/update, and install, update
+  (including rollback), uninstall and transfer all manage the
+  new units. No server was updated.
 - **Refresh-token grace hardened without disconnects.** Rotation is
   now one atomic store mutation (concurrent refreshes cannot fork a
   family), the 30-second grace recovery only works for the same

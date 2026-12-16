@@ -1,0 +1,15 @@
+[Unit]
+Description=Moory interrupted-update recovery health proof
+# Second half of boot recovery, pulled in by moory.service
+# (Wants=) and ordered after it: once systemd has started Moory
+# on the restored previous version, prove it healthy and only
+# then drop the interrupted-update journal and backup. Failure
+# fails this unit loudly and keeps both for the next retry.
+After=moory.service moory-update-recovery.service
+ConditionPathExists=/var/lib/moory/update-journal/journal
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/moory/update.sh --recover-health
+TimeoutStartSec=180
+UMask=0077

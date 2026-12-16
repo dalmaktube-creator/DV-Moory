@@ -2,6 +2,14 @@
 Description=Moory GitHub MCP Server
 After=network-online.target
 Wants=network-online.target
+# Interrupted-update recovery: if an update died mid-flight
+# (power loss), restore the previous version before this service
+# starts and prove it healthy afterwards. Both units are gated
+# on the update journal existing, so a healthy install starts
+# untouched; Wants= (not Requires=) keeps a missing or masked
+# recovery unit from ever blocking the service itself.
+Wants=moory-update-recovery.service moory-update-recovery-health.service
+After=moory-update-recovery.service
 
 [Service]
 Type=simple

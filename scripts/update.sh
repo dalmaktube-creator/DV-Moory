@@ -9,7 +9,29 @@ source "$INSTALL_CONFIG"
 set +a
 ROOT=${MOORY_ROOT:-/srv/moory}
 [[ $ROOT =~ ^/srv/[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ && ! -L $ROOT ]] || { echo "Unsafe Moory root" >&2; exit 1; }
-[[ -d $SOURCE/.git ]] || { echo "Moory source checkout was not found at /opt/moory" >&2; exit 1; }
+# Boot recovery modes, run by the moory-update-recovery units that
+# moory.service pulls in (Wants=) on every start: --recover-at-boot
+# restores the previous version before moory starts, and
+# --recover-health proves the restored service healthy afterwards.
+# Both are gated on the interrupted-update journal (the units carry
+# ConditionPathExists, re-checked here), so a healthy install with
+# no journal is never touched. Recovery does not need the source
+# checkout: the journal backup is the previous version.
+RECOVERY_MODE=""
+case "${1:-}" in
+  --recover-at-boot) RECOVERY_MODE=boot ;;
+  --recover-health) RECOVERY_MODE=health ;;
+  "") ;;
+  *) echo "Unknown argument: $1" >&2; exit 2 ;;
+esac
+if [[ -n $RECOVERY_MODE ]]; then
+  EARLY_JOURNAL=${MOORY_UPDATE_JOURNAL:-/var/lib/moory/update-journal/journal}
+  # No journal: nothing was interrupted; exit before taking the
+  # maintenance lock or creating anything.
+  [[ -e $EARLY_JOURNAL || -L $EARLY_JOURNAL ]] || exit 0
+else
+  [[ -d $SOURCE/.git ]] || { echo "Moory source checkout was not found at /opt/moory" >&2; exit 1; }
+fi
 
 # One install/update at a time: concurrent maintenance can swap the
 # venv, app and units under each other. The lock is held on fd 9 for
@@ -36,6 +58,14 @@ acquire_maintenance_lock() {
   fi
   exec 9>"$lock"
   flock -n 9 || {
+    if [[ -n ${RECOVERY_MODE:-} ]]; then
+      # An install/update is running and owns the journal; the
+      # recovery units are also pulled in by the moory restart an
+      # update performs mid-flight. Leave recovery to the lock
+      # holder instead of failing or interfering.
+      echo "Moory maintenance is already running; leaving update recovery to it."
+      exit 0
+    fi
     echo "Another Moory install or update is already running." >&2
     exit 1; }
   export MOORY_MAINTENANCE_LOCK_HELD=1
@@ -63,7 +93,7 @@ INSTALL_TOTAL=8
 SPINNER_FRAMES='|/-\'
 SPINNER_INDEX=0
 
-if [[ -r $UPDATE_LOG_HELPER ]]; then
+if [[ -z $RECOVERY_MODE && -r $UPDATE_LOG_HELPER ]]; then
   UPDATE_LOG_DIR="$ROOT/logs/update"
   # $ROOT/logs itself must stay owned by moory: the service writes
   # logs/audit.jsonl there and the health check verifies that. Only
@@ -75,6 +105,11 @@ if [[ -r $UPDATE_LOG_HELPER ]]; then
   exec 3>&1 4>&2
   exec > >(python3 "$UPDATE_LOG_HELPER" cap-write "$UPDATE_LOG") 2>&1
   UPDATE_LOG_PID=$!
+elif [[ -n $RECOVERY_MODE ]]; then
+  # Recovery output goes to the systemd journal only: no update
+  # log, no bars. fd 3 (the terminal copy of say()) is discarded
+  # so each line is printed exactly once.
+  exec 3>/dev/null 4>&2
 else
   exec 3>&1 4>&2
 fi
@@ -440,7 +475,7 @@ PYEOF
 # The auth identity/OAuth stores live in state/ and the unit grants it
 # writable; create it before anything can restart the service, so an
 # upgrade from a pre-auth install cannot die on a missing directory.
-install -d -o moory -g moory -m 750 "$ROOT/state"
+[[ -n $RECOVERY_MODE ]] || install -d -o moory -g moory -m 750 "$ROOT/state"
 NEXT_VENV=""
 PREVIOUS_VENV="$ROOT/.venv-previous"
 VENV_SWAPPED=0
@@ -464,6 +499,8 @@ MANAGED_PATHS=(
   /etc/systemd/system/moory-fetch.timer
   /etc/systemd/system/moory-test-broker.service
   /etc/systemd/system/moory-tests.slice
+  /etc/systemd/system/moory-update-recovery.service
+  /etc/systemd/system/moory-update-recovery-health.service
   /etc/moory/test-execution.json
   /etc/moory/test-resources.json
 )
@@ -472,8 +509,11 @@ MANAGED_PATHS=(
 # the next update used to back up the mixed half-new state as if it
 # were the previous version (and orphan the old backup in /root).
 # A tiny fsynced journal beside the maintenance lock records the
-# backup location and phase before the first mutation; the next
-# update run recovers from it before taking any new backup.
+# backup location and phase before the first mutation. Recovery
+# runs automatically at boot (the moory-update-recovery units
+# moory.service pulls in, gated on this journal existing), and
+# the next update run still recovers from it before taking any
+# new backup if boot recovery could not finish.
 UPDATE_JOURNAL=${MOORY_UPDATE_JOURNAL:-/var/lib/moory/update-journal/journal}
 write_journal() {
   local phase=$1 journal_dir=${UPDATE_JOURNAL%/*} tmp
@@ -517,17 +557,16 @@ restore_managed_paths() {
   done
   (( ok == 1 ))
 }
-prove_restored_healthy() {
-  local deadline=$((SECONDS + 60))
-  systemctl daemon-reload || return 1
-  if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
-    systemctl restart moory-test-broker || return 1
-  fi
-  systemctl restart moory || return 1
-  # Prove the restored runtime, not just that files were copied back.
+HEALTHCHECK=${MOORY_HEALTHCHECK:-/usr/local/lib/moory/healthcheck.sh}
+poll_restored_healthy() {
+  # Prove the restored runtime, not just that files were copied
+  # back. Polls the local health gate; a failed unit has no
+  # restart pending, so fail fast instead of waiting it out.
+  local timeout=${MOORY_RECOVERY_HEALTH_TIMEOUT_SECONDS:-60}
+  [[ $timeout =~ ^[0-9]+$ ]] || timeout=60
+  local deadline=$((SECONDS + timeout))
   while (( SECONDS < deadline )); do
-    if [[ -x /usr/local/lib/moory/healthcheck.sh ]] \
-        && /usr/local/lib/moory/healthcheck.sh --local >/dev/null 2>&1; then
+    if [[ -x $HEALTHCHECK ]] && "$HEALTHCHECK" --local >/dev/null 2>&1; then
       return 0
     fi
     if systemctl is-failed --quiet moory 2>/dev/null; then
@@ -536,6 +575,14 @@ prove_restored_healthy() {
     sleep 1
   done
   return 1
+}
+prove_restored_healthy() {
+  systemctl daemon-reload || return 1
+  if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
+    systemctl restart moory-test-broker || return 1
+  fi
+  systemctl restart moory || return 1
+  poll_restored_healthy
 }
 reset_source_if_downloaded() {
   # Put the source checkout back too, but only when it is exactly the
@@ -547,51 +594,142 @@ reset_source_if_downloaded() {
     git -C "$SOURCE" reset --hard "$old_head" >/dev/null
   fi
 }
-recover_interrupted_update() {
-  [[ -f $UPDATE_JOURNAL && ! -L $UPDATE_JOURNAL ]] || return 0
-  local phase="" backup="" journal_root="" old_head="" new_head=""
-  local key value
-  while IFS='=' read -r key value; do
-    case "$key" in
-      phase) phase=$value ;;
-      backup) backup=$value ;;
-      root) journal_root=$value ;;
-      old_head) old_head=$value ;;
-      new_head) new_head=$value ;;
-    esac
-  done < "$UPDATE_JOURNAL"
+JOURNAL_PHASE="" JOURNAL_BACKUP="" JOURNAL_OLD_HEAD="" JOURNAL_NEW_HEAD=""
+read_journal() {
+  # Returns 0 with JOURNAL_* set, 1 when no journal exists (no
+  # update was interrupted), 2 when a journal exists but cannot
+  # be trusted (symlink, unknown phase, wrong root, missing or
+  # symlinked backup): recovery must report that, never guess.
+  JOURNAL_PHASE="" JOURNAL_BACKUP="" JOURNAL_OLD_HEAD="" JOURNAL_NEW_HEAD=""
+  [[ -e $UPDATE_JOURNAL || -L $UPDATE_JOURNAL ]] || return 1
+  local journal_root="" key value
+  if [[ -f $UPDATE_JOURNAL && ! -L $UPDATE_JOURNAL ]]; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        phase) JOURNAL_PHASE=$value ;;
+        backup) JOURNAL_BACKUP=$value ;;
+        root) journal_root=$value ;;
+        old_head) JOURNAL_OLD_HEAD=$value ;;
+        new_head) JOURNAL_NEW_HEAD=$value ;;
+      esac
+    done < "$UPDATE_JOURNAL"
+  fi
+  case "$JOURNAL_PHASE" in
+    prepared|downloaded|venv-swapping|committed) ;;
+    *) return 2 ;;
+  esac
   if [[ $journal_root != "$ROOT" \
-      || ! $backup =~ ^/root/moory-update-backup\.[A-Za-z0-9]+$ \
-      || ! -d $backup || -L $backup ]]; then
-    echo "Interrupted-update journal is invalid ($UPDATE_JOURNAL); refusing to back up a possibly mixed state. Inspect it and $backup, then remove the journal to proceed." >&2
-    exit 1
+      || ! $JOURNAL_BACKUP =~ ^/root/moory-update-backup\.[A-Za-z0-9]+$ \
+      || ! -d $JOURNAL_BACKUP || -L $JOURNAL_BACKUP ]]; then
+    return 2
   fi
-  if [[ $phase == committed ]]; then
-    # The new version already proved healthy; only cleanup was lost.
-    rm -rf "$backup" "$UPDATE_JOURNAL"
-    return 0
-  fi
-  say "Recovering from an interrupted update; restoring the previous version first..."
-  local ok=1
-  restore_managed_paths "$backup" || ok=0
+  return 0
+}
+invalid_journal_message() {
+  echo "Interrupted-update journal is invalid ($UPDATE_JOURNAL); not touching the installed files. Inspect it and $JOURNAL_BACKUP, then remove the journal to proceed." >&2
+}
+restore_previous_version() {
+  local ok=1 orphan
+  restore_managed_paths "$JOURNAL_BACKUP" || ok=0
   if [[ -d $PREVIOUS_VENV ]]; then
     rm -rf "$ROOT/venv" || ok=0
     mv "$PREVIOUS_VENV" "$ROOT/venv" || ok=0
   elif [[ ! -d $ROOT/venv ]]; then
     ok=0
   fi
-  local orphan
   for orphan in "$ROOT"/.venv-next.*; do
     [[ -e $orphan && ! -L $orphan ]] && rm -rf "$orphan"
   done
-  reset_source_if_downloaded "$old_head" "$new_head" || ok=0
-  if (( ok == 1 )) && prove_restored_healthy; then
-    rm -rf "$backup" "$UPDATE_JOURNAL"
+  reset_source_if_downloaded "$JOURNAL_OLD_HEAD" "$JOURNAL_NEW_HEAD" || ok=0
+  (( ok == 1 ))
+}
+recover_interrupted_update() {
+  # Update-run recovery: restore, restart, prove healthy, and
+  # only then drop the journal and backup.
+  local rc=0
+  read_journal || rc=$?
+  (( rc == 1 )) && return 0
+  if (( rc != 0 )); then
+    invalid_journal_message
+    exit 1
+  fi
+  if [[ $JOURNAL_PHASE == committed ]]; then
+    # The new version already proved healthy; only cleanup was lost.
+    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    return 0
+  fi
+  say "Recovering from an interrupted update; restoring the previous version first..."
+  if restore_previous_version && prove_restored_healthy; then
+    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
     say "Previous version restored and healthy; continuing with the update."
     return 0
   fi
-  echo "Recovery from the interrupted update could not prove the previous version healthy. Journal and backup kept ($UPDATE_JOURNAL, $backup); fix the service, then run the update again to retry recovery." >&2
+  echo "Recovery from the interrupted update could not prove the previous version healthy. Journal and backup kept ($UPDATE_JOURNAL, $JOURNAL_BACKUP); fix the service, then run the update again to retry recovery." >&2
   exit 1
+}
+recover_at_boot() {
+  # Boot recovery, first half (moory-update-recovery.service,
+  # ordered Before=moory.service): restore the previous version
+  # before Moory starts, so the mixed half-updated runtime never
+  # serves. Moory is deliberately not restarted here -- its start
+  # job is queued behind this unit, so a blocking restart would
+  # deadlock; it starts on the restored version right after, and
+  # recover_health proves it before the journal is dropped. The
+  # journal and backup stay until that proof, so a second power
+  # loss in between simply restores again (idempotent).
+  local rc=0
+  read_journal || rc=$?
+  (( rc == 1 )) && return 0
+  if (( rc != 0 )); then
+    invalid_journal_message
+    echo "Boot recovery did not run; inspect: journalctl -u moory-update-recovery -u moory --no-pager" >&2
+    return 1
+  fi
+  if [[ $JOURNAL_PHASE == committed ]]; then
+    # The new version already proved healthy; only cleanup was
+    # lost. Never disturb the healthy service for that.
+    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    say "Interrupted update had already committed; cleaned up its journal and backup."
+    return 0
+  fi
+  say "Recovering from an interrupted update before Moory starts; restoring the previous version..."
+  if ! restore_previous_version; then
+    echo "Boot recovery could not restore the previous version. Journal and backup kept ($UPDATE_JOURNAL, $JOURNAL_BACKUP); inspect: journalctl -u moory-update-recovery -u moory --no-pager" >&2
+    return 1
+  fi
+  # The restored unit files must be what systemd loads next.
+  if ! systemctl daemon-reload; then
+    echo "Boot recovery restored the previous version but daemon-reload failed. Journal and backup kept ($UPDATE_JOURNAL, $JOURNAL_BACKUP); inspect: journalctl -u moory-update-recovery -u moory --no-pager" >&2
+    return 1
+  fi
+  say "Previous version restored; Moory will start on it and its health will be proven next."
+  return 0
+}
+recover_health() {
+  # Boot recovery, second half (moory-update-recovery-health.
+  # service, ordered After=moory.service): systemd has started
+  # Moory on the restored version; prove it healthy and only
+  # then drop the journal and backup. Failure keeps both, fails
+  # this unit loudly, and the next boot or update retries.
+  local rc=0
+  read_journal || rc=$?
+  (( rc == 1 )) && return 0
+  if (( rc != 0 )); then
+    invalid_journal_message
+    echo "Boot recovery health proof did not run; inspect: journalctl -u moory-update-recovery-health -u moory --no-pager" >&2
+    return 1
+  fi
+  if [[ $JOURNAL_PHASE == committed ]]; then
+    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    return 0
+  fi
+  if poll_restored_healthy; then
+    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    say "Previous version restored and healthy; interrupted-update journal cleared."
+    return 0
+  fi
+  echo "Boot recovery could not prove the previous version healthy. Journal and backup kept ($UPDATE_JOURNAL, $JOURNAL_BACKUP) so the next boot or update retries; inspect: journalctl -u moory -u moory-update-recovery-health --no-pager" >&2
+  return 1
 }
 cleanup_orphan_backups() {
   # Backups no journal points at (crash during backup, or the old
@@ -609,6 +747,15 @@ cleanup_orphan_backups() {
     fi
   done
 }
+if [[ -n $RECOVERY_MODE ]]; then
+  trap - ERR INT TERM
+  if [[ $RECOVERY_MODE == boot ]]; then
+    recover_at_boot
+  else
+    recover_health
+  fi
+  exit $?
+fi
 recover_interrupted_update
 cleanup_orphan_backups
 # Power loss between the two venv moves leaves $ROOT/venv missing
@@ -628,7 +775,8 @@ for index in "${!MANAGED_PATHS[@]}"; do
   fi
 done
 # Journal before the first mutation (download included): from here
-# on, a power loss is recoverable by the next update run.
+# on, a power loss is recovered automatically at boot, or by the
+# next update run if boot recovery could not finish.
 write_journal prepared \
   || { echo "Could not write the update journal; no changes made." >&2; exit 1; }
 rollback() {
@@ -847,6 +995,11 @@ install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.service" /etc/system
 install -o root -g root -m 644 "$SOURCE/systemd/moory-fetch.timer" /etc/systemd/system/moory-fetch.timer
 install -o root -g root -m 644 "$SOURCE/systemd/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service
 install -o root -g root -m 644 "$SOURCE/systemd/moory-tests.slice" /etc/systemd/system/moory-tests.slice
+# Boot-recovery units are never enabled: moory.service pulls them
+# in with Wants= on every start and their ConditionPathExists on
+# the update journal keeps them no-ops on a healthy install.
+install -o root -g root -m 644 "$SOURCE/systemd/moory-update-recovery.service" /etc/systemd/system/moory-update-recovery.service
+install -o root -g root -m 644 "$SOURCE/systemd/moory-update-recovery-health.service" /etc/systemd/system/moory-update-recovery-health.service
 # Re-apply the operator's test-resource allocation to the slice caps
 # (the allocation file itself is never overwritten here).
 if [[ -f /etc/moory/test-resources.json ]]; then

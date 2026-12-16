@@ -529,7 +529,9 @@ preflight_install() {
       scripts/healthcheck.sh scripts/moory scripts/moory-setup \
       systemd/moory.service systemd/moory-fetch.service \
       systemd/moory-fetch.timer systemd/moory-test-broker.service \
-      systemd/moory-tests.slice; do
+      systemd/moory-tests.slice \
+      systemd/moory-update-recovery.service \
+      systemd/moory-update-recovery-health.service; do
     [[ -f $SOURCE_DIR/$required ]] \
       || die "Install source is incomplete: missing $required"
   done
@@ -705,6 +707,11 @@ install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.service" /etc/sy
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-fetch.timer" /etc/systemd/system/moory-fetch.timer
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service
 install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-tests.slice" /etc/systemd/system/moory-tests.slice
+# Boot-recovery units are never enabled: moory.service pulls them
+# in with Wants= on every start and their ConditionPathExists on
+# the update journal keeps them no-ops on a healthy install.
+install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-update-recovery.service" /etc/systemd/system/moory-update-recovery.service
+install -o root -g root -m 644 "$SOURCE_DIR/systemd/moory-update-recovery-health.service" /etc/systemd/system/moory-update-recovery-health.service
 # Re-apply the operator's test-resource allocation to the slice caps
 # (the allocation file itself is never overwritten here).
 if [[ -f /etc/moory/test-resources.json ]]; then
