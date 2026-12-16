@@ -429,11 +429,8 @@ class AdmissionCacheTests(unittest.TestCase):
             with patch.object(self.m, "_get_symbol_index_inner",
                               fake_inner):
                 release.set()
-                single = asyncio.run(self.m.mcp.call_tool(
-                    "find_symbol",
-                    {"project": "queue-demo", "name": "thing"}))
-                self.assertTrue(self._payload(single)["ok"],
-                                single.content[0].text[:500])
+                single = self.m.find_symbol("queue-demo", "thing")
+                self.assertTrue(single["ok"], single)
                 building.clear(); release.clear()
                 heavy, light, results = asyncio.run(scenario())
         finally:
