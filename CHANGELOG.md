@@ -48,6 +48,12 @@
 - **Secret scanner knows Moory's own tokens.** Per-agent
   (`moory_…`), OAuth access/refresh tokens and JWTs are now caught
   in patches, commits and read masking.
+- **Encoded secrets are caught too.** The scanner now also
+  recognises escaped, concatenated, URL-encoded, base64/hex
+  and space-split token spellings and unquoted multi-word
+  passphrases in patches, commits, read masking and logs,
+  with bounded normalisation so ordinary code is not
+  flagged. No server was updated.
 - **Explicit tool-scope table.** All 138 tools carry an explicit
   read/write/admin/execute scope instead of inheriting one from
   their name; behaviour is unchanged and unknown tools fail closed.

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import base64
+import binascii
+import bisect
 import codecs
 import contextlib
 import contextvars
@@ -373,12 +375,355 @@ EVIDENCE_SECRET_PATTERNS = [
 ]
 
 
+# --- normalized secret scanning (encoded / split forms) ---
+# A "view" is (text, segments); segments map view offsets back to
+# original offsets: (view_start, source_start, view_len, source_len).
+# Identity segments have view_len == source_len; a decoded escape is
+# one view char covering several source chars. Detectors run on each
+# view and spans are mapped back, so masking blocks the exact
+# original bytes and every path (patch/commit/read/log) agrees.
+_SECRET_RE = re.compile(SECRET_PATTERN, re.IGNORECASE)
+_ESCAPE_RE = re.compile(
+    r"\\(?:u\{[0-9a-fA-F]{1,6}\}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}"
+    r"|x[0-9a-fA-F]{2}|[0-7]{3}|[nrtbfv0\\/'\"`_.\- ])"
+    r"|%[0-9a-fA-F]{2}"
+    r"|&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});"
+    r"|&(?:amp|lt|gt|quot|apos|lowbar|sol|colon|equals|semi);"
+    r"|[\u200b\u200c\u200d\ufeff\u00ad]"
+)
+_ESCAPE_NAMED = {"amp": "&", "lt": "<", "gt": ">", "quot": '"',
+                 "apos": "'", "lowbar": "_", "sol": "/", "colon": ":",
+                 "equals": "=", "semi": ";"}
+_ESCAPE_SIMPLE = {"n": "\n", "r": "\r", "t": "\t", "b": "\b",
+                  "f": "\f", "v": "\v", "0": "\0"}
+_CONCAT_SEP_RE = re.compile(
+    r"[\"'`][ \t\r\n]{0,128}\)[ \t]{0,16}(?:\+|\.)[ \t]{0,16}\([ \t\r\n]{0,128}[\"'`]"
+    r"|[\"'`][ \t\r\n]{0,128}(?:\+|\.|\|\||,)?[ \t\r\n]{0,128}[\"'`]"
+    r"|\\[ \t]*\r?\n"
+)
+_SPLIT_SEP = r"(?:[ \t]{1,4}|[ \t]{0,16}\r?\n[ \t]{0,16})"
+_SPLIT_SECRET_RE = re.compile(
+    r"(?i)(?:"
+    r"m" + _SPLIT_SEP + r"?o" + _SPLIT_SEP + r"?o" + _SPLIT_SEP
+    + r"?r" + _SPLIT_SEP + r"?y_(?:oauth_|refresh_)?" + _SPLIT_SEP
+    + r"?[a-z0-9]{8}_"
+    r"|github_pat_|gh[pousr]_|AKIA|AIza|xox[baprs]-"
+    r"|sk_(?:live|test)_|glpat-|pypi-|npm_"
+    r"|authorization[ \t]*:[ \t]*bearer"
+    r"|(?:MOORY_TOKEN|GITHUB_TOKEN)[ \t]*="
+    r")[A-Za-z0-9_.\-]*(?:" + _SPLIT_SEP + r"[A-Za-z0-9_.\-]{4,}){0,8}"
+    r"|(?i:eyJ)(?:[A-Za-z0-9_-]{4,}|" + _SPLIT_SEP
+    + r"[A-Za-z0-9_-]{4,}){1,6}[ \t\r\n]{0,8}\."
+    r"(?:[A-Za-z0-9_-]{4,}|" + _SPLIT_SEP + r"[A-Za-z0-9_-]{4,}){1,6}"
+    r"[ \t\r\n]{0,8}\."
+    r"(?:[A-Za-z0-9_-]{4,}|" + _SPLIT_SEP + r"[A-Za-z0-9_-]{4,}){1,6}"
+)
+_PASSPHRASE_RE = re.compile(
+    r"(?im)(?:^[ \t]{0,16}(?:export[ \t]+)?|[?&])"
+    r"[\"']?(?:password|passwd|passphrase|api_key|access_token"
+    r"|client_secret|moory_token|github_token)[\"']?[ \t]*[:=][ \t]*"
+    r"([A-Za-z0-9!@#$%^&*._+\-]{2,}"
+    r"(?:[ \t]+[A-Za-z0-9!@#$%^&*._+\-]{2,}){1,7})"
+    r"[ \t]*(?:\r?$|&)"
+)
+_PASSPHRASE_STOP = {
+    "the", "a", "an", "is", "are", "not", "no", "yes", "true",
+    "false", "none", "null", "required", "optional", "available",
+    "missing", "empty", "redacted", "example", "placeholder",
+    "your", "insert", "enter", "change", "me", "please",
+    "for", "all", "users", "user", "must", "should", "will",
+    "with", "this", "that", "from", "when", "then", "than",
+}
+_B64_CANDIDATE_RE = re.compile(
+    r"(?:[A-Za-z0-9+/=]{24,76}[ \t]*\r?\n){1,40}[A-Za-z0-9+/=]{8,76}"
+    r"|[A-Za-z0-9+/=_-]{48,2048}"
+)
+_HEX_CANDIDATE_RE = re.compile(r"[0-9a-fA-F]{96,4096}")
+_SPLIT_ANCHORS = ("moory", "moo", "m o", "ghp_", "gho_", "ghu_", "ghs_",
+                  "ghr_", "github_pat", "akia", "aiza", "xox",
+                  "sk_live", "sk_test", "glpat", "pypi", "npm_",
+                  "eyj", "bearer", "moory_token", "github_token")
+_PASSPHRASE_ANCHORS = ("password", "passwd", "passphrase", "api_key",
+                       "access_token", "client_secret", "moory_token",
+                       "github_token")
+_HAS_LOWER = re.compile(r"[a-z]")
+_HAS_UPPER = re.compile(r"[A-Z]")
+_HAS_DIGIT = re.compile(r"[0-9]")
+_DECODE_BUDGET_CHARS = 512_000
+_DECODE_MAX_CANDIDATES = 300
+
+
+def _decode_escape(raw: str) -> str:
+    if raw.startswith("%"):
+        value = int(raw[1:], 16)
+        return chr(value) if 32 <= value < 127 else raw
+    if raw.startswith("&#"):
+        body = raw[2:-1]
+        value = int(body[1:], 16) if body[:1] in "xX" else int(body)
+        return chr(value) if 0 < value < 0x110000 and not 0xD800 <= value < 0xE000 else raw
+    if raw.startswith("&"):
+        return _ESCAPE_NAMED.get(raw[1:-1], raw)
+    if raw.startswith("\\"):
+        body = raw[1:]
+        if body.startswith("u{"):
+            value = int(body[2:-1], 16)
+        elif body[:1] in "uUx":
+            value = int(body[1:], 16)
+        elif body.isdigit() and len(body) == 3:
+            value = int(body, 8)
+        else:
+            return _ESCAPE_SIMPLE.get(body, body)
+        return chr(value) if 0 < value < 0x110000 and not 0xD800 <= value < 0xE000 else raw
+    return ""  # zero-width / soft hyphen: dropped
+
+
+def _map_range(view, start, end):
+    """Yield source segments covering view range [start, end)."""
+    _text, segments, starts, _joins = view
+    index = max(0, bisect.bisect_right(starts, start) - 1)
+    for position in range(index, len(segments)):
+        vstart, sstart, vlen, slen = segments[position]
+        vend = vstart + vlen
+        if vend <= start:
+            continue
+        if vstart >= end:
+            break
+        lo = max(start, vstart)
+        hi = min(end, vend)
+        if slen == vlen:
+            yield (sstart + (lo - vstart), hi - lo, hi - lo)
+        else:
+            yield (sstart, hi - lo, slen)
+
+
+def _transform(view, pattern, replace, *, record_joins=False):
+    """Apply regex replacements, composing the offset mapping."""
+    text = view[0]
+    pieces = []
+    joins = []
+    out_segments = []
+    out_len = 0
+    position = 0
+    changed = False
+    for match in pattern.finditer(text):
+        replacement = replace(match.group(0))
+        if replacement == match.group(0):
+            continue
+        changed = True
+        if match.start() > position:
+            chunk = text[position:match.start()]
+            pieces.append(chunk)
+            for sstart, vlen, slen in _map_range(
+                    view, position, match.start()):
+                out_segments.append((out_len, sstart, vlen, slen))
+                out_len += vlen
+        if record_joins and not replacement:
+            joins.append(out_len)
+        if replacement:
+            pieces.append(replacement)
+            source = list(_map_range(view, match.start(), match.end()))
+            sstart = source[0][0]
+            send = max(s + sl for s, _vl, sl in source)
+            out_segments.append(
+                (out_len, sstart, len(replacement), send - sstart))
+            out_len += len(replacement)
+        position = match.end()
+    if not changed:
+        return None
+    if position < len(text):
+        pieces.append(text[position:])
+        for sstart, vlen, slen in _map_range(view, position, len(text)):
+            out_segments.append((out_len, sstart, vlen, slen))
+            out_len += vlen
+    return ("".join(pieces), out_segments,
+            [s[0] for s in out_segments], tuple(joins))
+
+
+def _view_span(view, start, end):
+    pieces = list(_map_range(view, start, end))
+    if not pieces:
+        return None
+    return (pieces[0][0],
+            max(sstart + slen for sstart, _vlen, slen in pieces))
+
+
+def _decoded_has_secret(text: str, depth: int) -> bool:
+    if _SECRET_RE.search(text):
+        return True
+    if depth <= 0:
+        return False
+    budget = [_DECODE_BUDGET_CHARS, _DECODE_MAX_CANDIDATES]
+    return bool(_encoded_spans(text, depth - 1, budget))
+
+
+def _try_decode(candidate: str):
+    compact = re.sub(r"[ \t\r\n]+", "", candidate)
+    if len(compact) % 4 == 1:
+        return None
+    padded = compact + "=" * (-len(compact) % 4)
+    try:
+        raw = base64.b64decode(
+            padded.translate(str.maketrans("-_", "+/")), validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    return raw.decode("latin-1")
+
+
+def _encoded_spans(text, depth, budget):
+    spans = []
+    for match in _B64_CANDIDATE_RE.finditer(text):
+        candidate = match.group(0)
+        if budget[0] <= 0 or budget[1] <= 0:
+            break
+        # Ordinary identifiers/hashes rarely mix all three classes;
+        # base64 of a token almost always does.
+        if not (_HAS_LOWER.search(candidate)
+                and _HAS_UPPER.search(candidate)
+                and _HAS_DIGIT.search(candidate)):
+            continue
+        budget[0] -= len(candidate)
+        budget[1] -= 1
+        decoded = _try_decode(candidate)
+        if decoded is not None and _decoded_has_secret(decoded, depth):
+            spans.append(match.span())
+    for match in _HEX_CANDIDATE_RE.finditer(text):
+        candidate = match.group(0)
+        if budget[0] <= 0 or budget[1] <= 0:
+            break
+        if len(candidate) % 2:
+            candidate = candidate[:-1]
+        budget[0] -= len(candidate)
+        budget[1] -= 1
+        try:
+            decoded = bytes.fromhex(candidate).decode("latin-1")
+        except ValueError:
+            continue
+        if _decoded_has_secret(decoded, depth):
+            spans.append(match.span())
+    return spans
+
+
+def _split_spans(text):
+    spans = []
+    for match in _SPLIT_SECRET_RE.finditer(text):
+        raw = match.group(0)
+        joined = re.sub(_SPLIT_SEP, "", raw)
+        joined = re.sub(r"[ \t\r\n]+(?=\.)|(?<=\.)[ \t\r\n]+", "", joined)
+        if joined == raw:
+            continue  # plain form already covered by _SECRET_RE
+        if not _SECRET_RE.search(joined):
+            continue
+        # Prose after a prefix word joins into lowercase words only;
+        # a real token body carries a digit, capital or -/_.
+        body = joined.split("_", 1)[-1] if "_" in joined else joined
+        if not any(c.isdigit() or c.isupper() or c in "-_" for c in body):
+            continue
+        spans.append(match.span())
+    return spans
+
+
+def _passphrase_spans(text):
+    spans = []
+    for match in _PASSPHRASE_RE.finditer(text):
+        value = match.group(1)
+        words = value.split()
+        if len(value) < 12 or len(words) < 2:
+            continue
+        stopped = sum(word.lower() in _PASSPHRASE_STOP for word in words)
+        if stopped * 2 >= len(words):
+            continue
+        if any(word.lower() in {"redacted", "example", "placeholder"}
+               for word in words):
+            continue
+        spans.append(match.span(1))
+    return spans
+
+
+def _secret_views(text):
+    identity = (text, [(0, 0, len(text), len(text))], [0], ())
+    views = [identity]
+    escaped = None
+    if any(mark in text for mark in ("\\", "%", "&", "\u200b",
+                                     "\u200c", "\u200d", "\ufeff",
+                                     "\u00ad")):
+        escaped = _transform(identity, _ESCAPE_RE, _decode_escape)
+        if escaped is not None:
+            views.append(escaped)
+    if any(mark in text for mark in ('"', "'", "`", "\\")):
+        for base in [identity] + ([escaped] if escaped else []):
+            joined = _transform(base, _CONCAT_SEP_RE, lambda _raw: "",
+                                record_joins=True)
+            if joined is not None and joined[0] != base[0]:
+                views.append(joined)
+    seen = set()
+    unique = []
+    for view in views:
+        if view[0] not in seen:
+            seen.add(view[0])
+            unique.append(view)
+    return unique
+
+
+def _secret_spans(text: str, *, first_only: bool = False):
+    """Original-text spans of plain, encoded or split secrets."""
+    if not text:
+        return []
+    spans = []
+    budget = [_DECODE_BUDGET_CHARS, _DECODE_MAX_CANDIDATES]
+    for view in _secret_views(text):
+        view_text = view[0]
+        found = [match.span() for match in _SECRET_RE.finditer(view_text)]
+        lowered = view_text.lower()
+        if any(anchor in lowered for anchor in _SPLIT_ANCHORS):
+            found += _split_spans(view_text)
+        if any(anchor in lowered for anchor in _PASSPHRASE_ANCHORS):
+            found += _passphrase_spans(view_text)
+        found += _encoded_spans(view_text, 1, budget)
+        joins = view[3]
+        for start, end in found:
+            # A match glued from many list elements is ordinary data,
+            # not a concatenated secret: at most five pieces.
+            if joins and (bisect.bisect_left(joins, end)
+                          - bisect.bisect_right(joins, start)) > 4:
+                continue
+            mapped = _view_span(view, start, end)
+            if mapped is not None and mapped[1] > mapped[0]:
+                spans.append(mapped)
+                if first_only:
+                    return spans
+    return spans
+
+
+def _contains_secret(text: str) -> bool:
+    return bool(_secret_spans(text, first_only=True))
+
+
+def _file_contains_secret(path: Path) -> bool:
+    """Chunked scan of a staged file; overlap keeps boundary
+    tokens whole. Beyond the cap the raw git-grep backstop in
+    commit_changes still applies."""
+    tail = ""
+    scanned = 0
+    with path.open("rb") as handle:
+        while scanned <= 128 * 1024 * 1024:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            scanned += len(chunk)
+            text = tail + chunk.decode("utf-8", "replace")
+            if _contains_secret(text):
+                return True
+            tail = text[-32768:]
+    return False
+
+
 def _mask_sensitive_text(text: str) -> tuple[str, list[dict[str, int]]]:
     """Mask whole-source spans before pagination, preserving character/line positions."""
     spans = []
     for pattern, group in EVIDENCE_SECRET_PATTERNS:
         for match in pattern.finditer(text):
             spans.append(match.span(group))
+    spans.extend(_secret_spans(text))
     merged: list[list[int]] = []
     for start, end in sorted(spans):
         if merged and start <= merged[-1][1]:
@@ -1336,7 +1681,7 @@ def validate_title(value: str, label: str = "title") -> str:
     clean = value.strip()
     if not clean or len(clean) > 256 or "\x00" in clean:
         raise ValueError(f"{label} must be 1 to 256 characters")
-    if redact_github_text(clean) != clean or re.search(SECRET_PATTERN, clean, flags=re.IGNORECASE):
+    if redact_github_text(clean) != clean or _contains_secret(clean):
         raise ValueError("Possible secret detected; GitHub write blocked")
     return clean
 
@@ -1344,7 +1689,7 @@ def validate_title(value: str, label: str = "title") -> str:
 def validate_body(value: str, maximum: int = 60_000, label: str = "body") -> str:
     if "\x00" in value or len(value) > maximum:
         raise ValueError(f"{label} must be at most {maximum} characters")
-    if redact_github_text(value) != value or re.search(SECRET_PATTERN, value, flags=re.IGNORECASE):
+    if redact_github_text(value) != value or _contains_secret(value):
         raise ValueError("Possible secret detected; GitHub write blocked")
     return value.strip()
 
@@ -6430,7 +6775,6 @@ def _review_diff_text(text: str, *, source: str,
             item["detail"] = detail
         findings.append(item)
 
-    secret_re = re.compile(SECRET_PATTERN, re.IGNORECASE)
     code_changed: list[str] = []
     test_changed = False
     total_add = total_del = 0
@@ -6485,14 +6829,22 @@ def _review_diff_text(text: str, *, source: str,
                 and name not in {"__init__.py", "conftest.py"}):
             code_changed.append(path)
         todo_lines: list[int] = []
+        secret_found = False
         for lineno, added in entry["_added"]:
-            if secret_re.search(added):
+            if _contains_secret(added):
+                secret_found = True
                 add("block", "secret_in_added_line", path, lineno)
             if _TODO_RE.search(added):
                 todo_lines.append(lineno)
             if len(added) > REVIEW_LONG_LINE_CHARS:
                 add("warn", "very_long_added_line", path, lineno,
                     chars=len(added))
+        if not secret_found and len(entry["_added"]) > 1:
+            joined_added = "\n".join(
+                text for _ln, text in entry["_added"])
+            if _contains_secret(joined_added):
+                add("block", "secret_in_added_line", path,
+                    entry["_added"][0][0])
         if todo_lines:
             add("warn", "new_todo_fixme", path, todo_lines[0],
                 count=len(todo_lines), lines=todo_lines[:10])
@@ -7253,7 +7605,7 @@ def apply_unified_patch(
     added_text = "\n".join(
         line[1:] for line in patch_text.splitlines()
         if line.startswith("+") and not line.startswith("+++"))
-    if re.search(SECRET_PATTERN, added_text, flags=re.IGNORECASE):
+    if _contains_secret(added_text):
         return _err("secret_detected", "Possible secret detected; patch blocked", stage="preflight")
     unsafe_markers = ("rename " + "from ", "rename " + "to ", "copy " + "from ", "copy " + "to ",
                       "GIT binary " + "patch", "Binary files ")
@@ -7450,7 +7802,7 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
     clean_message = message.strip()
     if len(clean_message) < 5 or len(clean_message) > 120 or "\n" in clean_message or "\r" in clean_message:
         return _err("invalid_argument", "Commit message must be 5 to 120 characters", stage="commit")
-    if re.search(SECRET_PATTERN, clean_message, flags=re.IGNORECASE):
+    if _contains_secret(clean_message):
         return _err("secret_detected", "Possible secret detected; commit blocked", stage="commit")
     if expected_head and not re.fullmatch(r"[0-9a-f]{40,64}", expected_head):
         return _err("invalid_argument", "expected_head must be a commit SHA", stage="identity")
@@ -7516,6 +7868,29 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
         if secret_scan["exit_code"] not in (0, 1):
             run_git(project, ["restore", "--staged", "--", *commit_paths])
             return secret_scan
+        root = PROJECTS[project]["path"].resolve()
+        for relative in commit_paths:
+            candidate = root / relative
+            try:
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                encoded_found = _file_contains_secret(candidate)
+            except OSError:
+                run_git(project, ["restore", "--staged", "--",
+                                  *commit_paths])
+                audit("commit", project, False,
+                      "Secret scan read failed")
+                return _err("secret_scan_failed",
+                            "Secret scan could not read a staged "
+                            "file; commit blocked", stage="commit")
+            if encoded_found:
+                run_git(project, ["restore", "--staged", "--",
+                                  *commit_paths])
+                audit("commit", project, False,
+                      "Encoded secret marker detected")
+                return _err("secret_detected",
+                            "Possible secret detected; commit "
+                            "blocked", stage="commit")
         committed = run_git(project, ["-c", "user.name=Moory Worker", "-c", "user.email=moory@localhost",
                                       "commit", "--no-verify", "-m", clean_message])
         if not committed["ok"]:
@@ -8673,7 +9048,7 @@ def github_dispatch_workflow(
                 or len(text_value) > 1_000
                 or "\x00" in text_value
                 or redact_github_text(text_value) != text_value
-                or re.search(SECRET_PATTERN, text_value, flags=re.IGNORECASE)
+                or _contains_secret(text_value)
             ):
                 return {"ok": False, "error": "Invalid or sensitive workflow input"}
             clean_inputs[key] = text_value
