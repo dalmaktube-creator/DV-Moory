@@ -397,9 +397,8 @@ class AdmissionCacheTests(unittest.TestCase):
             building.set()
             release.wait(15)
             return {"index": {"by_name": {}, "defs": [],
-                              "parse_errors": [],
-                              "skipped": {"too_large": False}},
-                    "meta": {}}
+                              "parse_errors": []},
+                    "meta": {"skipped": {"too_large": False}}}
         order = []
         async def scenario():
             async def waiter(index):
