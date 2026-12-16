@@ -7,7 +7,9 @@ as SHA-256 hashes in a JSON registry under the Moory config directory.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import contextvars
+import fcntl
 import hashlib
 import hmac
 import json
@@ -15,6 +17,7 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -29,6 +32,126 @@ EXECUTE_SCOPE = "moory:execute"
 PROFILES = ("core", "research", "github", "all")
 _AGENT_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}\Z")
 _TOKEN_RE = re.compile(r"moory_([a-z0-9]{8})_([A-Za-z0-9_-]{32,})\Z")
+
+
+class StoreCorruptError(RuntimeError):
+    """A store file exists but cannot be trusted.
+
+    Raised instead of silently treating the store as empty: the old
+    behaviour let the next save cement an empty registry over every
+    token/client, disconnecting everyone with no trace of why.  The
+    corrupt file is left untouched for the operator to inspect.
+    """
+
+
+@contextlib.contextmanager
+def interprocess_lock(path: Path, local: threading.local):
+    """Exclusive flock around load->mutate->save, re-entrant per thread.
+
+    The server process and the operator CLI (root, via the menu) both
+    write these stores; a threading.Lock alone let them interleave
+    and lose each other's records.  flock is per open-file-description,
+    so a nested acquire in the same thread would self-deadlock: depth
+    is tracked thread-locally and only the outermost level flocks.
+    The lock file is handed to the state directory's owner when root
+    creates it, so the service user can always open it afterwards.
+    """
+    if getattr(local, "depth", 0):
+        local.depth += 1
+        try:
+            yield
+        finally:
+            local.depth -= 1
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                 0o660)
+    try:
+        try:
+            os.fchmod(fd, 0o660)
+        except OSError:
+            pass
+        if os.geteuid() == 0:
+            try:
+                owner = path.parent.stat()
+                os.fchown(fd, owner.st_uid, owner.st_gid)
+            except OSError:
+                pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        local.depth = 1
+        try:
+            yield
+        finally:
+            local.depth = 0
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def load_store_json(path: Path) -> Any:
+    """Parsed JSON, None when the file does not exist yet.
+
+    Anything else unreadable or unparseable is StoreCorruptError:
+    never an excuse to start from an empty store.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise StoreCorruptError(
+            f"Moory store {path} is unreadable ({error}); "
+            "refusing to treat it as empty") from error
+    try:
+        return json.loads(text)
+    except ValueError as error:
+        raise StoreCorruptError(
+            f"Moory store {path} is corrupt ({error}); it was left "
+            "untouched. Inspect or restore it, then retry.") from error
+
+
+def atomic_write_store(path: Path, text: str) -> None:
+    """Unique tmp file + fsync + replace; ownership is preserved.
+
+    A fixed ``.tmp`` name let two processes write the same temp file
+    and replace each other's half-written store.  When root (the CLI)
+    replaces a service-owned file, the new file keeps the service
+    owner instead of becoming root:root 600 that the server cannot
+    read; a first file created by root is handed to the directory
+    owner for the same reason.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                    prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        try:
+            owner = path.stat()
+        except OSError:
+            owner = path.parent.stat() if os.geteuid() == 0 else None
+        if owner is not None:
+            try:
+                os.chown(tmp, owner.st_uid, owner.st_gid)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 @dataclass
@@ -91,58 +214,84 @@ def token_hash(token: str) -> str:
 
 
 class IdentityStore:
-    """JSON registry of identities; re-read when the file changes."""
+    """JSON registry of identities; re-read when the file changes.
+
+    Every mutation is load->mutate->save under an inter-process flock
+    (the menu CLI runs as root beside the live server), and a corrupt
+    file raises StoreCorruptError instead of reading as empty.
+    """
 
     def __init__(self, path: Path):
         self.path = path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._local = threading.local()
         self._cache: list[dict[str, Any]] = []
-        self._mtime: float = -1.0
+        self._cache_key: tuple[int, int, int] | None = None
         self._last_used_written: dict[str, float] = {}
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with self._lock, interprocess_lock(self.path, self._local):
+            yield
+
+    def _read_fresh(self) -> list[dict[str, Any]]:
+        raw = load_store_json(self.path)
+        if raw is None:
+            return []
+        records = raw.get("identities") if isinstance(raw, dict) else None
+        if not isinstance(records, list) or \
+                not all(isinstance(r, dict) for r in records):
+            raise StoreCorruptError(
+                f"Moory store {self.path} has an unexpected shape; "
+                "it was left untouched. Inspect or restore it, then retry.")
+        return records
 
     def _load(self) -> list[dict[str, Any]]:
         try:
-            mtime = self.path.stat().st_mtime
+            stat = self.path.stat()
+            key: tuple[int, int, int] | None = \
+                (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         except OSError:
-            return []
+            key = None
         with self._lock:
-            if mtime != self._mtime:
-                try:
-                    raw = json.loads(self.path.read_text(encoding="utf-8"))
-                    records = raw.get("identities", []) if isinstance(raw, dict) else []
-                    self._cache = [r for r in records if isinstance(r, dict)][:500]
-                except (OSError, ValueError):
-                    self._cache = []
-                self._mtime = mtime
-            return list(self._cache)
+            if key is not None and key == self._cache_key:
+                return list(self._cache)
+            records = self._read_fresh()
+            self._cache = records
+            self._cache_key = key
+            return list(records)
+
+    def _save_locked(self, records: list[dict[str, Any]]) -> None:
+        atomic_write_store(
+            self.path, json.dumps({"identities": records}, indent=1))
+        self._cache = list(records)
+        try:
+            stat = self.path.stat()
+            self._cache_key = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            self._cache_key = None
 
     def _save(self, records: list[dict[str, Any]]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"identities": records}, indent=1), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
-        with self._lock:
-            self._cache = list(records)
-            try:
-                self._mtime = self.path.stat().st_mtime
-            except OSError:
-                self._mtime = -1.0
+        with self._locked():
+            self._save_locked(records)
+
+    def _mutate(self, fn):
+        """fn(records) -> (result, changed); saved only when changed."""
+        with self._locked():
+            records = self._read_fresh()
+            result, changed = fn(records)
+            if changed:
+                self._save_locked(records)
+            return result
 
     def records(self) -> list[dict[str, Any]]:
         return self._load()
 
-    def create(self, agent_id: str, *, scopes: list[str], projects: list[str],
-               tool_profile: str = "all", read_only: bool = False,
-               display_name: str = "", expires_days: int = 365,
-               auth_method: str = "static_token") -> tuple[dict[str, Any], str]:
-        if not _AGENT_RE.fullmatch(agent_id):
-            raise ValueError("agent_id must match [a-z][a-z0-9_-]{1,31}")
-        bad = [s for s in scopes if s not in SCOPES]
-        if bad or not scopes:
-            raise ValueError(f"scopes must be a non-empty subset of {SCOPES}")
-        if tool_profile not in PROFILES:
-            raise ValueError(f"tool_profile must be one of {PROFILES}")
+    def _new_record(self, agent_id: str, *, scopes: list[str],
+                    projects: list[str], tool_profile: str,
+                    read_only: bool, display_name: str,
+                    expires_days: int,
+                    auth_method: str) -> tuple[dict[str, Any], str]:
         token_id = secrets.token_hex(4)
         token = f"moory_{token_id}_{secrets.token_urlsafe(32)}"
         record = {
@@ -155,50 +304,87 @@ class IdentityStore:
             "expires_at": (_now() + timedelta(days=expires_days)).isoformat() if expires_days else "",
             "revoked_at": "", "last_used_at": "",
         }
-        records = self._load()
-        records.append(record)
-        self._save(records)
         return record, token
 
+    def create(self, agent_id: str, *, scopes: list[str], projects: list[str],
+               tool_profile: str = "all", read_only: bool = False,
+               display_name: str = "", expires_days: int = 365,
+               auth_method: str = "static_token") -> tuple[dict[str, Any], str]:
+        if not _AGENT_RE.fullmatch(agent_id):
+            raise ValueError("agent_id must match [a-z][a-z0-9_-]{1,31}")
+        bad = [s for s in scopes if s not in SCOPES]
+        if bad or not scopes:
+            raise ValueError(f"scopes must be a non-empty subset of {SCOPES}")
+        if tool_profile not in PROFILES:
+            raise ValueError(f"tool_profile must be one of {PROFILES}")
+        record, token = self._new_record(
+            agent_id, scopes=scopes, projects=projects,
+            tool_profile=tool_profile, read_only=read_only,
+            display_name=display_name, expires_days=expires_days,
+            auth_method=auth_method)
+
+        def add(records):
+            records.append(record)
+            return record, True
+        return self._mutate(add), token
+
     def revoke(self, token_id: str) -> bool:
-        records = self._load()
-        changed = False
-        for record in records:
-            if record.get("token_id") == token_id and not record.get("revoked_at"):
-                record["revoked_at"] = _now().isoformat()
-                changed = True
-        if changed:
-            self._save(records)
-        return changed
+        def drop(records):
+            changed = False
+            for record in records:
+                if record.get("token_id") == token_id and not record.get("revoked_at"):
+                    record["revoked_at"] = _now().isoformat()
+                    changed = True
+            return changed, changed
+        return self._mutate(drop)
 
     def rotate(self, token_id: str, overlap_days: int = 7) -> tuple[dict[str, Any], str] | None:
-        """Issue a replacement token; the old one expires after the overlap."""
-        records = self._load()
-        old = next((r for r in records if r.get("token_id") == token_id
-                    and not r.get("revoked_at")), None)
-        if old is None:
-            return None
-        overlap_end = (_now() + timedelta(days=max(0, overlap_days))).isoformat()
-        existing = _parse_time(str(old.get("expires_at", "")))
-        if existing is None or existing > _parse_time(overlap_end):
-            old["expires_at"] = overlap_end
-        self._save(records)
-        days = 365
-        if existing:
-            days = max(1, (existing - _now()).days)
-        return self.create(
-            str(old["agent_id"]), scopes=list(old.get("scopes", ["moory:read"])),
-            projects=list(old.get("projects", ["*"])),
-            tool_profile=str(old.get("tool_profile", "all")),
-            read_only=bool(old.get("read_only")), display_name=str(old.get("display_name", "")),
-            expires_days=days, auth_method=str(old.get("auth_method", "static_token")))
+        """Issue a replacement token; the old one expires after the overlap.
+
+        One locked mutation: the old two-save version could lose a
+        concurrent create/revoke between shortening the old token and
+        appending its replacement.
+        """
+        outcome: dict[str, Any] = {}
+
+        def swap(records):
+            old = next((r for r in records if r.get("token_id") == token_id
+                        and not r.get("revoked_at")), None)
+            if old is None:
+                return None, False
+            overlap_end = (_now() + timedelta(days=max(0, overlap_days))).isoformat()
+            existing = _parse_time(str(old.get("expires_at", "")))
+            if existing is None or existing > _parse_time(overlap_end):
+                old["expires_at"] = overlap_end
+            days = max(1, (existing - _now()).days) if existing else 365
+            record, token = self._new_record(
+                str(old["agent_id"]),
+                scopes=list(old.get("scopes", ["moory:read"])),
+                projects=list(old.get("projects", ["*"])),
+                tool_profile=str(old.get("tool_profile", "all")),
+                read_only=bool(old.get("read_only")),
+                display_name=str(old.get("display_name", "")),
+                expires_days=days,
+                auth_method=str(old.get("auth_method", "static_token")))
+            records.append(record)
+            outcome["token"] = token
+            return record, True
+        record = self._mutate(swap)
+        return (record, outcome["token"]) if record is not None else None
 
     def authenticate(self, token: str) -> Identity | None:
         match = _TOKEN_RE.fullmatch(token or "")
         if not match:
             return None
         digest = token_hash(token)
-        for record in self._load():
+        try:
+            records = self._load()
+        except StoreCorruptError as error:
+            # Loud, not silent, but one corrupt registry must not also
+            # take down the legacy-token path in authenticate_token.
+            print(f"moory: {error}", file=sys.stderr)
+            return None
+        for record in records:
             if record.get("token_id") != match.group(1):
                 continue
             if not hmac.compare_digest(str(record.get("token_hash", "")), digest):
@@ -223,14 +409,19 @@ class IdentityStore:
         if now - self._last_used_written.get(token_id, 0) < 300:
             return
         self._last_used_written[token_id] = now
-        try:
-            records = self._load()
+
+        def stamp(records):
+            changed = False
             for record in records:
                 if record.get("token_id") == token_id:
                     record["last_used_at"] = _now().isoformat()
-            self._save(records)
-        except OSError:
-            pass
+                    changed = True
+            return None, changed
+        try:
+            self._mutate(stamp)
+        except (OSError, StoreCorruptError) as error:
+            print(f"moory: could not record token use: {error}",
+                  file=sys.stderr)
 
 
 def legacy_token() -> str:
@@ -296,6 +487,14 @@ def main(argv: list[str] | None = None) -> int:
     rotate.add_argument("--overlap-days", type=int, default=7)
     args = parser.parse_args(argv)
     store = IdentityStore(Path(args.store))
+    try:
+        return _run_cli(store, args)
+    except StoreCorruptError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+def _run_cli(store: IdentityStore, args: argparse.Namespace) -> int:
     if args.command == "create":
         record, token = store.create(
             args.agent_id, scopes=[s.strip() for s in args.scopes.split(",") if s.strip()],

@@ -262,6 +262,28 @@ acquire_maintenance_lock() {
 }
 acquire_maintenance_lock
 
+# Reinstalling over a live service is refused, deliberately: the
+# installer rebuilt the venv in place under the running process (a
+# pip failure corrupted the live environment) and replaced app files
+# without a restart, so the health gate proved the OLD code while
+# claiming the new install.  Update is the safe path for an active
+# install (staged venv, restart, health gate, rollback); a genuine
+# reinstall starts by stopping the service, which also makes the
+# operator's intent explicit.  Fresh and transfer installs have no
+# active unit and are unaffected.
+refuse_active_reinstall() {
+  [[ -r /etc/moory/install.env \
+      && -f /etc/systemd/system/moory.service ]] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  if systemctl is-active --quiet moory.service 2>/dev/null; then
+    echo "Moory is already installed and running; refusing to reinstall over the live service." >&2
+    echo "To upgrade, run: sudo moory update   (menu option 5)" >&2
+    echo "To reinstall from scratch, stop it first: sudo systemctl stop moory.service" >&2
+    exit 1
+  fi
+}
+refuse_active_reinstall
+
 export DEBIAN_FRONTEND=noninteractive
 mq_init_log install
 download_packages() {

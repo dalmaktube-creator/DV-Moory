@@ -13,6 +13,8 @@ BOOTSTRAP = (ROOT / "install.sh").read_text(encoding="utf-8")
 INSTALL = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
 UPDATE = (ROOT / "scripts/update.sh").read_text(encoding="utf-8")
 LAB_UPDATE = (ROOT / "scripts/update-lab.sh").read_text(encoding="utf-8")
+LAB_INSTALL = (ROOT / "scripts/install-lab.sh").read_text(encoding="utf-8")
+RESTORE = (ROOT / "scripts/restore.sh").read_text(encoding="utf-8")
 LOCK = (ROOT / "requirements.lock").read_text(encoding="utf-8")
 PYPROJECT = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -23,7 +25,9 @@ class MaintenanceLockTests(unittest.TestCase):
         for name, text in (("bootstrap", BOOTSTRAP),
                            ("install", INSTALL),
                            ("update", UPDATE),
-                           ("lab update", LAB_UPDATE)):
+                           ("lab update", LAB_UPDATE),
+                           ("lab install", LAB_INSTALL),
+                           ("restore", RESTORE)):
             with self.subTest(name=name):
                 self.assertIn("acquire_maintenance_lock", text)
                 self.assertIn("flock -n 9", text)
@@ -100,11 +104,13 @@ class CompleteRollbackTests(unittest.TestCase):
     def test_rollback_restores_source_and_proves_health(self):
         self.assertIn("OLD_SOURCE_HEAD", UPDATE)
         self.assertIn("NEW_SOURCE_HEAD", UPDATE)
-        self.assertIn('reset --hard "$OLD_SOURCE_HEAD"', UPDATE)
+        self.assertIn('reset --hard "$old_head"', UPDATE)
         # Only a clean tree at exactly the downloaded commit is reset.
         self.assertIn("status --porcelain", UPDATE)
         rollback = UPDATE[UPDATE.index("rollback() {"):]
-        self.assertIn("healthcheck.sh --local", rollback)
+        self.assertIn("reset_source_if_downloaded", rollback)
+        self.assertIn("prove_restored_healthy", rollback)
+        self.assertIn("healthcheck.sh --local", UPDATE)
         self.assertIn("Previous version restored and healthy", UPDATE)
         self.assertIn("not proven healthy", UPDATE)
 

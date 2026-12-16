@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import hmac
 import html
@@ -27,9 +28,13 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from identity import Identity, SCOPES
+    from identity import (Identity, SCOPES, StoreCorruptError,
+                          atomic_write_store, interprocess_lock,
+                          load_store_json)
 except ImportError:
-    from moory.identity import Identity, SCOPES
+    from moory.identity import (Identity, SCOPES, StoreCorruptError,
+                                atomic_write_store, interprocess_lock,
+                                load_store_json)
 
 # OAuth never issues moory:execute (or admin) in phase 2b: ChatGPT/Claude
 # connectors stay read/write at most, and a read-only OAuth client can
@@ -173,37 +178,65 @@ def redirect_allowed(uri: str) -> bool:
 
 
 class OAuthStore:
+    """JSON OAuth state, mutated under an inter-process flock.
+
+    The menu CLI (root) writes owner codes / revocations beside the
+    live server; without the flock their load->mutate->save cycles
+    lost each other's records.  A corrupt file raises
+    StoreCorruptError instead of reading as empty, so a later save
+    can never cement an empty store over every connected client.
+    """
+
+    _DEFAULTS: dict[str, Any] = {
+        "clients": {}, "codes": {}, "access": {}, "refresh": {},
+        "credentials": [], "enrollment": {}, "challenges": {}}
+
     def __init__(self, path: Path):
         self.path = path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with self._lock, interprocess_lock(self.path, self._local):
+            yield
 
     def _load(self) -> dict[str, Any]:
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return raw
-        except (OSError, ValueError):
-            pass
-        return {"clients": {}, "codes": {}, "access": {}, "refresh": {},
-                "credentials": [], "enrollment": {}, "challenges": {}}
+        raw = load_store_json(self.path)
+        if raw is None:
+            return {key: (list(value) if isinstance(value, list)
+                          else dict(value))
+                    for key, value in self._DEFAULTS.items()}
+        if not isinstance(raw, dict):
+            raise StoreCorruptError(
+                f"Moory store {self.path} has an unexpected shape; "
+                "it was left untouched. Inspect or restore it, then retry.")
+        for key, default in self._DEFAULTS.items():
+            if key not in raw:
+                raw[key] = list(default) if isinstance(default, list) \
+                    else dict(default)
+            elif not isinstance(raw[key], type(default)):
+                raise StoreCorruptError(
+                    f"Moory store {self.path} has an unexpected shape; "
+                    "it was left untouched. Inspect or restore it, "
+                    "then retry.")
+        return raw
 
     def _save(self, data: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        with self._locked():
+            atomic_write_store(self.path, json.dumps(data))
 
     def mutate(self, fn):
-        with self._lock:
+        with self._locked():
             data = self._load()
             result = fn(data)
-            self._save(data)
+            atomic_write_store(self.path, json.dumps(data))
             return result
 
     def read(self) -> dict[str, Any]:
-        with self._lock:
-            return self._load()
+        # Writers replace atomically, so a plain read is one whole
+        # snapshot; corrupt state still raises loudly.
+        return self._load()
 
     # -- owner secret / session -------------------------------------------
     def secret(self) -> bytes:
@@ -373,7 +406,11 @@ class OAuthStore:
     def authenticate_access(self, token: str, resource: str) -> Identity | None:
         if not token.startswith("moory_oauth_"):
             return None
-        record = self.read()["access"].get(_hash(token))
+        try:
+            record = self.read()["access"].get(_hash(token))
+        except StoreCorruptError as error:
+            print(f"moory: {error}", file=sys.stderr)
+            return None
         if not record or record.get("exp", 0) <= time.time():
             return None
         if resource and record.get("resource") != resource:
@@ -1197,6 +1234,14 @@ def main(argv: list[str] | None = None) -> int:
     revoke.add_argument("client_id")
     args = parser.parse_args(argv)
     store = OAuthStore(Path(args.store))
+    try:
+        return _run_cli(store, args, root)
+    except StoreCorruptError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+def _run_cli(store: OAuthStore, args: argparse.Namespace, root: Path) -> int:
     if args.command == "enroll-passkey":
         code = secrets.token_urlsafe(18)
 
