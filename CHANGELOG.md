@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.0 — unreleased
+## 2.2.0 — 2026-12-16
 
 - **Refresh-token grace hardened without disconnects.** Rotation is
   now one atomic store mutation (concurrent refreshes cannot fork a
