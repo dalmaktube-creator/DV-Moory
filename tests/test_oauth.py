@@ -187,6 +187,87 @@ class OAuthTests(unittest.TestCase):
         self.assertIsNone(self.store.authenticate_access(
             rotated["access_token"], f"{BASE}/mcp"))
 
+    def _refresh(self, token, client_id):
+        form = urllib.parse.urlencode({
+            "grant_type": "refresh_token", "refresh_token": token,
+            "client_id": client_id}).encode()
+        _, status, _, payload = self.http.call("POST", "/oauth/token", form)
+        return status, (json.loads(payload) if status == 200 else {})
+
+    def test_refresh_grace_same_client_only_and_no_disconnect(self):
+        tokens = self.store.issue_tokens(
+            "client-a", "claude", ["moory:read"], f"{BASE}/mcp")
+        status, rotated = self._refresh(tokens["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+        # A different client presenting the just-rotated token inside
+        # the grace window gets nothing and cannot force a revocation.
+        status, _ = self._refresh(tokens["refresh_token"], "client-b")
+        self.assertEqual(status, 400)
+        status, _ = self._refresh(tokens["refresh_token"], "")
+        self.assertEqual(status, 400)
+        # The healthy client's current token still works.
+        status, again = self._refresh(rotated["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(self.store.authenticate_access(
+            again["access_token"], f"{BASE}/mcp"))
+
+    def test_refresh_grace_race_recovers_and_is_capped(self):
+        tokens = self.store.issue_tokens(
+            "client-a", "chatgpt", ["moory:read"], f"{BASE}/mcp")
+        status, first = self._refresh(tokens["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+        # Lost response / concurrent retry with the old token recovers.
+        status, recovered = self._refresh(tokens["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+        # The other racer holding the first successor recovers too.
+        status, latest = self._refresh(first["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+        # Repeated stale-token recoveries are capped...
+        for _ in range(oauth_mod.REFRESH_GRACE_MAX_RECOVERIES):
+            status, latest = self._refresh(
+                tokens["refresh_token"], "client-a")
+            if status == 400:
+                break
+        self.assertEqual(status, 400)
+        # ...but exhausting grace never tears down the live connection:
+        # the newest token still rotates normally.
+        status, _ = self._refresh(latest["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+
+    def test_refresh_family_absolute_lifetime_and_legacy_migration(self):
+        import time as time_mod
+        tokens = self.store.issue_tokens(
+            "client-a", "claude", ["moory:read"], f"{BASE}/mcp")
+        # Legacy family without family_exp migrates instead of dying.
+        def strip(data):
+            for record in data["refresh"].values():
+                record.pop("family_exp", None)
+        self.store.mutate(strip)
+        status, rotated = self._refresh(tokens["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+        records = self.store.read()["refresh"].values()
+        self.assertTrue(all(r.get("family_exp", 0) > time_mod.time()
+                            for r in records))
+        # Refresh expiry is capped by the family end, and past the
+        # absolute lifetime rotation stops (one fresh consent).
+        def age_family(data):
+            for record in data["refresh"].values():
+                if not record.get("used"):
+                    record["family_exp"] = time_mod.time() + 60
+        self.store.mutate(age_family)
+        status, capped = self._refresh(rotated["refresh_token"], "client-a")
+        self.assertEqual(status, 200)
+        live = [r for r in self.store.read()["refresh"].values()
+                if not r.get("used")]
+        self.assertEqual(len(live), 1)
+        self.assertLessEqual(live[0]["exp"], live[0]["family_exp"])
+        def expire_family(data):
+            for record in data["refresh"].values():
+                record["family_exp"] = time_mod.time() - 1
+        self.store.mutate(expire_family)
+        status, _ = self._refresh(capped["refresh_token"], "client-a")
+        self.assertEqual(status, 400)
+
     def test_owner_code_single_use_and_attempt_limit(self):
         import time as time_mod
         self.store.mutate(lambda d: d.update({"owner_code": {

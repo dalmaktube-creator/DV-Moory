@@ -2,6 +2,15 @@
 
 ## 2.2.0 — unreleased
 
+- **Refresh-token grace hardened without disconnects.** Rotation is
+  now one atomic store mutation (concurrent refreshes cannot fork a
+  family), the 30-second grace recovery only works for the same
+  client and is capped at five recoveries -- exceeding the cap
+  rejects only the stale token while the live connection keeps
+  working -- and a wrong client can neither recover nor force a
+  family revocation. Aged reuse still revokes the family. Refresh
+  families now have a 180-day absolute lifetime; existing families
+  migrate on their next refresh instead of being cut off.
 - **Package 3: install/update hardening.** One maintenance lock
   serializes bootstrap, install, update and lab update (children of
   the holder do not deadlock). Update rollback now covers every

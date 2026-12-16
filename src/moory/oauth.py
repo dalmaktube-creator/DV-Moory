@@ -45,6 +45,17 @@ EXACT_REDIRECTS = {
 }
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 86400
+# A refresh family may slide for at most 180 days from the original
+# consent; after that the owner approves the connection once more.
+# Existing families (issued before this field existed) are migrated
+# on their next refresh instead of being cut off by the upgrade.
+REFRESH_FAMILY_TTL = 180 * 86400
+# Rotation grace for legitimate client races/retries (RFC 9700 style
+# reuse detection): the just-rotated token may recover, briefly and
+# only for the same client, a bounded number of times.  Aged reuse
+# is treated as theft and revokes the whole family.
+REFRESH_GRACE_SECONDS = 30
+REFRESH_GRACE_MAX_RECOVERIES = 5
 CODE_TTL = 300
 SESSION_TTL = 3600
 OWNER_CODE_TTL = 600
@@ -220,30 +231,144 @@ class OAuthStore:
             return False
 
     # -- tokens ------------------------------------------------------------
-    def issue_tokens(self, client_id: str, agent_id: str, scopes: list[str],
-                     resource: str, family: str = "") -> dict[str, Any]:
+    def _issue_tokens_in_data(self, data, client_id: str, agent_id: str,
+                              scopes: list[str], resource: str, family: str,
+                              family_exp: float,
+                              grace_recoveries: int = 0) -> dict[str, Any]:
         scopes = [s for s in scopes if s in OAUTH_SCOPES] or ["moory:read"]
-        family = family or secrets.token_hex(8)
         access = f"moory_oauth_{secrets.token_hex(4)}_{secrets.token_urlsafe(32)}"
         refresh = f"moory_refresh_{secrets.token_hex(4)}_{secrets.token_urlsafe(32)}"
         now = time.time()
-
-        def add(data):
-            data["access"][_hash(access)] = {
-                "client_id": client_id, "agent_id": agent_id, "scopes": scopes,
-                "resource": resource, "family": family, "exp": now + ACCESS_TTL}
-            data["refresh"][_hash(refresh)] = {
-                "client_id": client_id, "agent_id": agent_id, "scopes": scopes,
-                "resource": resource, "family": family, "exp": now + REFRESH_TTL,
-                "used": False}
-            # opportunistic cleanup
-            for kind in ("access", "refresh", "codes"):
-                data[kind] = {k: v for k, v in data[kind].items()
-                              if v.get("exp", 0) > now}
-        self.mutate(add)
+        data["access"][_hash(access)] = {
+            "client_id": client_id, "agent_id": agent_id, "scopes": scopes,
+            "resource": resource, "family": family, "family_exp": family_exp,
+            "exp": now + ACCESS_TTL}
+        data["refresh"][_hash(refresh)] = {
+            "client_id": client_id, "agent_id": agent_id, "scopes": scopes,
+            "resource": resource, "family": family, "family_exp": family_exp,
+            "exp": min(now + REFRESH_TTL, family_exp), "used": False,
+            "grace_recoveries": grace_recoveries}
+        # opportunistic cleanup
+        for kind in ("access", "refresh", "codes"):
+            data[kind] = {k: v for k, v in data[kind].items()
+                          if v.get("exp", 0) > now}
         return {"access_token": access, "token_type": "Bearer",
                 "expires_in": ACCESS_TTL, "refresh_token": refresh,
                 "scope": " ".join(scopes)}
+
+    def issue_tokens(self, client_id: str, agent_id: str, scopes: list[str],
+                     resource: str, family: str = "") -> dict[str, Any]:
+        family = family or secrets.token_hex(8)
+        family_exp = time.time() + REFRESH_FAMILY_TTL
+        return self.mutate(lambda data: self._issue_tokens_in_data(
+            data, client_id, agent_id, scopes, resource, family, family_exp))
+
+    def rotate_refresh(self, digest: str, client_id: str,
+                       default_resource: str) -> tuple[dict[str, Any] | None, str, bool]:
+        """Atomically rotate one refresh token.
+
+        Returns (tokens, error, grace).  The whole check-and-issue is
+        one store mutation, so concurrent refreshes cannot fork the
+        family into two live lineages.  A just-rotated token presented
+        again within the grace window by the *same* client recovers by
+        advancing the current successor (network retry / client race);
+        recoveries are capped, and exceeding the cap only rejects that
+        stale token -- the current token keeps working, so a healthy
+        LLM connection is not torn down.  Reuse after the grace window
+        is the theft signal and revokes the family.  A wrong client is
+        rejected before any of this and can neither recover nor force
+        a revocation.
+        """
+        outcome: dict[str, Any] = {}
+
+        def rotate(data):
+            now = time.time()
+            record = data["refresh"].get(digest)
+            if not record or record.get("exp", 0) <= now:
+                outcome["error"] = "invalid_grant"
+                return
+            if record.get("client_id") != client_id:
+                outcome["error"] = "invalid_grant"
+                return
+            family = record.get("family")
+            family_exp = record.get("family_exp")
+            if not family_exp:
+                # Family issued before absolute lifetimes existed:
+                # start its 180 days now rather than disconnecting a
+                # healthy connection on upgrade.
+                family_exp = now + REFRESH_FAMILY_TTL
+                for other in data["refresh"].values():
+                    if other.get("family") == family:
+                        other["family_exp"] = family_exp
+            if now >= float(family_exp):
+                data["access"] = {k: v for k, v in data["access"].items()
+                                  if v.get("family") != family}
+                data["refresh"] = {k: v for k, v in data["refresh"].items()
+                                   if v.get("family") != family}
+                outcome["error"] = "refresh_family_expired"
+                return
+
+            def issue_from(source, grace_recoveries):
+                return self._issue_tokens_in_data(
+                    data, source["client_id"], source["agent_id"],
+                    source.get("scopes", []),
+                    source.get("resource") or default_resource,
+                    family, float(family_exp), grace_recoveries)
+
+            if not record.get("used"):
+                record["used"] = True
+                record["used_at"] = now
+                tokens = issue_from(record, 0)
+                record["successor"] = _hash(tokens["refresh_token"])
+                outcome["tokens"] = tokens
+                outcome["agent_id"] = record.get("agent_id", "")
+                return
+            if now - float(record.get("used_at", 0)) > REFRESH_GRACE_SECONDS:
+                data["access"] = {k: v for k, v in data["access"].items()
+                                  if v.get("family") != family}
+                data["refresh"] = {k: v for k, v in data["refresh"].items()
+                                   if v.get("family") != family}
+                outcome["error"] = "refresh_token_reuse"
+                return
+            # Grace recovery: follow successor links to the family's
+            # current unused token and advance it, keeping exactly one
+            # live lineage.  Legacy records rotated before successor
+            # links existed fall back to a capped re-issue.
+            current = record
+            recoveries = int(record.get("grace_recoveries", 0))
+            for _ in range(REFRESH_GRACE_MAX_RECOVERIES + 2):
+                successor = data["refresh"].get(current.get("successor", ""))
+                if (not successor or successor.get("family") != family
+                        or successor.get("client_id") != client_id):
+                    current = None
+                    break
+                recoveries = max(
+                    recoveries, int(successor.get("grace_recoveries", 0)))
+                current = successor
+                if not current.get("used"):
+                    break
+            else:
+                current = None
+            if recoveries >= REFRESH_GRACE_MAX_RECOVERIES:
+                outcome["error"] = "refresh_grace_exhausted"
+                return
+            source = current if current is not None else record
+            if current is not None:
+                current["used"] = True
+                current["used_at"] = now
+            tokens = issue_from(source, recoveries + 1)
+            if current is not None:
+                current["successor"] = _hash(tokens["refresh_token"])
+            record["grace_recoveries"] = recoveries + 1
+            outcome["tokens"] = tokens
+            outcome["agent_id"] = record.get("agent_id", "")
+            outcome["grace"] = True
+
+        self.mutate(rotate)
+        if "error" in outcome:
+            return None, outcome["error"], False
+        return outcome["tokens"], str(outcome.get("agent_id", "")), bool(
+            outcome.get("grace"))
 
     def authenticate_access(self, token: str, resource: str) -> Identity | None:
         if not token.startswith("moory_oauth_"):
@@ -873,40 +998,14 @@ and paste it only into that client's private token form — never into chat.</p>
             return
         if grant == "refresh_token":
             digest = _hash(form.get("refresh_token", ""))
-            outcome: dict[str, Any] = {}
-
-            def rotate(data):
-                record = data["refresh"].get(digest)
-                if not record or record.get("exp", 0) <= time.time():
-                    outcome["error"] = "invalid_grant"
-                    return
-                if record.get("used"):
-                    if time.time() - float(record.get("used_at", 0)) <= 30:
-                        outcome["record"] = dict(record)
-                        outcome["grace"] = True
-                        return
-                    family = record.get("family")
-                    data["access"] = {k: v for k, v in data["access"].items()
-                                      if v.get("family") != family}
-                    data["refresh"] = {k: v for k, v in data["refresh"].items()
-                                       if v.get("family") != family}
-                    outcome["error"] = "refresh_token_reuse"
-                    return
-                if record.get("client_id") != form.get("client_id"):
-                    outcome["error"] = "invalid_grant"
-                    return
-                record["used"] = True
-                record["used_at"] = time.time()
-                outcome["record"] = dict(record)
-            self.store.mutate(rotate)
-            if "error" in outcome:
-                self.audit("oauth_refresh_rejected", "", False, outcome["error"])
+            tokens, detail, grace = self.store.rotate_refresh(
+                digest, form.get("client_id", ""), self.resource)
+            if tokens is None:
+                self.audit("oauth_refresh_rejected", "", False, detail)
                 await self._json(send, 400, {"error": "invalid_grant"})
                 return
-            record = outcome["record"]
-            tokens = self.store.issue_tokens(
-                record["client_id"], record["agent_id"], record["scopes"],
-                record.get("resource") or self.resource, family=record["family"])
+            self.audit("oauth_refresh", "", True,
+                       f"agent={detail} grace={int(grace)}")
             await self._json(send, 200, tokens)
             return
         await self._json(send, 400, {"error": "unsupported_grant_type"})
