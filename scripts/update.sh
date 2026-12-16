@@ -441,19 +441,12 @@ PYEOF
 # writable; create it before anything can restart the service, so an
 # upgrade from a pre-auth install cannot die on a missing directory.
 install -d -o moory -g moory -m 750 "$ROOT/state"
-BACKUP=$(mktemp -d /root/moory-update-backup.XXXXXX)
 NEXT_VENV=""
 PREVIOUS_VENV="$ROOT/.venv-previous"
 VENV_SWAPPED=0
+BACKUP=""
 OLD_SOURCE_HEAD=$(git -C "$SOURCE" rev-parse --verify HEAD 2>/dev/null || true)
 NEW_SOURCE_HEAD=""
-# Power loss between the two venv moves leaves $ROOT/venv missing
-# and .venv-previous the only healthy environment; restore it
-# instead of deleting it as stale.
-if [[ ! -d $ROOT/venv && -d $PREVIOUS_VENV ]]; then
-  mv "$PREVIOUS_VENV" "$ROOT/venv"
-fi
-rm -rf "$PREVIOUS_VENV"
 # Complete rollback set: every path the update can create, replace or
 # re-own. Absence is recorded too, so a file the failed update created
 # (fetch units, test policy, venv stamp) is removed again instead of
@@ -474,6 +467,158 @@ MANAGED_PATHS=(
   /etc/moory/test-execution.json
   /etc/moory/test-resources.json
 )
+# --- Power-loss journal -------------------------------------------------
+# The in-process rollback cannot run when power dies mid-update, and
+# the next update used to back up the mixed half-new state as if it
+# were the previous version (and orphan the old backup in /root).
+# A tiny fsynced journal beside the maintenance lock records the
+# backup location and phase before the first mutation; the next
+# update run recovers from it before taking any new backup.
+UPDATE_JOURNAL=${MOORY_UPDATE_JOURNAL:-/var/lib/moory/update-journal/journal}
+write_journal() {
+  local phase=$1 journal_dir=${UPDATE_JOURNAL%/*} tmp
+  [[ $journal_dir != "$UPDATE_JOURNAL" && ! -L $journal_dir ]] || return 1
+  install -d -o root -g root -m 700 "$journal_dir" || return 1
+  tmp=$(mktemp "$journal_dir/.journal.XXXXXX") || return 1
+  {
+    printf 'phase=%s\n' "$phase"
+    printf 'backup=%s\n' "$BACKUP"
+    printf 'root=%s\n' "$ROOT"
+    printf 'old_head=%s\n' "$OLD_SOURCE_HEAD"
+    printf 'new_head=%s\n' "$NEW_SOURCE_HEAD"
+    printf 'venv_swapped=%s\n' "$VENV_SWAPPED"
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 600 "$tmp"
+  python3 - "$tmp" "$journal_dir" <<'PYEOF' || { rm -f "$tmp"; return 1; }
+import os
+import sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+PYEOF
+  mv "$tmp" "$UPDATE_JOURNAL" || return 1
+  python3 - "$journal_dir" <<'PYEOF'
+import os
+import sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+PYEOF
+}
+restore_managed_paths() {
+  local backup=$1 ok=1 index path
+  for index in "${!MANAGED_PATHS[@]}"; do
+    path=${MANAGED_PATHS[$index]}
+    rm -rf "$path" || ok=0
+    if [[ ! -e $backup/$index.absent ]]; then
+      mkdir -p "$(dirname "$path")" || ok=0
+      cp -a "$backup/$index" "$path" || ok=0
+    fi
+  done
+  (( ok == 1 ))
+}
+prove_restored_healthy() {
+  local deadline=$((SECONDS + 60))
+  systemctl daemon-reload || return 1
+  if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
+    systemctl restart moory-test-broker || return 1
+  fi
+  systemctl restart moory || return 1
+  # Prove the restored runtime, not just that files were copied back.
+  while (( SECONDS < deadline )); do
+    if [[ -x /usr/local/lib/moory/healthcheck.sh ]] \
+        && /usr/local/lib/moory/healthcheck.sh --local >/dev/null 2>&1; then
+      return 0
+    fi
+    if systemctl is-failed --quiet moory 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  return 1
+}
+reset_source_if_downloaded() {
+  # Put the source checkout back too, but only when it is exactly the
+  # downloaded commit with a clean tree; never discard operator work.
+  local old_head=$1 new_head=$2
+  if [[ -n $old_head && -n $new_head && $old_head != "$new_head" \
+      && $(git -C "$SOURCE" rev-parse --verify HEAD 2>/dev/null || true) == "$new_head" \
+      && -z $(git -C "$SOURCE" status --porcelain 2>/dev/null) ]]; then
+    git -C "$SOURCE" reset --hard "$old_head" >/dev/null
+  fi
+}
+recover_interrupted_update() {
+  [[ -f $UPDATE_JOURNAL && ! -L $UPDATE_JOURNAL ]] || return 0
+  local phase="" backup="" journal_root="" old_head="" new_head=""
+  local key value
+  while IFS='=' read -r key value; do
+    case "$key" in
+      phase) phase=$value ;;
+      backup) backup=$value ;;
+      root) journal_root=$value ;;
+      old_head) old_head=$value ;;
+      new_head) new_head=$value ;;
+    esac
+  done < "$UPDATE_JOURNAL"
+  if [[ $journal_root != "$ROOT" \
+      || ! $backup =~ ^/root/moory-update-backup\.[A-Za-z0-9]+$ \
+      || ! -d $backup || -L $backup ]]; then
+    echo "Interrupted-update journal is invalid ($UPDATE_JOURNAL); refusing to back up a possibly mixed state. Inspect it and $backup, then remove the journal to proceed." >&2
+    exit 1
+  fi
+  if [[ $phase == committed ]]; then
+    # The new version already proved healthy; only cleanup was lost.
+    rm -rf "$backup" "$UPDATE_JOURNAL"
+    return 0
+  fi
+  say "Recovering from an interrupted update; restoring the previous version first..."
+  local ok=1
+  restore_managed_paths "$backup" || ok=0
+  if [[ -d $PREVIOUS_VENV ]]; then
+    rm -rf "$ROOT/venv" || ok=0
+    mv "$PREVIOUS_VENV" "$ROOT/venv" || ok=0
+  elif [[ ! -d $ROOT/venv ]]; then
+    ok=0
+  fi
+  local orphan
+  for orphan in "$ROOT"/.venv-next.*; do
+    [[ -e $orphan && ! -L $orphan ]] && rm -rf "$orphan"
+  done
+  reset_source_if_downloaded "$old_head" "$new_head" || ok=0
+  if (( ok == 1 )) && prove_restored_healthy; then
+    rm -rf "$backup" "$UPDATE_JOURNAL"
+    say "Previous version restored and healthy; continuing with the update."
+    return 0
+  fi
+  echo "Recovery from the interrupted update could not prove the previous version healthy. Journal and backup kept ($UPDATE_JOURNAL, $backup); fix the service, then run the update again to retry recovery." >&2
+  exit 1
+}
+cleanup_orphan_backups() {
+  # Backups no journal points at (crash during backup, or the old
+  # updater's leftovers) must not pile up in /root forever.  The
+  # maintenance lock is held, so no live update owns them.
+  local orphan
+  for orphan in /root/moory-update-backup.*; do
+    if [[ -d $orphan && ! -L $orphan ]]; then
+      rm -rf "$orphan"
+    fi
+  done
+  for orphan in "$ROOT"/.venv-next.*; do
+    if [[ -e $orphan && ! -L $orphan ]]; then
+      rm -rf "$orphan"
+    fi
+  done
+}
+recover_interrupted_update
+cleanup_orphan_backups
+# Power loss between the two venv moves leaves $ROOT/venv missing
+# and .venv-previous the only healthy environment; restore it
+# instead of deleting it as stale.
+if [[ ! -d $ROOT/venv && -d $PREVIOUS_VENV ]]; then
+  mv "$PREVIOUS_VENV" "$ROOT/venv"
+fi
+rm -rf "$PREVIOUS_VENV"
+BACKUP=$(mktemp -d /root/moory-update-backup.XXXXXX)
 for index in "${!MANAGED_PATHS[@]}"; do
   path=${MANAGED_PATHS[$index]}
   if [[ -e $path || -L $path ]]; then
@@ -482,17 +627,14 @@ for index in "${!MANAGED_PATHS[@]}"; do
     : > "$BACKUP/$index.absent"
   fi
 done
+# Journal before the first mutation (download included): from here
+# on, a power loss is recoverable by the next update run.
+write_journal prepared \
+  || { echo "Could not write the update journal; no changes made." >&2; exit 1; }
 rollback() {
-  local ok=1 index path deadline
+  local ok=1
   [[ -z $NEXT_VENV ]] || rm -rf "$NEXT_VENV" || ok=0
-  for index in "${!MANAGED_PATHS[@]}"; do
-    path=${MANAGED_PATHS[$index]}
-    rm -rf "$path" || ok=0
-    if [[ ! -e $BACKUP/$index.absent ]]; then
-      mkdir -p "$(dirname "$path")" || ok=0
-      cp -a "$BACKUP/$index" "$path" || ok=0
-    fi
-  done
+  restore_managed_paths "$BACKUP" || ok=0
   if (( VENV_SWAPPED )); then
     if [[ -d $PREVIOUS_VENV ]]; then
       rm -rf "$ROOT/venv" || ok=0
@@ -501,33 +643,9 @@ rollback() {
       ok=0
     fi
   fi
-  # Put the source checkout back too, but only when it is exactly the
-  # downloaded commit with a clean tree; never discard operator work.
-  if [[ -n $OLD_SOURCE_HEAD && -n $NEW_SOURCE_HEAD \
-      && $OLD_SOURCE_HEAD != "$NEW_SOURCE_HEAD" \
-      && $(git -C "$SOURCE" rev-parse --verify HEAD 2>/dev/null || true) == "$NEW_SOURCE_HEAD" \
-      && -z $(git -C "$SOURCE" status --porcelain 2>/dev/null) ]]; then
-    git -C "$SOURCE" reset --hard "$OLD_SOURCE_HEAD" >/dev/null || ok=0
-  fi
-  systemctl daemon-reload || ok=0
-  if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
-    systemctl restart moory-test-broker || ok=0
-  fi
-  systemctl restart moory || ok=0
-  # Prove the restored runtime, not just that files were copied back.
-  deadline=$((SECONDS + 60))
-  while (( SECONDS < deadline )); do
-    if [[ -x /usr/local/lib/moory/healthcheck.sh ]] \
-        && /usr/local/lib/moory/healthcheck.sh --local >/dev/null 2>&1; then
-      (( ok == 1 ))
-      return
-    fi
-    if systemctl is-failed --quiet moory 2>/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  return 1
+  reset_source_if_downloaded "$OLD_SOURCE_HEAD" "$NEW_SOURCE_HEAD" || ok=0
+  prove_restored_healthy || ok=0
+  (( ok == 1 ))
 }
 fail_update() {
   local message=$1 status=${2:-1}
@@ -537,8 +655,11 @@ fail_update() {
   printf 'Update failed: %s\n' "$message"
   say "Restoring the previous version..."
   if rollback; then
+    rm -rf "$BACKUP" "$UPDATE_JOURNAL"
     say "Previous version restored and healthy."
   else
+    # Keep journal + backup: the next update retries recovery
+    # instead of backing up this mixed state as the previous one.
     printf '✘ Rollback finished but the previous version is not proven healthy. Inspect: journalctl -u moory -n 50 --no-pager\n' >&3
     printf '%s\n' "Rollback finished but the previous version is not proven healthy."
   fi
@@ -576,6 +697,7 @@ run_step Download 1 "$DOWNLOAD_TOTAL" "applying download" \
   git -C "$SOURCE" merge --ff-only origin/main \
   || fail_update "Download failed while applying the latest Moory." $?
 NEW_SOURCE_HEAD=$(git -C "$SOURCE" rev-parse --verify HEAD)
+write_journal downloaded || fail_update "Could not update the update journal." 1
 render_bar Download "$DOWNLOAD_TOTAL" "$DOWNLOAD_TOTAL" "download complete"
 next_bar_line
 # Fast path: dependencies unchanged, keep the current venv and copy
@@ -622,6 +744,7 @@ else
   # Flag before the first mv: an interrupt between the two moves
   # must still roll the old venv back instead of orphaning it.
   VENV_SWAPPED=1
+  write_journal venv-swapping || fail_update "Could not update the update journal." 1
   mv "$ROOT/venv" "$PREVIOUS_VENV"
   mv "$NEXT_VENV" "$ROOT/venv"
   # Console scripts keep the staging path in their shebangs; rewrite
@@ -788,9 +911,12 @@ if (( HEALTHY != 1 )); then
   fail_update "Updated runtime failed end-to-end health checks; restoring the previous runtime" 1
 fi
 render_bar Install "$STEP_FINISH" "$INSTALL_TOTAL" "finishing up"
+# The new version proved healthy: mark committed before cleanup, so
+# a power loss here is recognised as finished, not rolled back.
+write_journal committed || true
 if (( VENV_SWAPPED )); then rm -rf "$PREVIOUS_VENV"; fi
 VENV_SWAPPED=0
-rm -rf "$BACKUP"; trap - ERR INT TERM
+rm -rf "$BACKUP" "$UPDATE_JOURNAL"; trap - ERR INT TERM
 # Record the exact source now running (update tracks main) in install.env
 # and the install manifest, preserving every other install.env key, so a
 # later transfer pins to this commit. Best-effort: the update is already

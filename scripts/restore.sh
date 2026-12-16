@@ -1,6 +1,36 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 [[ ${EUID} -eq 0 ]] || { echo "Run as root" >&2; exit 1; }
+# One install/update at a time: concurrent maintenance can swap the
+# venv, app and units under each other. The lock is held on fd 9 for
+# the whole process; child installers inherit the marker (and fd), so
+# bootstrap -> installer and update -> lab update do not deadlock.
+acquire_maintenance_lock() {
+  [[ ${MOORY_MAINTENANCE_LOCK_HELD:-} == 1 ]] && return 0
+  command -v flock >/dev/null 2>&1 || {
+    echo "flock is required; no changes made" >&2; exit 1; }
+  # /run/lock is not reliably writable by root on every host (it can
+  # be a sticky, host-owned directory in a container), which made
+  # option 5 fail before the update even started. Keep the lock in
+  # Moory's own root-only state directory instead.
+  local lock=${MOORY_MAINTENANCE_LOCK:-/var/lib/moory/maintenance.lock}
+  local lock_dir=${lock%/*}
+  [[ $lock_dir != "$lock" && ! -L $lock_dir ]] || {
+    echo "Unsafe Moory maintenance lock path: $lock" >&2; exit 1; }
+  if [[ ! -d $lock_dir ]]; then
+    if [[ $EUID -eq 0 ]]; then
+      install -d -o root -g root -m 700 "$lock_dir"
+    else
+      mkdir -p "$lock_dir"
+    fi
+  fi
+  exec 9>"$lock"
+  flock -n 9 || {
+    echo "Another Moory install or update is already running." >&2
+    exit 1; }
+  export MOORY_MAINTENANCE_LOCK_HELD=1
+}
+acquire_maintenance_lock
 INSTALL_CONFIG=/etc/moory/install.env
 [[ -r $INSTALL_CONFIG ]] || { echo "Moory install configuration was not found" >&2; exit 1; }
 set -a
