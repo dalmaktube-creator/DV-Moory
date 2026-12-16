@@ -428,6 +428,13 @@ class AdmissionCacheTests(unittest.TestCase):
         try:
             with patch.object(self.m, "_get_symbol_index_inner",
                               fake_inner):
+                release.set()
+                single = asyncio.run(self.m.mcp.call_tool(
+                    "find_symbol",
+                    {"project": "queue-demo", "name": "thing"}))
+                self.assertTrue(self._payload(single)["ok"],
+                                single.content[0].text[:500])
+                building.clear(); release.clear()
                 heavy, light, results = asyncio.run(scenario())
         finally:
             release.set()
@@ -451,10 +458,14 @@ class AdmissionCacheTests(unittest.TestCase):
         cap = getattr(self.m, "_MAX_INFLIGHT_CALLS", 14)
         release, holder = self._hold_project_lock("queue-demo")
         async def scenario():
-            tasks = [asyncio.create_task(self.m.mcp.call_tool(
-                "checkout_branch",
-                {"project": "queue-demo", "branch": "main"}))
-                for _ in range(20)]
+            tasks = []
+            for _ in range(20):
+                tasks.append(asyncio.create_task(self.m.mcp.call_tool(
+                    "checkout_branch",
+                    {"project": "queue-demo", "branch": "main"})))
+                # Let each waiter reach the lock queue and park
+                # before the next admission decision.
+                await asyncio.sleep(0.03)
             deadline = asyncio.get_event_loop().time() + 5
             while sum(t.done() for t in tasks) < 20 - cap:
                 if asyncio.get_event_loop().time() > deadline:
