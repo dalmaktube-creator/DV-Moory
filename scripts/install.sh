@@ -234,6 +234,22 @@ case "${MOORY_UNATTENDED:-}" in
 esac
 [[ -z $ANSWER_FILE ]] || UNATTENDED=1
 
+# One install/update at a time: concurrent maintenance can swap the
+# venv, app and units under each other. The lock is held on fd 9 for
+# the whole process; child installers inherit the marker (and fd), so
+# bootstrap -> installer and update -> lab update do not deadlock.
+acquire_maintenance_lock() {
+  [[ ${MOORY_MAINTENANCE_LOCK_HELD:-} == 1 ]] && return 0
+  command -v flock >/dev/null 2>&1 || {
+    echo "flock is required; no changes made" >&2; exit 1; }
+  exec 9>"${MOORY_MAINTENANCE_LOCK:-/run/lock/moory-maintenance.lock}"
+  flock -n 9 || {
+    echo "Another Moory install or update is already running." >&2
+    exit 1; }
+  export MOORY_MAINTENANCE_LOCK_HELD=1
+}
+acquire_maintenance_lock
+
 config_value() {
   local key=$1
   [[ -r $INSTALL_CONFIG ]] || return 0
@@ -464,6 +480,71 @@ if [[ -r $INSTALL_CONFIG ]]; then
   done < "$INSTALL_CONFIG"
 fi
 
+
+# --- Fresh-install preflight (before apt or any system change) -------
+# Fail early and clearly on a server that cannot run Moory, instead of
+# half-installing and failing in setup: source completeness, disk,
+# memory, systemd, and (on a fresh install) the ports Moory/Caddy need.
+# A reinstall keeps its running services, so its ports are not judged.
+preflight_install() {
+  local required ancestor available_kb mem_kb listener
+  for required in requirements.lock src/moory/server.py \
+      scripts/healthcheck.sh scripts/moory scripts/moory-setup \
+      systemd/moory.service systemd/moory-fetch.service \
+      systemd/moory-fetch.timer systemd/moory-test-broker.service \
+      systemd/moory-tests.slice; do
+    [[ -f $SOURCE_DIR/$required ]] \
+      || die "Install source is incomplete: missing $required"
+  done
+  command -v systemctl >/dev/null 2>&1 \
+    || die "systemd (systemctl) is required but was not found"
+  case "${MOORY_HEALTHCHECK_PUBLIC:-}" in
+    ''|0|false|1|true) ;;
+    *) die "MOORY_HEALTHCHECK_PUBLIC must be 0, 1, true or false" ;;
+  esac
+  for ancestor in "$ROOT" /usr/local/lib; do
+    while [[ ! -d $ancestor ]]; do ancestor=$(dirname "$ancestor"); done
+    available_kb=$(df -Pk "$ancestor" 2>/dev/null \
+      | awk 'NR == 2 {print $4}')
+    [[ $available_kb =~ ^[0-9]+$ ]] || continue
+    (( available_kb >= 1048576 )) \
+      || die "At least 1 GiB free disk is required on $ancestor"
+  done
+  if [[ -r /proc/meminfo ]]; then
+    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    if [[ $mem_kb =~ ^[0-9]+$ ]] && (( mem_kb < 524288 )); then
+      die "At least 512 MiB RAM is required"
+    fi
+  fi
+  if [[ ! -r $INSTALL_CONFIG \
+      && ! -f /etc/systemd/system/moory.service ]]; then
+    port_in_use() {
+      local port=$1
+      if command -v ss >/dev/null 2>&1; then
+        listener=$(ss -H -ltnp "sport = :$port" 2>/dev/null || true)
+        [[ -n $listener ]] || return 1
+        printf '%s' "$listener"
+        return 0
+      fi
+      (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 1
+      printf 'unknown listener'
+    }
+    if listener=$(port_in_use "$PORT"); then
+      die "Local MCP port $PORT is already in use: $listener"
+    fi
+    if [[ -n $DOMAIN && ${CADDY_CONFIGURED:-1} != 0 ]] \
+        && listener=$(port_in_use "$HTTPS_PORT"); then
+      # An existing Caddy may already own the HTTPS port; the setup
+      # adds Moory's site to it. Anything else would block Caddy.
+      [[ $listener == *'"caddy"'* ]] \
+        || die "Public HTTPS port $HTTPS_PORT is already in use: $listener"
+    fi
+  fi
+  printf 'Preflight: ok (root=%s port=%s https_port=%s)\n' \
+    "$ROOT" "$PORT" "$HTTPS_PORT" >>"$MQ_LOG"
+}
+preflight_install
+
 export DEBIAN_FRONTEND=noninteractive
 install_packages() {
   apt-get update && NEEDRESTART_MODE=l apt-get install --no-upgrade -y python3 python3-venv python3-pip git openssh-client curl ca-certificates openssl age iproute2 && "$SOURCE_DIR/scripts/ensure-caddy.sh"
@@ -523,7 +604,7 @@ install_python_env() {
   # a+rX: the sandbox DynamicUser must read pyvenv.cfg and
   # site-packages; a strict root umask would leave the venv
   # 640/750 root-owned and every package import would fail.
-  python3 -m venv "$ROOT/venv" && "$ROOT/venv/bin/pip" install --upgrade pip && "$ROOT/venv/bin/pip" install -r "$SOURCE_DIR/requirements.lock" && chmod -R a+rX "$ROOT/venv"
+  python3 -m venv "$ROOT/venv" && "$ROOT/venv/bin/pip" install --require-hashes -r "$SOURCE_DIR/requirements.lock" && "$ROOT/venv/bin/pip" check && chmod -R a+rX "$ROOT/venv"
 }
 mq_run Install 1 4 "installing Python dependencies" install_python_env
 mq_bar Install 2 4 "installing Moory files"
@@ -615,6 +696,31 @@ else
   mq_bar Install 3 4 "configuring Moory"; mq_finish_line
   run_setup
 fi
+
+
+# Health gate: setup returning success is not proof Moory serves.
+# Poll the installed local health check (public only when explicitly
+# requested, so a staged install before DNS cutover still passes on
+# local health) and record the manifest only once it is healthy.
+mq_bar Install 3 4 "health check"
+HEALTH_ARGS=(--local)
+case "${MOORY_HEALTHCHECK_PUBLIC:-}" in
+  1|true) HEALTH_ARGS=(--public) ;;
+esac
+HEALTHY=0
+health_deadline=$((SECONDS + 60))
+while (( SECONDS < health_deadline )); do
+  if /usr/local/lib/moory/healthcheck.sh "${HEALTH_ARGS[@]}" \
+      >>"$MQ_LOG" 2>&1; then
+    HEALTHY=1
+    break
+  fi
+  if systemctl is-failed --quiet moory 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+(( HEALTHY == 1 )) || die "Moory was installed but the health check failed; inspect: journalctl -u moory -n 50 --no-pager"
 
 # Install manifest: the exact source this server runs, recorded after a
 # successful setup. A transfer pins the new server to source_commit

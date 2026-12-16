@@ -167,9 +167,16 @@ class ReuseDecisionTests(unittest.TestCase):
                 'tomli==9.9.9; python_version < "3.11"\n',
                 encoding="utf-8")
             self.assertFalse(self.can_reuse("abc", "abc"))
-        # Unknown marker forms fail closed to the full path.
+        # The full hashed lock carries sys_platform / python_full_version
+        # markers and hash continuations; they are evaluated, while
+        # unknown marker forms still fail closed to the full path.
         self.lock.write_text(
-            'demo-pkg==1.2.3; sys_platform == "linux"\n',
+            'demo-pkg==1.2.3; sys_platform == "linux" \\\n'
+            '    --hash=sha256:' + 'a' * 64 + '\n',
+            encoding="utf-8")
+        self.assertTrue(self.can_reuse("abc", "abc"))
+        self.lock.write_text(
+            'demo-pkg==1.2.3; unknown_marker == "x"\n',
             encoding="utf-8")
         self.assertFalse(self.can_reuse("abc", "abc"))
 

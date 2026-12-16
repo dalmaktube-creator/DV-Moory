@@ -11,6 +11,22 @@ ROOT=${MOORY_ROOT:-/srv/moory}
 [[ $ROOT =~ ^/srv/[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ && ! -L $ROOT ]] || { echo "Unsafe Moory root" >&2; exit 1; }
 [[ -d $SOURCE/.git ]] || { echo "Moory source checkout was not found at /opt/moory" >&2; exit 1; }
 
+# One install/update at a time: concurrent maintenance can swap the
+# venv, app and units under each other. The lock is held on fd 9 for
+# the whole process; child installers inherit the marker (and fd), so
+# bootstrap -> installer and update -> lab update do not deadlock.
+acquire_maintenance_lock() {
+  [[ ${MOORY_MAINTENANCE_LOCK_HELD:-} == 1 ]] && return 0
+  command -v flock >/dev/null 2>&1 || {
+    echo "flock is required; no changes made" >&2; exit 1; }
+  exec 9>"${MOORY_MAINTENANCE_LOCK:-/run/lock/moory-maintenance.lock}"
+  flock -n 9 || {
+    echo "Another Moory install or update is already running." >&2
+    exit 1; }
+  export MOORY_MAINTENANCE_LOCK_HELD=1
+}
+acquire_maintenance_lock
+
 # Quiet update output: the full log goes to a size-capped file under
 # $ROOT/logs/update (newest 5 files, 5 MiB total, 1 MiB each; older
 # logs are deleted automatically), while the terminal shows only two
@@ -225,41 +241,139 @@ venv_matches_lock() {
   "$1" - "$2" <<'PYEOF'
 import importlib.metadata
 import operator
+import platform
 import re
 import sys
 
 OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt,
        ">=": operator.ge, "==": operator.eq, "!=": operator.ne}
+ENV = {
+    "python_version": ".".join(map(str, sys.version_info[:2])),
+    "python_full_version": ".".join(map(str, sys.version_info[:3])),
+    "sys_platform": sys.platform,
+    "platform_python_implementation": platform.python_implementation(),
+    "implementation_name": sys.implementation.name,
+    "os_name": __import__("os").name,
+    "platform_machine": platform.machine(),
+    "extra": "",
+}
+TOKEN = re.compile(
+    r"\s*(?:(?P<lp>\()|(?P<rp>\))|(?P<op><=|>=|==|!=|<|>)|"
+    r"(?P<word>and|or|not|in)\b|"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)|"
+    r"(?P<string>'[^']*'|\"[^\"]*\"))")
 
 
 def marker_applies(marker):
-    # Only python_version comparisons are understood (the lock's
-    # tomli line); anything else fails closed so the full path runs
-    # instead of reusing a venv that may not match the lock.
-    for part in marker.split(" and "):
-        match = re.fullmatch(
-            r"python_version\s*(<=|>=|==|!=|<|>)\s*['\"]([0-9.]+)['\"]",
-            part.strip())
+    # Evaluate the marker forms uv emits in the full hashed lock.
+    # Anything unrecognised fails closed (full rebuild), never reuse.
+    tokens = []
+    pos = 0
+    while pos < len(marker):
+        match = TOKEN.match(marker, pos)
         if not match:
             return None
-        want = tuple(int(p) for p in match.group(2).split("."))
-        have = sys.version_info[:len(want)]
-        if not OPS[match.group(1)](have, want):
-            return False
-    return True
+        pos = match.end()
+        kind = match.lastgroup
+        value = match.group(kind)
+        if kind == "string":
+            value = value[1:-1]
+        tokens.append((kind, value))
+    index = 0
+
+    def peek():
+        return tokens[index] if index < len(tokens) else (None, None)
+
+    def take(kind=None, value=None):
+        nonlocal index
+        got = peek()
+        if (kind and got[0] != kind) or (value and got[1] != value):
+            raise ValueError
+        index += 1
+        return got[1]
+
+    def version(value):
+        parts = value.split(".")
+        if not all(part.isdigit() for part in parts):
+            raise ValueError
+        return tuple(int(part) for part in parts)
+
+    def compare(left_name, op, right):
+        if left_name not in ENV:
+            raise ValueError
+        left = ENV[left_name]
+        if left_name in ("python_version", "python_full_version"):
+            left_v, right_v = version(left), version(right)
+            width = max(len(left_v), len(right_v))
+            left_v += (0,) * (width - len(left_v))
+            right_v += (0,) * (width - len(right_v))
+            return OPS[op](left_v, right_v)
+        if op not in ("==", "!="):
+            raise ValueError
+        return OPS[op](left, right)
+
+    def primary():
+        if peek() == ("word", "not"):
+            take("word", "not")
+            return not primary()
+        if peek()[0] == "lp":
+            take("lp")
+            value = expression()
+            take("rp")
+            return value
+        left = take("name")
+        op = take("op")
+        right = take("string")
+        return compare(left, op, right)
+
+    def conjunction():
+        value = primary()
+        while peek() == ("word", "and"):
+            take("word", "and")
+            value = primary() and value
+        return value
+
+    def expression():
+        value = conjunction()
+        while peek() == ("word", "or"):
+            take("word", "or")
+            value = conjunction() or value
+        return value
+
+    try:
+        value = expression()
+        if index != len(tokens):
+            return None
+        return value
+    except (ValueError, IndexError):
+        return None
 
 
+# Join backslash continuations (the --hash lines) into one logical
+# requirement, dropping comment lines.
+logical = []
+pending = ""
 for raw in open(sys.argv[1], encoding="utf-8"):
     line = raw.strip()
-    if not line or line.startswith("#"):
+    if not pending and (not line or line.startswith("#")):
         continue
+    if line.endswith("\\"):
+        pending += line[:-1].strip() + " "
+        continue
+    logical.append(pending + line)
+    pending = ""
+if pending:
+    sys.exit(1)
+
+for line in logical:
     match = re.fullmatch(
-        r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;]+)(?:\s*;\s*(.+))?",
+        r"([A-Za-z0-9_.-]+)(?:\[[^]]+])?==([^\s;\\]+)"
+        r"(?:\s*;\s*(.+?))?(?:\s+--hash=sha256:[0-9a-f]{64})*",
         line)
     if not match:
         sys.exit(1)
     if match.group(3):
-        applies = marker_applies(match.group(3))
+        applies = marker_applies(match.group(3).strip())
         if applies is None:
             sys.exit(1)
         if not applies:
@@ -316,6 +430,8 @@ BACKUP=$(mktemp -d /root/moory-update-backup.XXXXXX)
 NEXT_VENV=""
 PREVIOUS_VENV="$ROOT/.venv-previous"
 VENV_SWAPPED=0
+OLD_SOURCE_HEAD=$(git -C "$SOURCE" rev-parse --verify HEAD 2>/dev/null || true)
+NEW_SOURCE_HEAD=""
 # Power loss between the two venv moves leaves $ROOT/venv missing
 # and .venv-previous the only healthy environment; restore it
 # instead of deleting it as stale.
@@ -323,37 +439,80 @@ if [[ ! -d $ROOT/venv && -d $PREVIOUS_VENV ]]; then
   mv "$PREVIOUS_VENV" "$ROOT/venv"
 fi
 rm -rf "$PREVIOUS_VENV"
-cp -a "$ROOT/app" "$BACKUP/app"
-cp -a /etc/systemd/system/moory-test-broker.service "$BACKUP/moory-test-broker.service" 2>/dev/null || true
-cp -a /etc/systemd/system/moory-tests.slice "$BACKUP/moory-tests.slice" 2>/dev/null || true
-cp -a /usr/local/bin/moory "$BACKUP/moory"
-cp -a /usr/local/bin/moory-setup "$BACKUP/moory-setup"
-cp -a /usr/local/bin/moory-configure-caddy "$BACKUP/moory-configure-caddy"
-cp -a /usr/local/lib/moory "$BACKUP/lib-moory"
-cp -a /etc/systemd/system/moory.service "$BACKUP/moory.service"
+# Complete rollback set: every path the update can create, replace or
+# re-own. Absence is recorded too, so a file the failed update created
+# (fetch units, test policy, venv stamp) is removed again instead of
+# lingering beside the restored runtime.
+MANAGED_PATHS=(
+  "$ROOT/app"
+  "$ROOT/venv/.moory-deps"
+  "$ROOT/config/projects.json"
+  /usr/local/bin/moory
+  /usr/local/bin/moory-setup
+  /usr/local/bin/moory-configure-caddy
+  /usr/local/lib/moory
+  /etc/systemd/system/moory.service
+  /etc/systemd/system/moory-fetch.service
+  /etc/systemd/system/moory-fetch.timer
+  /etc/systemd/system/moory-test-broker.service
+  /etc/systemd/system/moory-tests.slice
+  /etc/moory/test-execution.json
+  /etc/moory/test-resources.json
+)
+for index in "${!MANAGED_PATHS[@]}"; do
+  path=${MANAGED_PATHS[$index]}
+  if [[ -e $path || -L $path ]]; then
+    cp -a "$path" "$BACKUP/$index"
+  else
+    : > "$BACKUP/$index.absent"
+  fi
+done
 rollback() {
-  [[ -z $NEXT_VENV ]] || rm -rf "$NEXT_VENV"
+  local ok=1 index path deadline
+  [[ -z $NEXT_VENV ]] || rm -rf "$NEXT_VENV" || ok=0
+  for index in "${!MANAGED_PATHS[@]}"; do
+    path=${MANAGED_PATHS[$index]}
+    rm -rf "$path" || ok=0
+    if [[ ! -e $BACKUP/$index.absent ]]; then
+      mkdir -p "$(dirname "$path")" || ok=0
+      cp -a "$BACKUP/$index" "$path" || ok=0
+    fi
+  done
   if (( VENV_SWAPPED )); then
     if [[ -d $PREVIOUS_VENV ]]; then
-      rm -rf "$ROOT/venv"
-      mv "$PREVIOUS_VENV" "$ROOT/venv"
+      rm -rf "$ROOT/venv" || ok=0
+      mv "$PREVIOUS_VENV" "$ROOT/venv" || ok=0
+    else
+      ok=0
     fi
   fi
-  # Restore the whole app directory so modules added by the failed
-  # update do not linger beside the rolled-back server.
-  rm -f "$ROOT"/app/*.py
-  cp -a "$BACKUP/app/." "$ROOT/app/"
-  cp -a "$BACKUP/moory-test-broker.service" /etc/systemd/system/moory-test-broker.service 2>/dev/null || rm -f /etc/systemd/system/moory-test-broker.service
-  cp -a "$BACKUP/moory-tests.slice" /etc/systemd/system/moory-tests.slice 2>/dev/null || rm -f /etc/systemd/system/moory-tests.slice
-  cp -a "$BACKUP/moory" "$BACKUP/moory-setup" "$BACKUP/moory-configure-caddy" /usr/local/bin/
-  rm -rf /usr/local/lib/moory
-  cp -a "$BACKUP/lib-moory" /usr/local/lib/moory
-  cp -a "$BACKUP/moory.service" /etc/systemd/system/moory.service
-  systemctl daemon-reload
-  if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
-    systemctl restart moory-test-broker 2>/dev/null || true
+  # Put the source checkout back too, but only when it is exactly the
+  # downloaded commit with a clean tree; never discard operator work.
+  if [[ -n $OLD_SOURCE_HEAD && -n $NEW_SOURCE_HEAD \
+      && $OLD_SOURCE_HEAD != "$NEW_SOURCE_HEAD" \
+      && $(git -C "$SOURCE" rev-parse --verify HEAD 2>/dev/null || true) == "$NEW_SOURCE_HEAD" \
+      && -z $(git -C "$SOURCE" status --porcelain 2>/dev/null) ]]; then
+    git -C "$SOURCE" reset --hard "$OLD_SOURCE_HEAD" >/dev/null || ok=0
   fi
-  systemctl restart moory 2>/dev/null || true
+  systemctl daemon-reload || ok=0
+  if systemctl is-enabled --quiet moory-test-broker 2>/dev/null; then
+    systemctl restart moory-test-broker || ok=0
+  fi
+  systemctl restart moory || ok=0
+  # Prove the restored runtime, not just that files were copied back.
+  deadline=$((SECONDS + 60))
+  while (( SECONDS < deadline )); do
+    if [[ -x /usr/local/lib/moory/healthcheck.sh ]] \
+        && /usr/local/lib/moory/healthcheck.sh --local >/dev/null 2>&1; then
+      (( ok == 1 ))
+      return
+    fi
+    if systemctl is-failed --quiet moory 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  return 1
 }
 fail_update() {
   local message=$1 status=${2:-1}
@@ -362,7 +521,12 @@ fail_update() {
   printf '✘ %s\n' "$message" >&3
   printf 'Update failed: %s\n' "$message"
   say "Restoring the previous version..."
-  rollback
+  if rollback; then
+    say "Previous version restored and healthy."
+  else
+    printf '✘ Rollback finished but the previous version is not proven healthy. Inspect: journalctl -u moory -n 50 --no-pager\n' >&3
+    printf '%s\n' "Rollback finished but the previous version is not proven healthy."
+  fi
   close_update_log
   local detail=""
   detail=$(last_log_error)
@@ -396,6 +560,7 @@ run_step Download 0 "$DOWNLOAD_TOTAL" "fetching latest Moory" \
 run_step Download 1 "$DOWNLOAD_TOTAL" "applying download" \
   git -C "$SOURCE" merge --ff-only origin/main \
   || fail_update "Download failed while applying the latest Moory." $?
+NEW_SOURCE_HEAD=$(git -C "$SOURCE" rev-parse --verify HEAD)
 render_bar Download "$DOWNLOAD_TOTAL" "$DOWNLOAD_TOTAL" "download complete"
 next_bar_line
 # Fast path: dependencies unchanged, keep the current venv and copy
@@ -428,7 +593,7 @@ else
     || fail_update "Install failed while preparing the environment." $?
   chmod 755 "$NEXT_VENV"
   run_step Install 1 "$INSTALL_TOTAL" "installing dependencies" \
-    "$NEXT_VENV/bin/pip" install -r "$SOURCE/requirements.lock" \
+    "$NEXT_VENV/bin/pip" install --require-hashes -r "$SOURCE/requirements.lock" \
     || fail_update "Install failed while installing dependencies." $?
   # a+rX: the sandbox DynamicUser must read pyvenv.cfg and
   # site-packages (strict root umask leaves them 640/750).  An
@@ -452,6 +617,8 @@ else
     || fail_update "Install failed while finalising the environment." $?
   "$ROOT/venv/bin/pip" --version >/dev/null \
     || fail_update "Install failed while finalising the environment." $?
+  "$ROOT/venv/bin/pip" check >/dev/null \
+    || fail_update "Install failed: installed dependencies are inconsistent." $?
 fi
 # System dependency guarantee: installs from before `age` joined the
 # installer never got it and updates never added it, which broke
