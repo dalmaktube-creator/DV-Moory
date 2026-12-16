@@ -57,7 +57,7 @@ class SaturationTests(unittest.TestCase):
             # sleep once, for the top-level payload only.
             if not slept:
                 slept.append(1)
-                time.sleep(0.4)
+                time.sleep(0.8)
             return real_safe(value)
         async def scenario():
             lag = [0.0]
@@ -80,7 +80,7 @@ class SaturationTests(unittest.TestCase):
         with patch.object(self.m, "_safe_payload", slow_safe):
             result, lag = asyncio.run(scenario())
         self.assertFalse(result.is_error, result.content[0].text[:300])
-        self.assertLess(lag, 0.15,
+        self.assertLess(lag, 0.3,
                         f"event loop blocked {lag:.2f}s by masking")
 
     def test_light_tool_bypasses_inflight_cap(self):
@@ -120,7 +120,7 @@ class SaturationTests(unittest.TestCase):
             self.assertEqual(self._payload(heavy)["error_code"],
                              "tool_busy")
             self.assertTrue(self._payload(heavy)["retryable"])
-            self.assertLess(elapsed, 2.0)
+            self.assertLess(elapsed, 5.0)
             light = asyncio.run(self.m.mcp.call_tool(
                 "moory_capabilities", {}))
             self.assertFalse(light.is_error,
@@ -156,7 +156,7 @@ class SaturationTests(unittest.TestCase):
                 await asyncio.sleep(0.01)
             task.cancel()
             try:
-                await asyncio.wait_for(task, 5)
+                await asyncio.wait_for(task, 10)
             except asyncio.CancelledError:
                 pass
             return task

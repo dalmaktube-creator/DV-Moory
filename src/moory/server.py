@@ -2163,8 +2163,12 @@ def run_git(
         try:
             _deadline = time.monotonic() + timeout
             while True:
+                _remaining = _deadline - time.monotonic()
+                if _remaining <= 0 and not _cancel_requested():
+                    raise subprocess.TimeoutExpired("git", timeout)
                 try:
-                    returncode = proc.wait(timeout=0.2)
+                    returncode = proc.wait(
+                        timeout=min(0.2, max(_remaining, 0.01)))
                     break
                 except subprocess.TimeoutExpired:
                     if _cancel_requested():
