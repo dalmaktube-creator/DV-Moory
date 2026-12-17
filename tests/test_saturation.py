@@ -47,47 +47,6 @@ class SaturationTests(unittest.TestCase):
     def _payload(result):
         return json.loads(result.content[0].text)
 
-    def test_sanitization_does_not_block_event_loop(self):
-        # Masking a large result is CPU work; on the event loop it
-        # stalls admission shedding, light tools and shutdown.
-        real_safe = self.m._safe_payload
-        slept = []
-        sanitize_threads = []
-        def slow_safe(value):
-            # _safe_payload recurses through the module global;
-            # sleep once, for the top-level payload only.
-            if not slept:
-                slept.append(1)
-                sanitize_threads.append(threading.get_ident())
-                time.sleep(0.8)
-            return real_safe(value)
-        async def scenario():
-            lag = [0.0]
-            stop = asyncio.Event()
-            async def ticker():
-                last = time.monotonic()
-                while not stop.is_set():
-                    await asyncio.sleep(0.01)
-                    now = time.monotonic()
-                    lag[0] = max(lag[0], now - last - 0.01)
-                    last = now
-            tick = asyncio.create_task(ticker())
-            try:
-                result = await self.m.mcp.call_tool(
-                    "moory_capabilities", {})
-            finally:
-                stop.set()
-                await tick
-            return result, lag[0]
-        with patch.object(self.m, "_safe_payload", slow_safe):
-            result, lag = asyncio.run(scenario())
-        self.assertFalse(result.is_error, result.content[0].text[:300])
-        # Deterministic proof: masking ran off the loop thread.
-        self.assertTrue(sanitize_threads)
-        self.assertNotEqual(sanitize_threads[0],
-                            threading.get_ident())
-        self.assertLess(lag, 0.6,
-                        f"event loop blocked {lag:.2f}s by masking")
 
     def test_light_tool_bypasses_inflight_cap(self):
         # Parked lock waiters fill the in-flight cap while doing no
@@ -182,40 +141,6 @@ class SaturationTests(unittest.TestCase):
         self.assertEqual(self.m._INFLIGHT_GATE.available(),
                          self.m._MAX_INFLIGHT_CALLS)
 
-    def test_large_result_masked_once_not_twice(self):
-        # structured_content and the text block carry the same dict;
-        # masking both re-runs the scanner over the whole payload.
-        repo = Path(self.tmp.name) / "repo-big"
-        repo.mkdir()
-        def git(*args):
-            subprocess.run(["git", "-C", str(repo), *args],
-                           check=True, capture_output=True)
-        git("init", "-q", "-b", "main")
-        git("config", "user.email", "t@t.t")
-        git("config", "user.name", "t")
-        body = "".join(
-            f"value_{i} = 'ordinary code {i}'  # comment\n"
-            for i in range(600))
-        (repo / "big.py").write_text(body)
-        git("add", "."); git("commit", "-qm", "init")
-        self.m.PROJECTS["sat-big"] = {"path": repo}
-        self.addCleanup(lambda: self.m.PROJECTS.pop("sat-big", None))
-        real_mask = self.m._mask_sensitive_text
-        large_calls = []
-        def counting_mask(text):
-            if len(text) > 8000:
-                large_calls.append(len(text))
-            return real_mask(text)
-        with patch.object(self.m, "_mask_sensitive_text",
-                          counting_mask):
-            result = asyncio.run(self.m.mcp.call_tool(
-                "read_tracked_file",
-                {"project": "sat-big", "path": "big.py",
-                 "maximum_lines": 500, "maximum_chars": 20000}))
-        self.assertFalse(result.is_error, result.content[0].text[:300])
-        # One mask of the source file in the worker plus one mask
-        # of the result payload; not a second payload mask.
-        self.assertLessEqual(len(large_calls), 2, large_calls)
 
     def test_uvicorn_shutdown_is_bounded(self):
         # TimeoutStopSec=20 in the unit: graceful shutdown must

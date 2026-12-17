@@ -2,7 +2,7 @@
 """Lightweight performance-regression bench for Moory's hot paths.
 
 Stdlib only, synthetic deterministic fixtures, no git/network/server:
-the CPU-bound Python work behind search result parsing, read masking,
+the CPU-bound Python work behind search result parsing,
 symbol indexing, repo_map rendering and admission park/resume.
 
 Each bench reports the best (minimum) per-op time over several rounds,
@@ -28,12 +28,11 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Budgets in milliseconds per op, calibrated 2026-12-16 from two
 # real CI runs (49920988272, 49921009155; best-of-5-rounds, run to
-# run spread under 9%): mask 90.5-90.8, search_parse 4.4-4.8,
+# run spread under 9%): search_parse 4.4-4.8,
 # symbol_index 95.1-100.5, repo_map 0.78-0.82, admission 6.7-6.9.
 # Budgets are ~4x the measured baseline (repo_map ~5x, sub-ms), so
 # only a multi-x regression trips them, never CI noise.
 BUDGETS_MS = {
-    "mask_200kb": 360.0,
     "search_parse_20k": 20.0,
     "symbol_index_60_files": 400.0,
     "repo_map_render": 4.0,
@@ -55,12 +54,6 @@ def _load_server():
     return server
 
 
-def mask_fixture() -> str:
-    lines = [
-        f"def handler_{i}(request, value={i}): return compute(request, value * {i % 97})"
-        for i in range(4000)
-    ]
-    return "\n".join(lines) + "\n"
 
 
 def search_records() -> list:
@@ -88,13 +81,9 @@ def symbol_texts() -> dict:
 
 def build_benches(server):
     """Return {name: (callable, reps_per_round)}; fixtures built once."""
-    text = mask_fixture()
     records = search_records()
     texts = symbol_texts()
     index, _stats = server._index_from_texts(texts, OrderedDict())
-
-    def mask():
-        server._mask_sensitive_text(text)
 
     def search_parse():
         for record in records:
@@ -117,7 +106,6 @@ def build_benches(server):
         handle.release_all()
 
     return {
-        "mask_200kb": (mask, 3),
         "search_parse_20k": (search_parse, 3),
         "symbol_index_60_files": (symbol_index, 2),
         "repo_map_render": (repo_map_render, 20),

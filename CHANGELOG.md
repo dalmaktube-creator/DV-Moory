@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Secret scanner/mask removed; saturation backpressure.** By
+  explicit operator decision the secret scanner and output masking
+  were removed entirely (tool output, reads, search, logs, patches,
+  commits and GitHub titles are no longer scanned or masked), after
+  masking on the event loop saturated the server under parallel
+  load. Overload now sheds fast with retryable `tool_busy`, light
+  tools bypass the in-flight cap, cancelled calls stop their worker
+  before slots are released, and uvicorn shutdown is bounded.
+
 ## 2.2.0 — 2026-12-16
 
 - **CI perf bench and coverage report.** The test job now runs a
