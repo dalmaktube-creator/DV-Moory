@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 — 2026-12-17
 
 - **Final-review hardening batch.** Maintenance lock now also covers
   uninstall and transfer freeze/rollback, and the test broker joins

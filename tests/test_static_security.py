@@ -16,7 +16,7 @@ _versions = {
 assert len(_versions) == 1, f"version drift across sources: {_versions}"
 
 required = [
-    'version="2.2.0"',
+    'version="3.0.0"',
     "branch_write_allowed",
     "writable_branches",
     "CREATE BRANCH",

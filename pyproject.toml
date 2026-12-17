@@ -1,6 +1,6 @@
 [project]
 name = "moory-mcp"
-version = "2.2.0"
+version = "3.0.0"
 description = "Self-hosted, security-hardened MCP server connecting AI agents to allowlisted Git repositories and curated GitHub APIs"
 requires-python = ">=3.10"
 dependencies = [
