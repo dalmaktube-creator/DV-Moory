@@ -1,4 +1,4 @@
-"""Package B: admission gate, mask cache, light search, symbol flight."""
+"""Package B: admission gate, light search, symbol flight."""
 import asyncio
 import importlib.util
 import json
@@ -31,19 +31,6 @@ class AdmissionCacheTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def test_mask_cache_identical_and_bounded(self):
-        text = ("ordinary code line with no secrets at all\n" * 400)
-        first = self.m._mask_sensitive_text_cached(text)
-        second = self.m._mask_sensitive_text_cached(text)
-        self.assertEqual(first, self.m._mask_sensitive_text(text))
-        self.assertEqual(first, second)
-        self.assertLessEqual(self.m._MASK_CACHE_BYTES,
-                             self.m._MASK_CACHE_MAX_BYTES)
-        secret = "moory_" + "a1b2c3d4_" + "x" * 43
-        masked, spans = self.m._mask_sensitive_text_cached(
-            text + secret + text)
-        self.assertNotIn(secret, masked)
-        self.assertTrue(spans)
 
     def test_heavy_gate_sheds_load_retryable(self):
         acquired = [self.m._HEAVY_GATE.acquire(blocking=False)
@@ -101,35 +88,6 @@ class AdmissionCacheTests(unittest.TestCase):
             "moory_capabilities", {}))
         self.assertFalse(result.is_error, result.content[0].text[:300])
 
-    def test_mask_cache_counts_spans_and_is_concurrent_safe(self):
-        secret = "moory_" + "a1b2c3d4_" + "x" * 43
-        text = (secret + "\n") * 200  # >4k chars, 200 spans
-        masked, spans = self.m._mask_sensitive_text_cached(text)
-        self.assertNotIn(secret, masked)
-        self.assertEqual(len(spans), 200)
-        self.assertGreater(
-            self.m._mask_cache_entry_size(masked, spans),
-            # Real span cost ~248 bytes; accounting must not
-            # undercount it or the 8MB cap holds ~23MB.
-            len(masked.encode()) + 200 * 200)
-        self.assertLessEqual(self.m._MASK_CACHE_BYTES,
-                             self.m._MASK_CACHE_MAX_BYTES)
-        errors = []
-        def hammer(n):
-            try:
-                for i in range(30):
-                    t = ("line %d %d ordinary\n" % (n, i)) * 300
-                    got = self.m._mask_sensitive_text_cached(t)
-                    assert got == self.m._mask_sensitive_text(t)
-            except AssertionError as e:
-                errors.append(e)
-        threads = [threading.Thread(target=hammer, args=(n,))
-                   for n in range(8)]
-        for t in threads: t.start()
-        for t in threads: t.join()
-        self.assertEqual(errors, [])
-        self.assertLessEqual(self.m._MASK_CACHE_BYTES,
-                             self.m._MASK_CACHE_MAX_BYTES)
 
     def test_symbol_waiter_deadline_starts_after_wait(self):
         # Regression: deadline included queueing time, so a waiter
@@ -347,14 +305,21 @@ class AdmissionCacheTests(unittest.TestCase):
         # park their slots, finish in FIFO order, and leak none.
         self._register_queue_projects()
         release, holder = self._hold_project_lock("queue-demo")
+        # Measure execution order inside the lock (via the
+        # confirmation error each waiter raises there), not
+        # response-return order, which thread scheduling may
+        # legitimately reorder after the lock is released.
         order = []
+        real_err = self.m._err
+        def recording_err(error_code, error, **kwargs):
+            if error_code == "confirmation_mismatch" and "queue-demo b" in error:
+                order.append(int(error.rsplit(" b", 1)[1].strip("'")))
+            return real_err(error_code, error, **kwargs)
         async def scenario():
             async def waiter(index):
-                result = await self.m.mcp.call_tool(
+                return await self.m.mcp.call_tool(
                     "checkout_branch",
-                    {"project": "queue-demo", "branch": "main"})
-                order.append(index)
-                return result
+                    {"project": "queue-demo", "branch": f"b{index}"})
             tasks = []
             for index in range(12):
                 tasks.append(asyncio.create_task(waiter(index)))
@@ -371,7 +336,8 @@ class AdmissionCacheTests(unittest.TestCase):
                 asyncio.gather(*tasks), 15)
             return other, light, results
         try:
-            other, light, results = asyncio.run(scenario())
+            with patch.object(self.m, "_err", recording_err):
+                other, light, results = asyncio.run(scenario())
         finally:
             release.set(); holder.join(5)
         self.assertNotEqual(
@@ -480,8 +446,9 @@ class AdmissionCacheTests(unittest.TestCase):
         finally:
             release.set(); holder.join(5)
         self.assertEqual(shed, 20 - cap)
-        self.assertEqual(
-            self._payload(light)["error_code"], "tool_busy")
+        # Light reads bypass the in-flight cap (parked waiters do
+        # no work); the global gate still bounds execution.
+        self.assertFalse(light.is_error, light.content[0].text[:300])
         codes = [self._payload(r)["error_code"] for r in results]
         self.assertEqual(codes.count("tool_busy"), 20 - cap)
         self.assertEqual(

@@ -206,13 +206,13 @@ class WorkerEfficiency(unittest.TestCase):
         self.assertIn('first', r['error_groups'][0]['message'])
         self.assertIn('last', r['error_groups'][1]['message'])
 
-    def test_ci_source_change_redaction_and_archive_limits(self):
+    def test_ci_source_change_and_archive_limits(self):
         token = 'ghp_' + 'a' * 24
         key = '-----BEGIN ' + 'PRIVATE KEY-----\nprivate material\n-----END ' + 'PRIVATE KEY-----'
         self.use_archive(self.fake_archive('Authorization: Bearer ' + token + '\n' + key))
         r = self.m.github_get_actions_log('demo', 1, start_offset=0)
-        self.assertNotIn(token, r['output'])
-        self.assertNotIn('private material', r['output'])
+        self.assertIn(token, r['output'])
+        self.assertIn('private material', r['output'])
         self.use_archive(self.fake_archive('new content'))
         self.assertFalse(self.m.github_get_actions_log('demo', 1, start_offset=0, expected_sha256=r['source_sha256'])['ok'])
         self.use_archive(self.fake_archive('x', {f'{n}.txt': 'x' for n in range(201)}))

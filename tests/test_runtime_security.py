@@ -36,25 +36,10 @@ with tempfile.TemporaryDirectory() as temporary:
     assert module.safe_search_candidate("demo", ".env") is None
     assert module.safe_search_candidate("demo", "linked-config") is None
 
-    secrets = [
-        "AKIA" + "A" * 16,
-        "AIza" + "A" * 35,
-        "xoxb-" + "A" * 24,
-        "sk_live_" + "A" * 24,
-        "glpat-" + "A" * 24,
-        "pypi-" + "A" * 44,
-        "npm_" + "A" * 36,
-    ]
-    for value in secrets:
-        assert re.search(module.SECRET_PATTERN, value), value[:8]
 
     assert module.audit("runtime_test", "demo", True, "durable")
     audit_text = (logs / "audit.jsonl").read_text(encoding="utf-8")
     assert "runtime_test" in audit_text
-
-    secret = "ghp_" + "A" * 24
-    redacted = module.redact_github_text("Authorization: Bearer " + secret)
-    assert secret not in redacted
 
     draft = {
         "id": 1,

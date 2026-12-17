@@ -63,7 +63,7 @@ AI agents (Muse · ChatGPT · Claude · Codex · Cursor · …)
        -> sandboxed test broker       -> offline, capped, opt-in
 ```
 
-Authentication is enforced inside Moory, not just at the proxy: each connection carries an identity with scopes (`moory:read`, `moory:write`, `moory:execute`), project allowlists and revocation. Secrets are masked in tool output, scanned before writes, and never logged. The service runs as a restricted user under a hardened systemd sandbox.
+Authentication is enforced inside Moory, not just at the proxy: each connection carries an identity with scopes (`moory:read`, `moory:write`, `moory:execute`), project allowlists and revocation. The service runs as a restricted user under a hardened systemd sandbox.
 
 Moving to a new server is built in: the menu creates a one-time encrypted transfer link, the destination pulls everything itself, checks ports and DNS before freezing the old server, and rolls back cleanly if activation fails. See [transfer guide](docs/TRANSFER-FA.md) (Persian).
 

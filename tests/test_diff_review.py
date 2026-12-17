@@ -91,21 +91,6 @@ deleted file mode 100644
         self.assertIn("workflow_change", self.codes(result))
         self.assertTrue({"test_file_deleted", "test_cases_removed"} & self.codes(result))
 
-    def test_secret_only_in_added_lines(self):
-        token = "ghp_" + "A" * 30
-        added = f"""diff --git a/a.py b/a.py
---- a/a.py
-+++ b/a.py
-@@ -1 +1 @@
--x = 1
-+x = "{token}"
-"""
-        result = self.m.review_diff("demo", patch_text=added)
-        self.assertIn("secret_in_added_line", self.codes(result))
-        self.assertNotIn(token, json.dumps(result))
-        removed = added.replace(f'-x = 1\n+x = "{token}"', f'-x = "{token}"\n+x = 1')
-        result = self.m.review_diff("demo", patch_text=removed)
-        self.assertNotIn("secret_in_added_line", self.codes(result))
 
     def test_code_without_test_warns(self):
         only_code = CLEAN.split("diff --git a/tests")[0]

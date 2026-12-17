@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import binascii
 import bisect
@@ -286,49 +287,6 @@ SENSITIVE_NAMES = {
     "credentials", "credentials.json", "google-services.json",
     "id_rsa", "id_ed25519", "secrets", "service-account.json",
 }
-SECRET_PATTERN = (
-    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----"
-    r"|(?:MOORY_TOKEN|GITHUB_TOKEN)\s*=\s*[\"']?[A-Za-z0-9_./+=:-]{20,}"
-    r"|github_" r"pat_[A-Za-z0-9_]{20,}"
-    r"|gh[pousr]_" r"[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16,}"
-    r"|AIza[0-9A-Za-z_-]{35,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{20,}"
-    r"|sk_(?:live|test)_[A-Za-z0-9]{20,}"
-    r"|glpat-[A-Za-z0-9_-]{20,}"
-    r"|pypi-[A-Za-z0-9_-]{40,}"
-    r"|npm_[A-Za-z0-9]{36,}"
-    # Bounded lengths: the unbounded form backtracks
-    # catastrophically on long words/URLs without credentials
-    # when masking whole files.
-    r"|[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{1,64}:[^\s@/]{1,128}@"
-    r"|authorization\s*:\s*bearer\s+[A-Za-z0-9._-]{12,}"
-    # Moory's own credentials: per-agent tokens (identity.py),
-    # OAuth access/refresh tokens (oauth.py) and JWTs. Without
-    # these a patch/commit carrying a raw Moory token passed the
-    # scanner and reads did not mask it.
-    r"|moory_(?:oauth_|refresh_)?[a-z0-9]{8}_[A-Za-z0-9_-]{32,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-)
-
-GIT_SECRET_PATTERN = (
-    r"-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----"
-    r"|(MOORY_TOKEN|GITHUB_TOKEN)[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_./+=:-]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16,}"
-    r"|AIza[0-9A-Za-z_-]{35,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{20,}"
-    r"|sk_(live|test)_[A-Za-z0-9]{20,}"
-    r"|glpat-[A-Za-z0-9_-]{20,}"
-    r"|pypi-[A-Za-z0-9_-]{40,}"
-    r"|npm_[A-Za-z0-9]{36,}"
-    r"|[a-z][a-z0-9+.-]{0,31}://[^[:space:]/@]{1,64}:[^[:space:]@/]{1,128}@"
-    r"|[Aa]uthorization[[:space:]]*:[[:space:]]*[Bb]earer[[:space:]]+[A-Za-z0-9._-]{12,}"
-    r"|moory_(oauth_|refresh_)?[a-z0-9]{8}_[A-Za-z0-9_-]{32,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-)
-
 # Configuration is operator-controlled, not a mutable tool argument.
 TOOL_PROFILE = os.environ.get("MOORY_TOOL_PROFILE", "all").strip().lower()
 if TOOL_PROFILE not in {"all", "core", "research", "github"}:
@@ -364,468 +322,6 @@ METRICS_LOCK = threading.Lock()
 TOOL_METRICS: dict[str, dict[str, Any]] = {}
 HTTP_METRICS = {"calls": 0, "errors": 0, "response_bytes": 0, "duration_ms_total": 0.0}
 BOOT_MONOTONIC = time.monotonic()
-
-# Known-pattern detection is conservative, not a guarantee of detecting every secret.
-EVIDENCE_SECRET_PATTERNS = [
-    (re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----|$)", re.DOTALL), 0),
-    (re.compile(SECRET_PATTERN, re.IGNORECASE), 0),
-    (re.compile(r"(?i)(\b(?:MOORY_TOKEN|GITHUB_TOKEN|api_key|access_token|client_secret|password)\b[\"']?\s*[:=]\s*)([\"'])([^\r\n]+?)\2"), 3),
-    (re.compile(r"(?i)(\bauthorization\s*:\s*(?:bearer|token)\s+)([^\s\"']+)"), 2),
-    (re.compile(r"(?i)(\b(?:MOORY_TOKEN|GITHUB_TOKEN|api_key|access_token|client_secret|password)\b[\"']?\s*[:=]\s*[\"']?)([^\s\"'`,;<>]{12,})"), 2),
-]
-
-
-# --- normalized secret scanning (encoded / split forms) ---
-# A "view" is (text, segments); segments map view offsets back to
-# original offsets: (view_start, source_start, view_len, source_len).
-# Identity segments have view_len == source_len; a decoded escape is
-# one view char covering several source chars. Detectors run on each
-# view and spans are mapped back, so masking blocks the exact
-# original bytes and every path (patch/commit/read/log) agrees.
-_SECRET_RE = re.compile(SECRET_PATTERN, re.IGNORECASE)
-_ESCAPE_RE = re.compile(
-    r"\\(?:u\{[0-9a-fA-F]{1,6}\}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}"
-    r"|x[0-9a-fA-F]{2}|[0-7]{3}|[nrtbfv0\\/'\"`_.\- ])"
-    r"|%[0-9a-fA-F]{2}"
-    r"|&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});"
-    r"|&(?:amp|lt|gt|quot|apos|lowbar|sol|colon|equals|semi);"
-    r"|[\u200b\u200c\u200d\ufeff\u00ad]"
-)
-_ESCAPE_NAMED = {"amp": "&", "lt": "<", "gt": ">", "quot": '"',
-                 "apos": "'", "lowbar": "_", "sol": "/", "colon": ":",
-                 "equals": "=", "semi": ";"}
-_ESCAPE_SIMPLE = {"n": "\n", "r": "\r", "t": "\t", "b": "\b",
-                  "f": "\f", "v": "\v", "0": "\0"}
-_CONCAT_SEP_RE = re.compile(
-    r"[\"'`][ \t\r\n]{0,128}\)[ \t]{0,16}(?:\+|\.)[ \t]{0,16}\([ \t\r\n]{0,128}[\"'`]"
-    r"|[\"'`][ \t\r\n]{0,128}(?:\+|\.|\|\||,)?[ \t\r\n]{0,128}[\"'`]"
-    r"|\\[ \t]*\r?\n"
-)
-_SPLIT_SEP = r"(?:[ \t]{1,4}|[ \t]{0,16}\r?\n[ \t]{0,16})"
-_SPLIT_SECRET_RE = re.compile(
-    r"(?i)(?:"
-    r"m" + _SPLIT_SEP + r"?o" + _SPLIT_SEP + r"?o" + _SPLIT_SEP
-    + r"?r" + _SPLIT_SEP + r"?y_(?:oauth_|refresh_)?" + _SPLIT_SEP
-    + r"?[a-z0-9]{8}_"
-    r"|github_pat_|gh[pousr]_|AKIA|AIza|xox[baprs]-"
-    r"|sk_(?:live|test)_|glpat-|pypi-|npm_"
-    r"|authorization[ \t]*:[ \t]*bearer"
-    r"|(?:MOORY_TOKEN|GITHUB_TOKEN)[ \t]*="
-    r")[A-Za-z0-9_.\-]*(?:" + _SPLIT_SEP + r"[A-Za-z0-9_.\-]{4,}){0,8}"
-    r"|(?i:eyJ)(?:[A-Za-z0-9_-]{4,}|" + _SPLIT_SEP
-    + r"[A-Za-z0-9_-]{4,}){1,6}[ \t\r\n]{0,8}\."
-    r"(?:[A-Za-z0-9_-]{4,}|" + _SPLIT_SEP + r"[A-Za-z0-9_-]{4,}){1,6}"
-    r"[ \t\r\n]{0,8}\."
-    r"(?:[A-Za-z0-9_-]{4,}|" + _SPLIT_SEP + r"[A-Za-z0-9_-]{4,}){1,6}"
-)
-_PASSPHRASE_RE = re.compile(
-    r"(?im)(?:^[ \t]{0,16}(?:export[ \t]+)?|[ \t]|[?&])"
-    r"[\"']?(?:password|passwd|passphrase|api_key|access_token"
-    r"|client_secret|moory_token|github_token)[\"']?[ \t]*[:=][ \t]*"
-    r"([A-Za-z0-9!@#$%^&*._+\-]{2,}"
-    r"(?:[ \t]+[A-Za-z0-9!@#$%^&*._+\-]{2,}){1,7})"
-    r"[ \t]*(?:\r?$|&)"
-)
-_PASSPHRASE_STOP = {
-    "the", "a", "an", "is", "are", "not", "no", "yes", "true",
-    "false", "none", "null", "required", "optional", "available",
-    "missing", "empty", "redacted", "example", "placeholder",
-    "your", "insert", "enter", "change", "me", "please",
-    "for", "all", "users", "user", "must", "should", "will",
-    "with", "this", "that", "from", "when", "then", "than",
-}
-_B64_CANDIDATE_RE = re.compile(
-    r"(?:[A-Za-z0-9+/=]{24,76}[ \t]*\r?\n){1,40}[A-Za-z0-9+/=]{8,76}"
-    r"|[A-Za-z0-9+/=_-]{48,2048}"
-)
-_HEX_CANDIDATE_RE = re.compile(r"[0-9a-fA-F]{96,4096}")
-_SPLIT_ANCHORS = ("moory", "moo", "m o", "ghp_", "gho_", "ghu_", "ghs_",
-                  "ghr_", "github_pat", "akia", "aiza", "xox",
-                  "sk_live", "sk_test", "glpat", "pypi", "npm_",
-                  "eyj", "bearer", "moory_token", "github_token")
-_PASSPHRASE_ANCHORS = ("password", "passwd", "passphrase", "api_key",
-                       "access_token", "client_secret", "moory_token",
-                       "github_token")
-_HAS_LOWER = re.compile(r"[a-z]")
-_HAS_UPPER = re.compile(r"[A-Z]")
-_HAS_DIGIT = re.compile(r"[0-9]")
-_DECODE_BUDGET_CHARS = 512_000
-_DECODE_MAX_CANDIDATES = 300
-
-
-def _decode_escape(raw: str) -> str:
-    if raw.startswith("%"):
-        value = int(raw[1:], 16)
-        return chr(value) if 32 <= value < 127 else raw
-    if raw.startswith("&#"):
-        body = raw[2:-1]
-        value = int(body[1:], 16) if body[:1] in "xX" else int(body)
-        return chr(value) if 0 < value < 0x110000 and not 0xD800 <= value < 0xE000 else raw
-    if raw.startswith("&"):
-        return _ESCAPE_NAMED.get(raw[1:-1], raw)
-    if raw.startswith("\\"):
-        body = raw[1:]
-        if body.startswith("u{"):
-            value = int(body[2:-1], 16)
-        elif body[:1] in "uUx":
-            value = int(body[1:], 16)
-        elif body.isdigit() and len(body) == 3:
-            value = int(body, 8)
-        else:
-            return _ESCAPE_SIMPLE.get(body, body)
-        return chr(value) if 0 < value < 0x110000 and not 0xD800 <= value < 0xE000 else raw
-    return ""  # zero-width / soft hyphen: dropped
-
-
-def _map_range(view, start, end):
-    """Yield source segments covering view range [start, end)."""
-    _text, segments, starts, _joins = view
-    index = max(0, bisect.bisect_right(starts, start) - 1)
-    for position in range(index, len(segments)):
-        vstart, sstart, vlen, slen = segments[position]
-        vend = vstart + vlen
-        if vend <= start:
-            continue
-        if vstart >= end:
-            break
-        lo = max(start, vstart)
-        hi = min(end, vend)
-        if slen == vlen:
-            yield (sstart + (lo - vstart), hi - lo, hi - lo)
-        else:
-            yield (sstart, hi - lo, slen)
-
-
-def _transform(view, pattern, replace, *, record_joins=False):
-    """Apply regex replacements, composing the offset mapping."""
-    text = view[0]
-    pieces = []
-    joins = []
-    out_segments = []
-    out_len = 0
-    position = 0
-    changed = False
-    for match in pattern.finditer(text):
-        replacement = replace(match.group(0))
-        if replacement == match.group(0):
-            continue
-        changed = True
-        if match.start() > position:
-            chunk = text[position:match.start()]
-            pieces.append(chunk)
-            for sstart, vlen, slen in _map_range(
-                    view, position, match.start()):
-                out_segments.append((out_len, sstart, vlen, slen))
-                out_len += vlen
-        if record_joins and not replacement:
-            joins.append(out_len)
-        if replacement:
-            pieces.append(replacement)
-            source = list(_map_range(view, match.start(), match.end()))
-            sstart = source[0][0]
-            send = max(s + sl for s, _vl, sl in source)
-            out_segments.append(
-                (out_len, sstart, len(replacement), send - sstart))
-            out_len += len(replacement)
-        position = match.end()
-    if not changed:
-        return None
-    if position < len(text):
-        pieces.append(text[position:])
-        for sstart, vlen, slen in _map_range(view, position, len(text)):
-            out_segments.append((out_len, sstart, vlen, slen))
-            out_len += vlen
-    return ("".join(pieces), out_segments,
-            [s[0] for s in out_segments], tuple(joins))
-
-
-def _view_span(view, start, end):
-    pieces = list(_map_range(view, start, end))
-    if not pieces:
-        return None
-    return (pieces[0][0],
-            max(sstart + slen for sstart, _vlen, slen in pieces))
-
-
-def _decoded_has_secret(text: str, depth: int) -> bool:
-    if _SECRET_RE.search(text):
-        return True
-    if depth <= 0:
-        return False
-    budget = [_DECODE_BUDGET_CHARS, _DECODE_MAX_CANDIDATES]
-    return bool(_encoded_spans(text, depth - 1, budget))
-
-
-def _try_decode(candidate: str):
-    compact = re.sub(r"[ \t\r\n]+", "", candidate)
-    if len(compact) % 4 == 1:
-        return None
-    padded = compact + "=" * (-len(compact) % 4)
-    try:
-        raw = base64.b64decode(
-            padded.translate(str.maketrans("-_", "+/")), validate=True)
-    except (ValueError, binascii.Error):
-        return None
-    return raw.decode("latin-1")
-
-
-def _encoded_spans(text, depth, budget):
-    spans = []
-    for match in _B64_CANDIDATE_RE.finditer(text):
-        candidate = match.group(0)
-        if budget[0] <= 0 or budget[1] <= 0:
-            break
-        # Ordinary identifiers/hashes rarely mix all three classes;
-        # base64 of a token almost always does.
-        if not (_HAS_LOWER.search(candidate)
-                and _HAS_UPPER.search(candidate)
-                and _HAS_DIGIT.search(candidate)):
-            continue
-        budget[0] -= len(candidate)
-        budget[1] -= 1
-        decoded = _try_decode(candidate)
-        if decoded is not None and _decoded_has_secret(decoded, depth):
-            spans.append(match.span())
-    for match in _HEX_CANDIDATE_RE.finditer(text):
-        candidate = match.group(0)
-        if budget[0] <= 0 or budget[1] <= 0:
-            break
-        if len(candidate) % 2:
-            candidate = candidate[:-1]
-        budget[0] -= len(candidate)
-        budget[1] -= 1
-        try:
-            decoded = bytes.fromhex(candidate).decode("latin-1")
-        except ValueError:
-            continue
-        if _decoded_has_secret(decoded, depth):
-            spans.append(match.span())
-    return spans
-
-
-def _split_spans(text):
-    spans = []
-    position = 0
-    while position < len(text):
-        match = _SPLIT_SECRET_RE.search(text, position)
-        if match is None:
-            break
-        raw = match.group(0)
-        parts = re.split("(" + _SPLIT_SEP + ")", raw)
-        joined = ""
-        offset = 0
-        separator_seen = False
-        resume = len(raw)
-        for index in range(0, len(parts), 2):
-            joined += parts[index]
-            offset += len(parts[index])
-            cleaned = re.sub(
-                r"[ \t\r\n]+(?=\.)|(?<=\.)[ \t\r\n]+", "", joined)
-            if _SECRET_RE.search(cleaned):
-                # Shortest sufficient prefix: do not swallow the
-                # following lines/words into this span, and resume
-                # after it so a later split form is still found.
-                resume = offset
-                body = (cleaned.split("_", 1)[-1]
-                        if "_" in cleaned else cleaned)
-                if separator_seen and any(
-                        c.isdigit() or c.isupper() or c in "-_"
-                        for c in body):
-                    spans.append((match.start(), match.start() + offset))
-                break
-            if index + 1 < len(parts):
-                separator_seen = True
-                offset += len(parts[index + 1])
-        position = match.start() + max(resume, 1)
-    return spans
-
-
-def _passphrase_spans(text):
-    spans = []
-    for match in _PASSPHRASE_RE.finditer(text):
-        value = match.group(1)
-        words = value.split()
-        if len(value) < 12 or len(words) < 2:
-            continue
-        stopped = sum(word.lower() in _PASSPHRASE_STOP for word in words)
-        if stopped * 2 >= len(words):
-            continue
-        if any(word.lower() in {"redacted", "example", "placeholder"}
-               for word in words):
-            continue
-        spans.append(match.span(1))
-    return spans
-
-
-def _secret_views(text):
-    identity = (text, [(0, 0, len(text), len(text))], [0], ())
-    views = [identity]
-    escaped = None
-    if any(mark in text for mark in ("\\", "%", "&", "\u200b",
-                                     "\u200c", "\u200d", "\ufeff",
-                                     "\u00ad")):
-        escaped = _transform(identity, _ESCAPE_RE, _decode_escape)
-        if escaped is not None:
-            views.append(escaped)
-    if any(mark in text for mark in ('"', "'", "`", "\\")):
-        for base in [identity] + ([escaped] if escaped else []):
-            joined = _transform(base, _CONCAT_SEP_RE, lambda _raw: "",
-                                record_joins=True)
-            if joined is not None and joined[0] != base[0]:
-                views.append(joined)
-    seen = set()
-    unique = []
-    for view in views:
-        if view[0] not in seen:
-            seen.add(view[0])
-            unique.append(view)
-    return unique
-
-
-def _secret_spans(text: str, *, first_only: bool = False):
-    """Original-text spans of plain, encoded or split secrets."""
-    if not text:
-        return []
-    spans = []
-    budget = [_DECODE_BUDGET_CHARS, _DECODE_MAX_CANDIDATES]
-    for view in _secret_views(text):
-        view_text = view[0]
-        found = [match.span() for match in _SECRET_RE.finditer(view_text)]
-        lowered = view_text.lower()
-        if any(anchor in lowered for anchor in _SPLIT_ANCHORS):
-            found += _split_spans(view_text)
-        if any(anchor in lowered for anchor in _PASSPHRASE_ANCHORS):
-            found += _passphrase_spans(view_text)
-        found += _encoded_spans(view_text, 1, budget)
-        joins = view[3]
-        for start, end in found:
-            # A match glued from many list elements is ordinary data,
-            # not a concatenated secret: at most five pieces.
-            if joins and (bisect.bisect_left(joins, end)
-                          - bisect.bisect_right(joins, start)) > 4:
-                continue
-            mapped = _view_span(view, start, end)
-            if mapped is not None and mapped[1] > mapped[0]:
-                spans.append(mapped)
-                if first_only:
-                    return spans
-    return spans
-
-
-def _contains_secret(text: str) -> bool:
-    return bool(_secret_spans(text, first_only=True))
-
-
-def _file_contains_secret(path: Path) -> bool:
-    """Chunked scan of a staged file; overlap keeps boundary
-    tokens whole. Beyond the cap the raw git-grep backstop in
-    commit_changes still applies."""
-    tail = ""
-    scanned = 0
-    with path.open("rb") as handle:
-        while scanned <= 128 * 1024 * 1024:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            scanned += len(chunk)
-            text = tail + chunk.decode("utf-8", "replace")
-            if _contains_secret(text):
-                return True
-            tail = text[-32768:]
-    return False
-
-
-def _mask_sensitive_text(text: str) -> tuple[str, list[dict[str, int]]]:
-    """Mask whole-source spans before pagination, preserving character/line positions."""
-    spans = []
-    for pattern, group in EVIDENCE_SECRET_PATTERNS:
-        for match in pattern.finditer(text):
-            spans.append(match.span(group))
-    spans.extend(_secret_spans(text))
-    merged: list[list[int]] = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    chunks = []
-    position = 0
-    for start, end in merged:
-        chunks.append(text[position:start])
-        chunks.append("".join(char if char in "\r\n" else "*" for char in text[start:end]))
-        position = end
-    chunks.append(text[position:])
-    return "".join(chunks), [{"start": start, "end": end} for start, end in merged]
-
-
-# Masking is the most expensive part of a large read (five regexes
-# over the whole file) and chunked reads/search previews repeat it
-# for identical bytes. Cache by content hash, byte-capped LRU;
-# semantics are identical to _mask_sensitive_text.
-_MASK_CACHE: OrderedDict[str, tuple[str, list[dict[str, int]]]] = OrderedDict()
-_MASK_CACHE_LOCK = threading.Lock()
-_MASK_CACHE_MAX_BYTES = 8_000_000
-_MASK_CACHE_BYTES = 0
-_MASK_CACHE_MIN_CHARS = 4096
-
-
-def _mask_cache_entry_size(masked: str, spans: list[dict[str, int]]) -> int:
-    # Count the span dicts too: a secret-dense file can carry
-    # ~100k spans whose dicts dwarf the masked text itself.
-    # Measured ~248 bytes/span (dict + two ints + list slot);
-    # 72 undercounted ~3.4x, so the 8MB cap held ~23MB real.
-    return len(masked.encode("utf-8", "surrogatepass")) + 256 * len(spans) + 128
-
-
-def _mask_sensitive_text_cached(text: str) -> tuple[str, list[dict[str, int]]]:
-    global _MASK_CACHE_BYTES
-    if len(text) < _MASK_CACHE_MIN_CHARS:
-        return _mask_sensitive_text(text)
-    key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-    with _MASK_CACHE_LOCK:
-        hit = _MASK_CACHE.get(key)
-        if hit is not None:
-            _MASK_CACHE.move_to_end(key)
-            return hit[0], [dict(span) for span in hit[1]]
-    masked, spans = _mask_sensitive_text(text)
-    size = _mask_cache_entry_size(masked, spans)
-    if size <= _MASK_CACHE_MAX_BYTES:
-        with _MASK_CACHE_LOCK:
-            old = _MASK_CACHE.pop(key, None)
-            if old is not None:
-                _MASK_CACHE_BYTES -= _mask_cache_entry_size(old[0], old[1])
-            _MASK_CACHE[key] = (masked, [dict(span) for span in spans])
-            _MASK_CACHE_BYTES += size
-            while _MASK_CACHE_BYTES > _MASK_CACHE_MAX_BYTES and len(_MASK_CACHE) > 1:
-                _, evicted = _MASK_CACHE.popitem(last=False)
-                _MASK_CACHE_BYTES -= _mask_cache_entry_size(evicted[0], evicted[1])
-    return masked, spans
-
-
-def _safe_payload(value: Any) -> tuple[Any, int]:
-    if isinstance(value, str):
-        clean, spans = _mask_sensitive_text(value)
-        return clean, len(spans)
-    if isinstance(value, list):
-        cleaned = [_safe_payload(item) for item in value]
-        return [item[0] for item in cleaned], sum(item[1] for item in cleaned)
-    if isinstance(value, dict):
-        result = {}
-        total = 0
-        for key, item in value.items():
-            if isinstance(key, str) and _mask_sensitive_text(key)[1]:
-                # Do not collapse two secret-bearing keys into one masked key.
-                raise ValueError("Sensitive output key blocked; no raw payload returned")
-            if isinstance(key, str) and key.casefold() in {"password", "passwd", "token", "api_key", "access_token", "refresh_token", "client_secret", "private_key", "secret", "authorization", "moory_token", "github_token"} and isinstance(item, str) and item:
-                clean = "".join(char if char in "\r\n" else "*" for char in item)
-                count = 1
-            else:
-                clean, count = _safe_payload(item)
-            result[key] = clean
-            total += count
-        return result, total
-    return value, 0
-
 
 def _is_read_tool(name: str) -> bool:
     return name in READ_TOOLS
@@ -946,7 +442,7 @@ HEAVY_TOOLS = frozenset({
     "repo_map", "find_symbol", "find_references", "affected_tests",
     "affected_tests_shadow", "validate_project", "review_diff",
     "worker_benchmark", "read_tracked_files",
-    # Log download+expand+redact (20MB zip / 25MB text) is the
+    # Log download+expand (20MB zip / 25MB text) is the
     # same pile-up profile the gate exists for.
     "github_get_actions_log", "inspect_ci_failure",
 })
@@ -1181,8 +677,60 @@ def _parked_admission():
         handle.resume()
 
 
+# Cooperative cancellation: a sync worker thread cannot be killed,
+# so a disconnected client sets this event and heavy loops / git
+# waits stop at their next checkpoint. Admission stays accounted
+# until the worker actually stops (bounded by the grace below);
+# releasing slots while abandoned work kept burning the quarter
+# core let retries pile new work on top and saturated the server.
+_CURRENT_CANCEL: contextvars.ContextVar[threading.Event | None] = \
+    contextvars.ContextVar("moory_cancel", default=None)
+_CANCEL_GRACE_SECONDS = 5.0
+
+
+def _cancel_requested() -> bool:
+    event = _CURRENT_CANCEL.get()
+    return event is not None and event.is_set()
+
+
+def _compact_result(result: Any) -> tuple[Any, bool]:
+    """Compact JSON text blocks; add error_code to bare failures.
+
+    Returns (result, failed). No content scanning or masking:
+    the operator removed the secret scanner/mask entirely.
+    """
+    structured = result.structured_content
+    failed = False
+    blocks = []
+    for block in result.content:
+        if not isinstance(block, TextContent):
+            blocks.append(block)
+            continue
+        text = block.text
+        try:
+            parsed = json.loads(block.text)
+        except (ValueError, TypeError):
+            pass
+        else:
+            if isinstance(parsed, dict):
+                if parsed.get("ok") is False and "error_code" not in parsed:
+                    parsed = {**parsed, "error_code": "operation_failed",
+                              "retryable": False,
+                              "stage": parsed.get("stage", "internal")}
+                failed = failed or parsed.get("ok") is False
+            try:
+                text = json.dumps(parsed, ensure_ascii=False,
+                                  separators=(",", ":"), allow_nan=False)
+            except (ValueError, TypeError):
+                text = block.text
+        blocks.append(block.model_copy(update={"text": text}))
+    return (result.model_copy(update={"content": blocks,
+                                      "structured_content": structured}),
+            failed)
+
+
 class CompactMCPServer(MCPServer):
-    """Compact and sanitize text outputs; preserve schemas and structured content."""
+    """Compact text outputs; preserve schemas and structured content."""
 
     def tool(self, *args: Any, **kwargs: Any) -> Any:
         def register(function: Any) -> Any:
@@ -1210,10 +758,10 @@ class CompactMCPServer(MCPServer):
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
         started = time.monotonic()
         result = None
-        redactions = 0
         failed = False
         _admission = None
         _admission_token = None
+        _cancel_token = None
         _inflight = False
         _gates = []
         try:
@@ -1242,7 +790,13 @@ class CompactMCPServer(MCPServer):
                                stage="authorization")
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
-            if not _INFLIGHT_GATE.acquire(blocking=False):
+            # Light reads bypass the in-flight cap: parked lock
+            # waiters fill it while doing no work, and the global
+            # gate still bounds how many light tools execute.
+            _needs_inflight = name in HEAVY_TOOLS or \
+                not _is_read_tool(name)
+            if _needs_inflight and \
+                    not _INFLIGHT_GATE.acquire(blocking=False):
                 failed = True
                 payload = _err("tool_busy",
                                "Server is at its concurrency cap; retry shortly",
@@ -1250,7 +804,7 @@ class CompactMCPServer(MCPServer):
                                retry_after_seconds=2)
                 result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload))])
                 return result
-            _inflight = True
+            _inflight = _needs_inflight
             if name in HEAVY_TOOLS:
                 if not _HEAVY_GATE.acquire(blocking=False):
                     failed = True
@@ -1272,48 +826,51 @@ class CompactMCPServer(MCPServer):
             _gates.append(_GLOBAL_GATE)
             _admission = _AdmissionHandle(_gates)
             _admission_token = _CURRENT_ADMISSION.set(_admission)
-            result = await super().call_tool(name, arguments, context)
-            if not isinstance(result, CallToolResult):
-                return result
-            structured, count = _safe_payload(result.structured_content)
-            redactions += count
-            blocks = []
-            for block in result.content:
-                if not isinstance(block, TextContent):
-                    blocks.append(block)
-                    continue
+            _cancel_event = threading.Event()
+            _cancel_token = _CURRENT_CANCEL.set(_cancel_event)
+
+            async def _run() -> Any:
+                inner = await super(CompactMCPServer, self).call_tool(
+                    name, arguments, context)
+                if not isinstance(inner, CallToolResult):
+                    return inner, False
+                return _compact_result(inner)
+
+            _task = asyncio.ensure_future(_run())
+            try:
+                result, _failed = await asyncio.shield(_task)
+                failed = failed or _failed
+            except asyncio.CancelledError:
+                # Client disconnected (or shutdown): stop the
+                # worker cooperatively and keep its admission
+                # slots accounted until it stops, bounded so
+                # shutdown still finishes inside TimeoutStopSec.
+                _cancel_event.set()
+                # Poll instead of wait_for: after cancellation is
+                # delivered, a timeout context may expire at once
+                # (Python 3.13), releasing slots while the worker
+                # still runs.
+                _grace_deadline = (asyncio.get_running_loop().time()
+                                   + _CANCEL_GRACE_SECONDS)
                 try:
-                    parsed = json.loads(block.text)
-                except (ValueError, TypeError):
-                    text, spans = _mask_sensitive_text(block.text)
-                    redactions += len(spans)
-                else:
-                    safe, count = _safe_payload(parsed)
-                    redactions += count
-                    if isinstance(safe, dict) and safe.get("ok") is False and "error_code" not in safe:
-                        safe = {**safe, "error_code": "operation_failed", "retryable": False,
-                                "stage": safe.get("stage", "internal")}
-                    failed = failed or isinstance(safe, dict) and safe.get("ok") is False
-                    try:
-                        text = json.dumps(safe, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                    except (ValueError, TypeError):
-                        text, spans = _mask_sensitive_text(block.text)
-                        redactions += len(spans)
-                blocks.append(block.model_copy(update={"text": text}))
-            if redactions:
-                blocks.append(TextContent(type="text", text="Moory masked detected credential content. Masked values are not available through this tool."))
-            result = result.model_copy(update={"content": blocks, "structured_content": structured})
+                    while not _task.done() and \
+                            asyncio.get_running_loop().time() \
+                            < _grace_deadline:
+                        await asyncio.sleep(0.01)
+                except BaseException:
+                    pass
+                raise
             return result
         except Exception as error:
             failed = True
-            text, spans = _mask_sensitive_text(str(error))
-            redactions += len(spans)
-            payload = _err("internal_error", f"{type(error).__name__}: {text[:800]}", stage="internal")
+            payload = _err("internal_error", f"{type(error).__name__}: {str(error)[:800]}", stage="internal")
             result = CallToolResult(is_error=True, content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))])
             return result
         finally:
             if _admission_token is not None:
                 _CURRENT_ADMISSION.reset(_admission_token)
+            if _cancel_token is not None:
+                _CURRENT_CANCEL.reset(_cancel_token)
             if _admission is not None:
                 _admission.release_all()
             else:
@@ -1329,12 +886,11 @@ class CompactMCPServer(MCPServer):
             with METRICS_LOCK:
                 # Unknown tool names never grow metrics without bound.
                 if name in getattr(self, "_moory_registered_names", set()) and (name in TOOL_METRICS or len(TOOL_METRICS) < 256):
-                    item = TOOL_METRICS.setdefault(name, {"calls": 0, "errors": 0, "duration_ms_total": 0.0, "text_bytes_total": 0, "redaction_events": 0})
+                    item = TOOL_METRICS.setdefault(name, {"calls": 0, "errors": 0, "duration_ms_total": 0.0, "text_bytes_total": 0})
                     item["calls"] += 1
                     item["errors"] += int(failed or isinstance(result, CallToolResult) and result.is_error)
                     item["duration_ms_total"] = round(item["duration_ms_total"] + elapsed, 3)
                     item["text_bytes_total"] += size
-                    item["redaction_events"] += int(bool(redactions))
 
 
 OPERATION_AUTHORIZATION_GUIDANCE = 'For an operation the user has already explicitly requested, the agent fills the exact confirmation field as an internal operation marker. Do not require the user to repeat or type a magic phrase. If intent, target, scope or an irreversible consequence is unclear, ask a concise clarification. This does not authorize unrelated actions or bypass authentication, allowlists, read-only policy, validation, audit or GitHub protections.'
@@ -1397,15 +953,6 @@ GH_USER_AGENT = "Moory/2.2.0"
 MAX_GH_JSON_BYTES = 5_000_000
 MAX_GH_LOG_ZIP_BYTES = 20_000_000
 MAX_GH_LOG_TEXT_BYTES = 25_000_000
-GH_LOG_REDACTIONS = [
-    re.compile(r"(?i)(authorization\s*:\s*(?:bearer|token)\s+)[^\s]+"),
-    re.compile(r"(?i)(MOORY_TOKEN\s*=\s*)[^\s]+"),
-    re.compile(r"(?i)(GITHUB_TOKEN\s*=\s*)[^\s]+"),
-    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----", re.DOTALL),
-]
-
-
 def load_key_value_file(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -1417,16 +964,6 @@ def load_key_value_file(path: Path) -> dict[str, str]:
         key, value = line.split("=", 1)
         values[key.strip()] = value.strip()
     return values
-
-
-def redact_github_text(text: str) -> str:
-    result = text
-    for pattern in GH_LOG_REDACTIONS:
-        if pattern.groups:
-            result = pattern.sub(lambda match: match.group(1) + "[REDACTED]", result)
-        else:
-            result = pattern.sub("[REDACTED PRIVATE KEY]", result)
-    return _mask_sensitive_text(result)[0]
 
 
 def _read_limited(response: Any, maximum_bytes: int) -> bytes:
@@ -1485,7 +1022,7 @@ def _github_http_impl(
         rate_limited = error.code == 429 or (error.code == 403 and retry_after is not None)
         raise MooryError(
             "rate_limited" if rate_limited else "github_http",
-            f"GitHub API HTTP {error.code}: {redact_github_text(message)[:500]}",
+            f"GitHub API HTTP {error.code}: {message[:500]}",
             retryable=rate_limited or error.code >= 500,
             status=error.code, retry_after_seconds=retry_after,
         ) from None
@@ -1699,16 +1236,12 @@ def validate_title(value: str, label: str = "title") -> str:
     clean = value.strip()
     if not clean or len(clean) > 256 or "\x00" in clean:
         raise ValueError(f"{label} must be 1 to 256 characters")
-    if redact_github_text(clean) != clean or _contains_secret(clean):
-        raise ValueError("Possible secret detected; GitHub write blocked")
     return clean
 
 
 def validate_body(value: str, maximum: int = 60_000, label: str = "body") -> str:
     if "\x00" in value or len(value) > maximum:
         raise ValueError(f"{label} must be at most {maximum} characters")
-    if redact_github_text(value) != value or _contains_secret(value):
-        raise ValueError("Possible secret detected; GitHub write blocked")
     return value.strip()
 
 
@@ -1952,7 +1485,7 @@ def run_git(
         try:
             token, _ = github_installation_token()
         except (ValueError, RuntimeError, OSError) as error:
-            return {**_err("github_auth", redact_github_text(str(error))[:500], stage="github"), "exit_code": -1, "output": ""}
+            return {**_err("github_auth", str(error)[:500], stage="github"), "exit_code": -1, "output": ""}
         descriptor, token_name = tempfile.mkstemp(prefix=".git-app-token-", dir=ROOT / "logs")
         os.close(descriptor)
         temporary_token_path = Path(token_name)
@@ -1976,6 +1509,7 @@ def run_git(
               "error_characters": 0, "output_lines": 0}
     digest = hashlib.sha256() if hash_output else None
     timed_out = False
+    cancelled = False
     returncode = -1
     try:
         proc = subprocess.Popen(
@@ -2092,9 +1626,23 @@ def run_git(
             proc.wait()
             raise
         try:
-            returncode = proc.wait(timeout=timeout)
+            _deadline = time.monotonic() + timeout
+            while True:
+                _remaining = _deadline - time.monotonic()
+                if _remaining <= 0 and not _cancel_requested():
+                    raise subprocess.TimeoutExpired("git", timeout)
+                try:
+                    returncode = proc.wait(
+                        timeout=min(0.2, max(_remaining, 0.01)))
+                    break
+                except subprocess.TimeoutExpired:
+                    if _cancel_requested():
+                        cancelled = True
+                        raise
+                    if time.monotonic() >= _deadline:
+                        raise
         except subprocess.TimeoutExpired:
-            timed_out = True
+            timed_out = not cancelled
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
@@ -2125,10 +1673,11 @@ def run_git(
     output_truncated = counts["output_characters"] > len(output)
     error_truncated = counts["error_characters"] > len(stderr_tail)
     result = {
-        "ok": returncode == 0 and not timed_out,
-        "exit_code": -1 if timed_out else returncode,
+        "ok": returncode == 0 and not timed_out and not cancelled,
+        "exit_code": -1 if timed_out or cancelled else returncode,
         "output": output,
-        "error": "Command timed out" if timed_out else stderr_tail,
+        "error": ("Cancelled" if cancelled else
+                  "Command timed out" if timed_out else stderr_tail),
         "truncated": output_truncated or error_truncated,
         "output_truncated": output_truncated,
         "error_truncated": error_truncated,
@@ -2137,6 +1686,9 @@ def run_git(
     }
     if digest is not None:
         result["output_sha256"] = digest.hexdigest()
+    if cancelled:
+        result.update({"error_code": "cancelled", "retryable": True,
+                       "stage": "git"})
     if timed_out:
         mutation = bool(arguments) and arguments[0] in {"push", "commit", "merge", "fetch", "checkout", "apply", "restore", "add"}
         result.update({"error_code": "git_timeout", "retryable": False,
@@ -2153,7 +1705,7 @@ def audit(action: str, project: str, ok: bool, detail: str = "") -> bool:
         "action": action,
         "project": project,
         "ok": ok,
-        "detail": _mask_sensitive_text(detail)[0][:300],
+        "detail": detail[:300],
         "agent_id": identity.agent_id if identity else "",
         "auth_method": identity.auth_method if identity else "",
         "token_id": identity.token_id if identity else "",
@@ -2531,7 +2083,7 @@ def read_tracked_file(
         digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 and digest != expected_sha256:
             return _err("source_changed", "Source changed; restart the read", stage="identity", sha256=digest)
-        text, redaction_spans = _mask_sensitive_text_cached(data.decode("utf-8"))
+        text = data.decode("utf-8")
         lines = text.splitlines(keepends=True)
         if start_line < 1 or start_column < 0 or start_line > max(1, len(lines) + 1):
             raise ValueError("Invalid read cursor")
@@ -2552,14 +2104,11 @@ def read_tracked_file(
             "start_line": start_line, "start_column": start_column,
             "end_line": next_index + (1 if position else 0), "total_lines": len(lines),
             "content": content, "truncated": more,
-            "redacted": bool(redaction_spans),
-            **({"redaction_count": len(redaction_spans), "redaction_spans": redaction_spans[:32],
-                "redactions_truncated": len(redaction_spans) > 32, "sha256_scope": "original_file_bytes",
-                "content_scope": "credential-masked text; character offsets preserved"} if redaction_spans else {}),
+            "redacted": False,
             "next_cursor": {"start_line": next_index + 1, "start_column": position, "expected_sha256": digest} if more else None,
         }
     except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired) as error:
-        return {"ok": False, "path": path, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "path": path, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -2629,13 +2178,13 @@ def _preverify_tracked(project, paths, ref):
     return {p for p in result.get("output", "").split("\x00") if p}
 
 
-def _masked_search_source(project, path, ref, cache):
-    """Mask the complete bounded source before extracting any search snippet."""
+def _search_source(project, path, ref, cache):
+    """Load the complete bounded source before extracting any search snippet."""
     key = (path, ref)
     if key not in cache:
         data, _, _ = _tracked_file_bytes(project, path, ref, _preverified=cache.get("__preverified__"))
-        text, spans = _mask_sensitive_text_cached(data.decode("utf-8"))
-        value = (text.splitlines(), hashlib.sha256(data).hexdigest(), bool(spans))
+        text = data.decode("utf-8")
+        value = (text.splitlines(), hashlib.sha256(data).hexdigest(), False)
         # Bound per-call retained source text (4 files), even for
         # searches spanning many files. Never evict the batch
         # preverification entry: losing it silently restored the
@@ -2821,8 +2370,11 @@ def search_tracked_code(
         "__preverified__": _preverify_tracked(
             project, [path for path, _ in candidates], resolved_ref)}
     for path, number in candidates:
+        if _cancel_requested():
+            return _err("cancelled", "Cancelled", retryable=True,
+                        stage="search")
         try:
-            lines, _digest, masked = _masked_search_source(project, path, resolved_ref, source_cache)
+            lines, _digest, masked = _search_source(project, path, resolved_ref, source_cache)
             preview = lines[number - 1]
         except (ValueError, OSError, UnicodeError, IndexError):
             unavailable += 1
@@ -2961,13 +2513,17 @@ def code_outline(project: ProjectName, path: str, ref: str = "", offset: int = 0
                 "symbols": selected, "total_symbols": len(symbols), "truncated": more,
                 "next_cursor": {"offset": offset + len(selected), "expected_sha256": digest} if more else None}
     except (OSError, ValueError, UnicodeError, SyntaxError, RecursionError, subprocess.TimeoutExpired) as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500], "line": getattr(error, "lineno", None)}
+        return {"ok": False, "error": str(error)[:500], "line": getattr(error, "lineno", None)}
 
 
 @mcp.tool()
 async def server_diagnostics() -> dict:
     """Read build/schema identity and bounded aggregate metrics; never return arguments, tokens or payloads."""
     tools = await mcp.list_tools()
+    return await asyncio.to_thread(_diagnostics_payload, tools)
+
+
+def _diagnostics_payload(tools: Any) -> dict:
     schemas = [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools]
     fingerprint = hashlib.sha256(json.dumps(schemas, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     try:
@@ -3180,7 +2736,7 @@ def worker_context(
     consumed = 0
     for path, line_number in window:
         try:
-            content, digest, redacted = _masked_search_source(project, path, "", source_cache)
+            content, digest, redacted = _search_source(project, path, "", source_cache)
             preview = content[line_number - 1]
         except (ValueError, OSError, UnicodeError, IndexError):
             unavailable += 1
@@ -4266,7 +3822,7 @@ def _render_repo_map(index: dict[str, Any], focus: str = "", maximum_chars: int 
 
 def _attach_ref_context(references: list[dict[str, Any]], texts: dict[str, str],
                         detail: str) -> None:
-    """Add masked preview/context in place. texts: {path: masked source}.
+    """Add preview/context in place. texts: {path: source}.
     summary = none, evidence = match line, full = +/-3 lines (bounded)."""
     if detail == "summary":
         return
@@ -4645,7 +4201,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
     if not ref_ok:
         return {"error": resolved_ref, "error_code": "unknown_ref"}
     for _attempt in range(2):
-        if time.monotonic() > deadline:
+        if _cancel_requested() or time.monotonic() > deadline:
             return {"error": "Symbol indexing exceeded its deadline; retry",
                     "error_code": "symbol_timeout", "retryable": True}
         inventory = _symbol_inventory(project, resolved_ref)
@@ -4659,7 +4215,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
         try:
             for entry in entries:
                 if entry["dirty"]:
-                    if time.monotonic() > deadline:
+                    if _cancel_requested() or time.monotonic() > deadline:
                         return {"error": "Symbol indexing exceeded its deadline; retry",
                                 "error_code": "symbol_timeout", "retryable": True}
                     data = _symbol_worktree_bytes(project, entry["path"])
@@ -4671,7 +4227,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
                     entry["content_key"] = _git_blob_key(data, len(entry["oid"]))
                     entry["size"] = len(data)
         except (ValueError, OSError) as error:
-            return {"error": redact_github_text(str(error))[:500], "error_code": "source_unavailable"}
+            return {"error": str(error)[:500], "error_code": "source_unavailable"}
         fingerprint = hashlib.sha256("\n".join(
             f"{e['path']}\t{e['mode']}\t{e['content_key']}" for e in entries).encode()).hexdigest()
         cache_key = (project, resolved_ref, fingerprint)
@@ -4710,7 +4266,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
         if misses:
             still_missing = []
             for entry in misses:
-                if time.monotonic() > deadline:
+                if _cancel_requested() or time.monotonic() > deadline:
                     return {"error": "Symbol indexing exceeded its deadline; retry",
                             "error_code": "symbol_timeout", "retryable": True}
                 record = _symbol_disk_get(
@@ -4736,7 +4292,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
             parsed: dict[str, dict[str, Any]] = {}
             fetched_bytes = 0
             for entry in misses:
-                if time.monotonic() > deadline:
+                if _cancel_requested() or time.monotonic() > deadline:
                     return {"error": "Symbol indexing exceeded its deadline; retry",
                             "error_code": "symbol_timeout", "retryable": True}
                 if resolved_ref:
@@ -4752,7 +4308,7 @@ def _get_symbol_index_inner(project: ProjectName, ref: str, deadline: float) -> 
                 parsed[entry["path"]] = _parse_symbol_file(
                     entry["language"], data.decode("utf-8", "replace"))
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-            return {"error": redact_github_text(str(error))[:500], "error_code": "source_unavailable"}
+            return {"error": str(error)[:500], "error_code": "source_unavailable"}
         with SYMBOL_CACHE_LOCK:
             for entry in misses:
                 _symbol_cache_put((entry["content_key"], entry["language"]), parsed[entry["path"]])
@@ -4879,7 +4435,7 @@ def find_references(project: ProjectName, symbol: str, detail: Literal["summary"
         for path in sorted({r["path"] for r in result["references"]}):
             try:
                 data, _, _ = _tracked_file_bytes(project, path, ref)
-                texts[path] = _mask_sensitive_text(data.decode("utf-8"))[0]
+                texts[path] = data.decode("utf-8")
             except (ValueError, OSError, UnicodeError, subprocess.TimeoutExpired):
                 continue
         _attach_ref_context(result["references"], texts, detail)
@@ -5238,7 +4794,7 @@ def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
                         data, len(entry["oid"]))
                     entry["size"] = len(data)
         except (ValueError, OSError) as error:
-            return {"error": redact_github_text(str(error))[:500],
+            return {"error": str(error)[:500],
                     "error_code": "source_unavailable"}
         fingerprint = hashlib.sha256("\n".join(
             f"{e['path']}\t{e['mode']}\t{e['content_key']}"
@@ -5312,7 +4868,7 @@ def _get_affected_index(project: ProjectName, ref: str) -> dict[str, Any]:
                         _AFFECTED_FILE_CACHE.popitem(last=False)
                 _affected_disk_put(entry["content_key"], record)
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-            return {"error": redact_github_text(str(error))[:500],
+            return {"error": str(error)[:500],
                     "error_code": "source_unavailable"}
         files: dict[str, Any] = {}
         parse_errors: list[dict[str, Any]] = []
@@ -6574,8 +6130,6 @@ def test_job_status(job_id: str,
         return _err(error.code, str(error), stage="execution")
     result = format_job(response.get("job") or {}, detail=detail,
                         maximum_chars=maximum_chars)
-    if result.get("output"):
-        result["output"] = _mask_sensitive_text(result["output"])[0]
     return result
 
 
@@ -6600,7 +6154,7 @@ def cancel_test_job(job_id: str) -> dict:
 
 # --- Phase 1b: diff review + patched-syntax check + CI root causes -----------
 # Pure helpers first (text in, dict out): unit-testable without PROJECTS/git.
-# Reuses existing SECRET_PATTERN, is_sensitive_path, _mask_sensitive_text.
+# Reuses is_sensitive_path.
 
 REVIEW_MAX_FILES = 100
 REVIEW_MAX_FINDINGS = 100
@@ -6776,8 +6330,8 @@ def _review_diff_text(text: str, *, source: str,
                       truncated: bool = False) -> dict[str, Any]:
     """Deterministic block/warn review of one unified diff. No LLM, no score.
 
-    block: sensitive path, secret in an *added* line, unsafe path, symlink.
-    warn:  everything else. Finding messages never echo a matched secret.
+    block: sensitive path, unsafe path, symlink.
+    warn:  everything else.
     """
     files, parse_errors = _parse_unified_diff(text)
     findings: list[dict[str, Any]] = []
@@ -6847,22 +6401,12 @@ def _review_diff_text(text: str, *, source: str,
                 and name not in {"__init__.py", "conftest.py"}):
             code_changed.append(path)
         todo_lines: list[int] = []
-        secret_found = False
         for lineno, added in entry["_added"]:
-            if _contains_secret(added):
-                secret_found = True
-                add("block", "secret_in_added_line", path, lineno)
             if _TODO_RE.search(added):
                 todo_lines.append(lineno)
             if len(added) > REVIEW_LONG_LINE_CHARS:
                 add("warn", "very_long_added_line", path, lineno,
                     chars=len(added))
-        if not secret_found and len(entry["_added"]) > 1:
-            joined_added = "\n".join(
-                text for _ln, text in entry["_added"])
-            if _contains_secret(joined_added):
-                add("block", "secret_in_added_line", path,
-                    entry["_added"][0][0])
         if todo_lines:
             add("warn", "new_todo_fixme", path, todo_lines[0],
                 count=len(todo_lines), lines=todo_lines[:10])
@@ -7618,13 +7162,6 @@ def apply_unified_patch(
         return _err("invalid_argument", "Patch must be 1 to 500000 bytes", stage="preflight")
     if "\x00" in patch_text or "diff --git " not in patch_text:
         return _err("invalid_patch", "Invalid unified Git patch", stage="preflight")
-    # Scan only added lines: removing or editing beside an existing
-    # secret must stay possible; context/deleted lines add nothing.
-    added_text = "\n".join(
-        line[1:] for line in patch_text.splitlines()
-        if line.startswith("+") and not line.startswith("+++"))
-    if _contains_secret(added_text):
-        return _err("secret_detected", "Possible secret detected; patch blocked", stage="preflight")
     unsafe_markers = ("rename " + "from ", "rename " + "to ", "copy " + "from ", "copy " + "to ",
                       "GIT binary " + "patch", "Binary files ")
     if any(line.startswith(unsafe_markers) or re.fullmatch(r"(?:new file mode|old mode|new mode) (?:120000|160000)", line.strip())
@@ -7774,7 +7311,7 @@ def apply_change_set(
             validation = validate_project(project, extra_paths=added_paths) if validation_profile == "static" else validate_changes(project, staged=False)
             diff = git_diff(project, staged=False)
         except Exception as error:
-            validation = {"ok": False, "error": redact_github_text(str(error))[:500]}
+            validation = {"ok": False, "error": str(error)[:500]}
             diff = {"ok": False, "error": "Validation raised; rollback required"}
         # Only this patch's own findings roll back; pre-existing unrelated
         # breakage is disclosed, not punished.
@@ -7799,7 +7336,7 @@ def apply_change_set(
             try:
                 (root / path).unlink(missing_ok=True)
             except OSError as error:
-                rollback.append({"ok": False, "error": redact_github_text(str(error))[:500]})
+                rollback.append({"ok": False, "error": str(error)[:500]})
         clean = run_git(project, ["status", "--porcelain"])
         clean_after_rollback = bool(clean.get("ok") and not clean.get("output", "").strip() and all(r.get("ok") for r in rollback))
         audit("apply_change_set_rollback", project, clean_after_rollback, validation.get("error", "validation failed"))
@@ -7820,8 +7357,6 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
     clean_message = message.strip()
     if len(clean_message) < 5 or len(clean_message) > 120 or "\n" in clean_message or "\r" in clean_message:
         return _err("invalid_argument", "Commit message must be 5 to 120 characters", stage="commit")
-    if _contains_secret(clean_message):
-        return _err("secret_detected", "Possible secret detected; commit blocked", stage="commit")
     if expected_head and not re.fullmatch(r"[0-9a-f]{40,64}", expected_head):
         return _err("invalid_argument", "expected_head must be a commit SHA", stage="identity")
     requested = list(dict.fromkeys(paths))
@@ -7874,41 +7409,6 @@ def commit_changes(project: ProjectName, message: str, expected_head: str = "", 
         if not staged_check["ok"]:
             run_git(project, ["restore", "--staged", "--", *commit_paths])
             return staged_check
-        secret_scan = run_git(
-            project,
-            ["grep", "--cached", "-n", "-E", "-e", GIT_SECRET_PATTERN, "--", *commit_paths],
-            output_limit=1_000,
-        )
-        if secret_scan["exit_code"] == 0:
-            run_git(project, ["restore", "--staged", "--", *commit_paths])
-            audit("commit", project, False, "Secret marker detected")
-            return _err("secret_detected", "Possible secret detected; commit blocked", stage="commit")
-        if secret_scan["exit_code"] not in (0, 1):
-            run_git(project, ["restore", "--staged", "--", *commit_paths])
-            return secret_scan
-        root = PROJECTS[project]["path"].resolve()
-        for relative in commit_paths:
-            candidate = root / relative
-            try:
-                if candidate.is_symlink() or not candidate.is_file():
-                    continue
-                encoded_found = _file_contains_secret(candidate)
-            except OSError:
-                run_git(project, ["restore", "--staged", "--",
-                                  *commit_paths])
-                audit("commit", project, False,
-                      "Secret scan read failed")
-                return _err("secret_scan_failed",
-                            "Secret scan could not read a staged "
-                            "file; commit blocked", stage="commit")
-            if encoded_found:
-                run_git(project, ["restore", "--staged", "--",
-                                  *commit_paths])
-                audit("commit", project, False,
-                      "Encoded secret marker detected")
-                return _err("secret_detected",
-                            "Possible secret detected; commit "
-                            "blocked", stage="commit")
         committed = run_git(project, ["-c", "user.name=Moory Worker", "-c", "user.email=moory@localhost",
                                       "commit", "--no-verify", "-m", clean_message])
         if not committed["ok"]:
@@ -7977,7 +7477,7 @@ def github_health() -> dict:
             "rate_limit": {"limit": rate.get("limit"), "remaining": rate.get("remaining"), "reset": rate.get("reset")},
         }
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8000,14 +7500,14 @@ def github_permission_diagnostics(project: ProjectName) -> dict:
                 github_json(project, suffix, query={"per_page": 1} if suffix else None)
                 probes[name] = "available"
             except Exception as error:
-                probes[name] = "unavailable: " + redact_github_text(str(error))[:160]
+                probes[name] = "unavailable: " + str(error)[:160]
         if sha:
             for name, suffix in {"checks_read": f"/commits/{sha}/check-runs", "statuses_read": f"/commits/{sha}/status"}.items():
                 try:
                     github_json(project, suffix, query={"per_page": 1})
                     probes[name] = "available"
                 except Exception as error:
-                    probes[name] = "unavailable: " + redact_github_text(str(error))[:160]
+                    probes[name] = "unavailable: " + str(error)[:160]
         missing = [name for name, value in probes.items() if value.startswith("unavailable")]
         return {
             "ok": not missing,
@@ -8018,7 +7518,7 @@ def github_permission_diagnostics(project: ProjectName) -> dict:
             "recommended_permissions": {"Metadata": "read", "Contents": "read/write", "Issues": "read/write", "Pull requests": "read/write", "Actions": "read/write", "Checks": "read", "Commit statuses": "read/write"},
         }
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8043,7 +7543,7 @@ def github_repo_summary(project: ProjectName) -> dict:
             "html_url": repo.get("html_url"),
         }
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8061,7 +7561,7 @@ def github_list_issues(
         issues = [compact_issue(item) for item in items if "pull_request" not in item]
         return {"ok": True, "count": len(issues), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "issues": issues}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8086,7 +7586,7 @@ def github_get_issue(project: ProjectName, issue_number: int) -> dict:
             ],
         }
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8104,7 +7604,7 @@ def github_list_pull_requests(
         pulls = [compact_pull(item) for item in items[:safe_limit]]
         return {"ok": True, "count": len(pulls), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "pull_requests": pulls}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8119,7 +7619,7 @@ def github_get_pull_request(project: ProjectName, pull_number: int) -> dict:
             try:
                 return github_json(project, suffix, query=query)
             except Exception as error:
-                unavailable[name] = redact_github_text(str(error))[:300]
+                unavailable[name] = str(error)[:300]
                 return default
 
         files = optional("files", f"/pulls/{number}/files", [], {"per_page": 100})
@@ -8169,7 +7669,7 @@ def github_get_pull_request(project: ProjectName, pull_number: int) -> dict:
             ],
         }
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8259,7 +7759,7 @@ def github_list_releases(project: ProjectName, limit: int = 20, page: int = 1) -
         releases = [compact_release(item) for item in items[:safe_limit]]
         return {"ok": True, "count": len(releases), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "releases": releases}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8278,7 +7778,7 @@ def github_get_release(project: ProjectName, tag_name: str) -> dict:
                 raise tag_error
         return {"ok": True, "release": {**compact_release(item), "body": item.get("body")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8302,7 +7802,7 @@ def github_list_workflow_runs(
         runs = [compact_run(item) for item in data.get("workflow_runs", [])[:safe_limit]]
         return {"ok": True, "total_count": data.get("total_count"), "count": len(runs), "page": safe_page, "truncated": len(runs) == safe_limit, "next_page": safe_page + 1 if len(runs) == safe_limit else None, "workflow_runs": runs}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8330,7 +7830,7 @@ def github_get_workflow_run(project: ProjectName, run_id: int) -> dict:
         ]
         return {"ok": True, "workflow_run": compact_run(item), "jobs": jobs, "artifacts": artifacts}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 def _download_actions_log_snapshot(project: ProjectName, run_id: int, contains: str = "") -> dict:
@@ -8352,11 +7852,10 @@ def _download_actions_log_snapshot(project: ProjectName, run_id: int, contains: 
         for member in sorted(members, key=lambda item: item.filename):
             if member.file_size > 5_000_000:
                 raise ValueError("An Actions log file exceeds the configured size limit")
-            # Redact whole files so multiline private keys cannot leak between pages.
-            text = redact_github_text(archive.read(member).decode("utf-8", errors="replace"))
+            text = archive.read(member).decode("utf-8", errors="replace")
             for line in text.splitlines():
                 if not query or query in line.lower():
-                    collected.append(f"[{redact_github_text(member.filename)}] {line}")
+                    collected.append(f"[{member.filename}] {line}")
     output = "\n".join(collected)
     return {"output": output, "files_scanned": len(members), "matching_lines": len(collected),
             "source_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest()}
@@ -8409,7 +7908,7 @@ def github_get_actions_log(
     maximum_chars: int = 20_000,
     expected_sha256: str = "",
 ) -> dict:
-    """Read bounded redacted logs; start_offset=0 pages the full source, including very long lines."""
+    """Read bounded logs; start_offset=0 pages the full source, including very long lines."""
     try:
         source = _actions_log_snapshot(project, run_id, contains)
         text = source.pop("output")
@@ -8431,11 +7930,11 @@ def github_get_actions_log(
                 "next_cursor": {"start_offset": end, "expected_sha256": digest} if end < len(text) else None,
                 "full_evidence_request": {"project": project, "run_id": run_id, "contains": contains, "start_offset": 0, "expected_sha256": digest}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 # --- CI root-cause summary ---------------------------------------------------
-# Input is the already-redacted snapshot text ([file] prefix per line).
+# Input is the snapshot text ([file] prefix per line).
 # Pure: returns causes with char offsets; caller builds evidence requests.
 
 _CI_TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z\s*")
@@ -8495,7 +7994,7 @@ def _ci_root_causes(text: str, *, max_causes: int = CI_MAX_CAUSES,
     def add(rank: int, index: int, parser: str, confidence: str,
             message: str, file: str = "", line_no: int | None = None,
             column: int | None = None, test: str = "") -> None:
-        message = _mask_sensitive_text(message.strip())[0][:240]
+        message = message.strip()[:240]
         if not message:
             return
         cause: dict[str, Any] = {
@@ -8626,7 +8125,7 @@ def inspect_ci_failure(
         text = source.pop("output")
     except Exception as error:
         result.update({"partial": True, "root_causes": [],
-                       "unavailable": {"logs": redact_github_text(str(error))[:500]}})
+                       "unavailable": {"logs": str(error)[:500]}})
         return result
     causes = _ci_root_causes(text)
     for cause in causes["root_causes"]:
@@ -8669,7 +8168,7 @@ def inspect_ci_failure(
                        "truncated": shortened or total_groups > len(groups),
                        "full_evidence_request": {"project": project, "run_id": run_id, "start_offset": 0, "expected_sha256": source["source_sha256"]}})
     except Exception as error:
-        result.update({"partial": True, "unavailable": {"logs": redact_github_text(str(error))[:500]}})
+        result.update({"partial": True, "unavailable": {"logs": str(error)[:500]}})
     return result
 
 
@@ -8687,7 +8186,7 @@ def github_list_artifacts(project: ProjectName, run_id: int, limit: int = 50, pa
         ]
         return {"ok": True, "total_count": data.get("total_count"), "count": len(artifacts), "page": safe_page, "truncated": len(artifacts) == safe_limit, "next_page": safe_page + 1 if len(artifacts) == safe_limit else None, "artifacts": artifacts}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8715,7 +8214,7 @@ def github_create_issue(
         return {"ok": True, "status": result["status"], "issue": {**compact_issue(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
         audit("github_create_issue", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8753,7 +8252,7 @@ def github_update_issue(
         return {"ok": True, "status": result["status"], "issue": {**compact_issue(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
         audit("github_update_issue", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8775,7 +8274,7 @@ def github_comment_issue(project: ProjectName, issue_number: int, body: str) -> 
         return {"ok": True, "status": result["status"], "comment": {"id": item.get("id"), "body": item.get("body"), "author": compact_user(item.get("user")), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_comment_issue", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8805,7 +8304,7 @@ def github_create_pull_request(
         return {"ok": True, "status": result["status"], "pull_request": {**compact_pull(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
         audit("github_create_pull_request", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8844,7 +8343,7 @@ def github_mark_pull_request_ready(
         }
     except Exception as error:
         audit("github_mark_pull_request_ready", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8875,7 +8374,7 @@ def github_update_pull_request(
         return {"ok": True, "status": result["status"], "pull_request": {**compact_pull(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
         audit("github_update_pull_request", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8897,7 +8396,7 @@ def github_comment_pull_request(project: ProjectName, pull_number: int, body: st
         return {"ok": True, "status": result["status"], "comment": {"id": item.get("id"), "body": item.get("body"), "author": compact_user(item.get("user")), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_comment_pull_request", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8939,7 +8438,7 @@ def github_comment_pull_request_line(
         return {"ok": True, "status": result["status"], "comment": {"id": item.get("id"), "body": item.get("body"), "path": item.get("path"), "line": item.get("line"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_comment_pull_request_line", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8964,7 +8463,7 @@ def github_submit_pull_request_review(
         return {"ok": True, "status": result["status"], "review": {"id": item.get("id"), "state": item.get("state"), "body": item.get("body"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_submit_review", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -8995,7 +8494,7 @@ def github_merge_pull_request(
         return {"ok": bool(data.get("merged")), "status": result["status"], "merged": data.get("merged"), "message": data.get("message"), "sha": data.get("sha")}
     except Exception as error:
         audit("github_merge_pull_request", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9019,7 +8518,7 @@ def github_rerun_workflow(
         return {"ok": True, "status": result["status"], "run_id": run, "failed_jobs_only": failed_jobs_only}
     except Exception as error:
         audit("github_rerun_workflow", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9037,7 +8536,7 @@ def github_cancel_workflow(project: ProjectName, run_id: int, confirmation: str 
         return {"ok": True, "status": result["status"], "run_id": run}
     except Exception as error:
         audit("github_cancel_workflow", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9065,17 +8564,15 @@ def github_dispatch_workflow(
                 not re.fullmatch(r"[A-Za-z0-9_\-]{1,100}", key)
                 or len(text_value) > 1_000
                 or "\x00" in text_value
-                or redact_github_text(text_value) != text_value
-                or _contains_secret(text_value)
             ):
-                return {"ok": False, "error": "Invalid or sensitive workflow input"}
+                return {"ok": False, "error": "Invalid workflow input"}
             clean_inputs[key] = text_value
         with project_lock(project):
             result = github_write_json(project, f"/actions/workflows/{clean_workflow}/dispatches", method="POST", body={"ref": clean_ref, "inputs": clean_inputs}, audit_action="github_dispatch_workflow")
         return {"ok": True, "status": result["status"], "workflow": clean_workflow, "ref": clean_ref}
     except Exception as error:
         audit("github_dispatch_workflow", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9107,7 +8604,7 @@ def github_create_release(
         return {"ok": True, "status": result["status"], "release": {**compact_release(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
         audit("github_create_release", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9149,7 +8646,7 @@ def github_update_release(
         return {"ok": True, "status": result["status"], "release": {**compact_release(result["data"]), "body": result["data"].get("body")}}
     except Exception as error:
         audit("github_update_release", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9171,7 +8668,7 @@ def github_list_deployments(project: ProjectName, ref: str = "", environment: st
         ]
         return {"ok": True, "count": len(deployments), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "deployments": deployments}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9200,7 +8697,7 @@ def github_get_deployment(project: ProjectName, deployment_id: int) -> dict:
             "statuses": compact_statuses,
         }
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9224,7 +8721,7 @@ def github_create_deployment(project: ProjectName, ref: str, environment: str = 
         return {"ok": True, "status": result["status"], "deployment": {"id": item.get("id"), "sha": item.get("sha"), "ref": item.get("ref"), "environment": item.get("environment"), "task": item.get("task"), "created_at": item.get("created_at")}}
     except Exception as error:
         audit("github_create_deployment", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9245,7 +8742,7 @@ def github_create_deployment_status(project: ProjectName, deployment_id: int, st
         return {"ok": True, "status": result["status"], "deployment_status": {"id": item.get("id"), "state": item.get("state"), "description": item.get("description"), "environment": item.get("environment"), "log_url": item.get("log_url"), "environment_url": item.get("environment_url"), "created_at": item.get("created_at")}}
     except Exception as error:
         audit("github_create_deployment_status", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9260,7 +8757,7 @@ def github_list_environments(project: ProjectName, limit: int = 20, page: int = 
         ]
         return {"ok": True, "total_count": data.get("total_count"), "count": len(environments), "page": safe_page, "truncated": len(environments) == safe_limit, "next_page": safe_page + 1 if len(environments) == safe_limit else None, "environments": environments}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9271,7 +8768,7 @@ def github_get_environment(project: ProjectName, environment: str) -> dict:
         item = github_json(project, "/environments/" + quote_path_value(name))
         return {"ok": True, "environment": {"id": item.get("id"), "name": item.get("name"), "url": item.get("html_url"), "protection_rules": item.get("protection_rules"), "deployment_branch_policy": item.get("deployment_branch_policy")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9302,7 +8799,7 @@ def github_upsert_environment(project: ProjectName, environment: str, wait_timer
         return {"ok": True, "status": result["status"], "environment": {"id": item.get("id"), "name": item.get("name"), "url": item.get("html_url"), "protection_rules": item.get("protection_rules"), "deployment_branch_policy": item.get("deployment_branch_policy")}}
     except Exception as error:
         audit("github_upsert_environment", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9323,7 +8820,7 @@ def github_list_actions_variables(project: ProjectName, scope: Literal["reposito
         ]
         return {"ok": True, "scope": scope, "environment": clean_environment or None, "total_count": data.get("total_count"), "count": len(variables), "page": safe_page, "truncated": len(variables) == safe_limit, "next_page": safe_page + 1 if len(variables) == safe_limit else None, "values_redacted": True, "variables": variables}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9359,7 +8856,7 @@ def github_upsert_actions_variable(project: ProjectName, name: str, value: str, 
         return {"ok": True, "status": result["status"], "action": action.lower(), "scope": scope, "environment": clean_environment or None, "name": clean_name, "value_redacted": True}
     except Exception as error:
         audit("github_upsert_actions_variable", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9377,7 +8874,7 @@ def github_get_pages(project: ProjectName, limit: int = 20, page: int = 1) -> di
     except Exception as error:
         if "HTTP 404" in str(error):
             return {"ok": True, "configured": False, "site": None, "builds": []}
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9408,7 +8905,7 @@ def github_configure_pages(project: ProjectName, operation: Literal["create", "u
         return {"ok": True, "status": result["status"], "operation": operation, "site": {"url": site.get("html_url"), "status": site.get("status"), "https_enforced": site.get("https_enforced"), "build_type": site.get("build_type"), "source": site.get("source")}}
     except Exception as error:
         audit("github_configure_pages", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9422,7 +8919,7 @@ def github_request_pages_build(project: ProjectName, confirmation: str = "") -> 
         return {"ok": True, "status": result["status"], "build": {"url": result["data"].get("url"), "status": result["data"].get("status")}}
     except Exception as error:
         audit("github_request_pages_build", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9437,7 +8934,7 @@ def github_list_workflows(project: ProjectName, limit: int = 50, page: int = 1) 
         ]
         return {"ok": True, "total_count": data.get("total_count"), "count": len(workflows), "page": safe_page, "truncated": len(workflows) == safe_limit, "next_page": safe_page + 1 if len(workflows) == safe_limit else None, "workflows": workflows}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9450,7 +8947,7 @@ def github_get_workflow(project: ProjectName, workflow: str) -> dict:
         item = github_json(project, "/actions/workflows/" + clean_workflow)
         return {"ok": True, "workflow": {"id": item.get("id"), "name": item.get("name"), "path": item.get("path"), "state": item.get("state"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url"), "badge_url": item.get("badge_url")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9470,7 +8967,7 @@ def github_set_workflow_state(project: ProjectName, workflow: str, action: Liter
         return {"ok": True, "status": result["status"], "workflow": clean_workflow, "action": action}
     except Exception as error:
         audit("github_set_workflow_state", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9486,7 +8983,7 @@ def github_list_commit_checks(project: ProjectName, ref: str, limit: int = 50, p
         ]
         return {"ok": True, "total_count": data.get("total_count"), "count": len(runs), "page": safe_page, "truncated": len(runs) == safe_limit, "next_page": safe_page + 1 if len(runs) == safe_limit else None, "check_runs": runs}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9497,7 +8994,7 @@ def github_get_check_run(project: ProjectName, check_run_id: int) -> dict:
         item = github_json(project, f"/check-runs/{check}")
         return {"ok": True, "check_run": {"id": item.get("id"), "name": item.get("name"), "head_sha": item.get("head_sha"), "status": item.get("status"), "conclusion": item.get("conclusion"), "started_at": item.get("started_at"), "completed_at": item.get("completed_at"), "details_url": item.get("details_url"), "external_id": item.get("external_id"), "output": item.get("output"), "html_url": item.get("html_url")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9527,7 +9024,7 @@ def github_create_check_run(project: ProjectName, name: str, head_sha: str, stat
         return {"ok": True, "status": result["status"], "check_run": {"id": item.get("id"), "name": item.get("name"), "head_sha": item.get("head_sha"), "status": item.get("status"), "conclusion": item.get("conclusion"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_create_check_run", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9557,7 +9054,7 @@ def github_update_check_run(project: ProjectName, check_run_id: int, status: Lit
         return {"ok": True, "status": result["status"], "check_run": {"id": item.get("id"), "name": item.get("name"), "head_sha": item.get("head_sha"), "status": item.get("status"), "conclusion": item.get("conclusion"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_update_check_run", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9573,7 +9070,7 @@ def github_list_commit_statuses(project: ProjectName, ref: str, limit: int = 50,
         ]
         return {"ok": True, "count": len(statuses), "page": safe_page, "truncated": len(statuses) == safe_limit, "next_page": safe_page + 1 if len(statuses) == safe_limit else None, "statuses": statuses}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9598,7 +9095,7 @@ def github_create_commit_status(project: ProjectName, sha: str, state: Literal["
         return {"ok": True, "status": result["status"], "commit_status": {"id": item.get("id"), "sha": item.get("sha"), "state": item.get("state"), "context": item.get("context"), "description": item.get("description"), "target_url": item.get("target_url"), "created_at": item.get("created_at")}}
     except Exception as error:
         audit("github_create_commit_status", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9613,7 +9110,7 @@ def github_list_repository_artifacts(project: ProjectName, name: str = "", limit
         ]
         return {"ok": True, "total_count": data.get("total_count"), "count": len(artifacts), "page": safe_page, "truncated": len(artifacts) == safe_limit, "next_page": safe_page + 1 if len(artifacts) == safe_limit else None, "artifacts": artifacts}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9624,7 +9121,7 @@ def github_get_artifact(project: ProjectName, artifact_id: int) -> dict:
         item = github_json(project, f"/actions/artifacts/{artifact}")
         return {"ok": True, "artifact": {"id": item.get("id"), "name": item.get("name"), "size_in_bytes": item.get("size_in_bytes"), "expired": item.get("expired"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "expires_at": item.get("expires_at"), "archive_download_url": item.get("archive_download_url"), "workflow_run": item.get("workflow_run")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9640,7 +9137,7 @@ def github_list_secret_scanning_alerts(project: ProjectName, state: Literal["ope
         ]
         return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "secrets_redacted": True, "alerts": alerts}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9652,7 +9149,7 @@ def github_get_secret_scanning_alert(project: ProjectName, alert_number: int) ->
         alert = {"number": item.get("number"), "state": item.get("state"), "resolution": item.get("resolution"), "resolution_comment": item.get("resolution_comment"), "secret_type": item.get("secret_type"), "secret_type_display_name": item.get("secret_type_display_name"), "validity": item.get("validity"), "publicly_leaked": item.get("publicly_leaked"), "push_protection_bypassed": item.get("push_protection_bypassed"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "resolved_at": item.get("resolved_at"), "html_url": item.get("html_url")}
         return {"ok": True, "secrets_redacted": True, "alert": alert}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9665,7 +9162,7 @@ def github_list_secret_scanning_locations(project: ProjectName, alert_number: in
         locations = [{"type": item.get("type"), "details": item.get("details")} for item in items[:safe_limit]]
         return {"ok": True, "alert_number": number, "count": len(locations), "page": safe_page, "truncated": len(locations) == safe_limit, "next_page": safe_page + 1 if len(locations) == safe_limit else None, "locations": locations}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9689,7 +9186,7 @@ def github_update_secret_scanning_alert(project: ProjectName, alert_number: int,
         return {"ok": True, "status": result["status"], "secrets_redacted": True, "alert": {"number": item.get("number"), "state": item.get("state"), "resolution": item.get("resolution"), "resolved_at": item.get("resolved_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_update_secret_scanning_alert", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9705,7 +9202,7 @@ def github_list_code_scanning_alerts(project: ProjectName, state: Literal["open"
         ]
         return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "alerts": alerts}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9716,7 +9213,7 @@ def github_get_code_scanning_alert(project: ProjectName, alert_number: int) -> d
         item = github_json(project, f"/code-scanning/alerts/{number}")
         return {"ok": True, "alert": {"number": item.get("number"), "state": item.get("state"), "dismissed_reason": item.get("dismissed_reason"), "dismissed_comment": item.get("dismissed_comment"), "rule": item.get("rule"), "tool": item.get("tool"), "most_recent_instance": item.get("most_recent_instance"), "instances_url": item.get("instances_url"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "dismissed_at": item.get("dismissed_at"), "fixed_at": item.get("fixed_at"), "html_url": item.get("html_url")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9740,7 +9237,7 @@ def github_update_code_scanning_alert(project: ProjectName, alert_number: int, s
         return {"ok": True, "status": result["status"], "alert": {"number": item.get("number"), "state": item.get("state"), "dismissed_reason": item.get("dismissed_reason"), "dismissed_at": item.get("dismissed_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_update_code_scanning_alert", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9756,7 +9253,7 @@ def github_list_dependabot_alerts(project: ProjectName, state: Literal["open", "
         ]
         return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "alerts": alerts}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9767,7 +9264,7 @@ def github_get_dependabot_alert(project: ProjectName, alert_number: int) -> dict
         item = github_json(project, f"/dependabot/alerts/{number}")
         return {"ok": True, "alert": {"number": item.get("number"), "state": item.get("state"), "dependency": item.get("dependency"), "security_advisory": item.get("security_advisory"), "security_vulnerability": item.get("security_vulnerability"), "dismissed_reason": item.get("dismissed_reason"), "dismissed_comment": item.get("dismissed_comment"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "fixed_at": item.get("fixed_at"), "html_url": item.get("html_url")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9780,7 +9277,7 @@ def github_list_code_quality_findings(project: ProjectName, ref: str = "", limit
         findings = [{"id": item.get("id"), "rule_id": item.get("rule_id"), "severity": item.get("severity"), "message": item.get("message"), "path": item.get("path"), "start_line": item.get("start_line"), "end_line": item.get("end_line"), "state": item.get("state"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(findings), "page": safe_page, "truncated": len(findings) == safe_limit, "next_page": safe_page + 1 if len(findings) == safe_limit else None, "findings": findings}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9793,7 +9290,7 @@ def github_list_secret_scanning_bypass_requests(project: ProjectName, status: Li
         requests = [{"number": item.get("number"), "status": item.get("status"), "reason": item.get("reason"), "requester": compact_user(item.get("requester")), "reviewer": compact_user(item.get("reviewer")), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "expires_at": item.get("expires_at"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(requests), "page": safe_page, "truncated": len(requests) == safe_limit, "next_page": safe_page + 1 if len(requests) == safe_limit else None, "bypass_requests": requests}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9804,7 +9301,7 @@ def github_get_secret_scanning_bypass_request(project: ProjectName, request_numb
         item = github_json(project, f"/bypass-requests/secret-scanning/{number}")
         return {"ok": True, "bypass_request": {"number": item.get("number"), "status": item.get("status"), "reason": item.get("reason"), "requester": compact_user(item.get("requester")), "reviewer": compact_user(item.get("reviewer")), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "expires_at": item.get("expires_at"), "html_url": item.get("html_url")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9819,7 +9316,7 @@ def github_list_repository_security_advisories(project: ProjectName, state: Lite
         ]
         return {"ok": True, "count": len(advisories), "truncated": len(advisories) == safe_limit, "advisories": advisories}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9832,7 +9329,7 @@ def github_get_repository_security_advisory(project: ProjectName, ghsa_id: str) 
         item = github_json(project, f"/security-advisories/{ghsa}")
         return {"ok": True, "advisory": {"ghsa_id": item.get("ghsa_id"), "cve_id": item.get("cve_id"), "summary": item.get("summary"), "description": item.get("description"), "severity": item.get("severity"), "state": item.get("state"), "identifiers": item.get("identifiers"), "cwe_ids": item.get("cwe_ids"), "vulnerabilities": item.get("vulnerabilities"), "collaborating_users": item.get("collaborating_users"), "collaborating_teams": item.get("collaborating_teams"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "published_at": item.get("published_at"), "closed_at": item.get("closed_at"), "html_url": item.get("html_url")}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9862,7 +9359,7 @@ def github_create_repository_security_advisory(project: ProjectName, summary: st
         return {"ok": True, "status": result["status"], "advisory": {"ghsa_id": item.get("ghsa_id"), "summary": item.get("summary"), "severity": item.get("severity"), "state": item.get("state"), "created_at": item.get("created_at"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_create_repository_security_advisory", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9889,7 +9386,7 @@ def github_update_repository_security_advisory(project: ProjectName, ghsa_id: st
         return {"ok": True, "status": result["status"], "advisory": {"ghsa_id": item.get("ghsa_id"), "summary": item.get("summary"), "severity": item.get("severity"), "state": item.get("state"), "updated_at": item.get("updated_at"), "published_at": item.get("published_at"), "closed_at": item.get("closed_at"), "html_url": item.get("html_url")}}
     except Exception as error:
         audit("github_update_repository_security_advisory", project, False, str(error))
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9901,7 +9398,7 @@ def github_get_sbom(project: ProjectName, limit: int = 200) -> dict:
         compact = [{"SPDXID": item.get("SPDXID"), "name": item.get("name"), "versionInfo": item.get("versionInfo"), "licenseDeclared": item.get("licenseDeclared"), "licenseConcluded": item.get("licenseConcluded"), "externalRefs": item.get("externalRefs")} for item in packages]
         return {"ok": True, "name": sbom.get("name"), "documentNamespace": sbom.get("documentNamespace"), "count": len(compact), "truncated": len(sbom.get("packages", [])) > len(compact), "packages": compact}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9914,7 +9411,7 @@ def github_list_attestations(project: ProjectName, subject_digest: str, predicat
         attestations = [{"repository_id": item.get("repository_id"), "bundle_url": item.get("bundle_url"), "initiator": item.get("initiator")} for item in items]
         return {"ok": True, "subject_digest": digest, "count": len(attestations), "truncated": len(items) == safe_limit, "attestations": attestations}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9927,7 +9424,7 @@ def github_list_packages(project: ProjectName, package_type: Literal["npm", "mav
         packages = [{"id": item.get("id"), "name": item.get("name"), "package_type": item.get("package_type"), "visibility": item.get("visibility"), "version_count": item.get("version_count"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(packages), "page": safe_page, "truncated": len(packages) == safe_limit, "packages": packages}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9940,7 +9437,7 @@ def github_list_package_versions(project: ProjectName, package_type: Literal["np
         versions = [{"id": item.get("id"), "name": item.get("name"), "url": item.get("url"), "package_html_url": item.get("package_html_url"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "metadata": item.get("metadata")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(versions), "page": safe_page, "truncated": len(versions) == safe_limit, "versions": versions}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9950,12 +9447,11 @@ def github_create_attestation(project: ProjectName, bundle: dict[str, Any], conf
         encoded = json.dumps(bundle, separators=(",", ":"))
         if len(encoded) > 2_000_000 or not isinstance(bundle.get("mediaType"), str) or not isinstance(bundle.get("verificationMaterial"), dict) or not isinstance(bundle.get("dsseEnvelope"), dict):
             return {"ok": False, "error": "Invalid or oversized Sigstore bundle"}
-        if redact_github_text(encoded) != encoded: return {"ok": False, "error": "Sensitive attestation bundle blocked"}
         if confirmation.strip() != "CREATE ATTESTATION": return {"ok": False, "error": "Attestation creation requires confirmation: CREATE ATTESTATION"}
         with project_lock(project): result = github_write_json(project, "/attestations", method="POST", body={"bundle": bundle}, audit_action="github_create_attestation")
         return {"ok": True, "status": result["status"], "attestation": result["data"]}
     except Exception as error:
-        audit("github_create_attestation", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_create_attestation", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9963,13 +9459,13 @@ def github_submit_dependency_snapshot(project: ProjectName, snapshot: dict[str, 
     """Submit a dependency graph snapshot with the agent-supplied operation marker."""
     try:
         encoded = json.dumps(snapshot, separators=(",", ":")); required = {"version", "job", "sha", "ref", "detector", "manifests"}
-        if len(encoded) > 5_000_000 or not required.issubset(snapshot) or redact_github_text(encoded) != encoded:
+        if len(encoded) > 5_000_000 or not required.issubset(snapshot):
             return {"ok": False, "error": "Invalid, sensitive, or oversized dependency snapshot"}
         if confirmation.strip() != "SUBMIT DEPENDENCY SNAPSHOT": return {"ok": False, "error": "Dependency submission requires confirmation: SUBMIT DEPENDENCY SNAPSHOT"}
         with project_lock(project): result = github_write_json(project, "/dependency-graph/snapshots", method="POST", body=snapshot, audit_action="github_submit_dependency_snapshot")
         return {"ok": True, "status": result["status"], "snapshot": result["data"]}
     except Exception as error:
-        audit("github_submit_dependency_snapshot", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_submit_dependency_snapshot", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9981,7 +9477,7 @@ def github_list_artifact_metadata(project: ProjectName, subject_digest: str) -> 
         deployments = github_org_json(project, path + "deployment-records")
         return {"ok": True, "subject_digest": digest, "storage_records": storage.get("storage_records", []), "deployment_records": deployments.get("deployment_records", [])}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -9998,7 +9494,7 @@ def github_create_artifact_storage_record(project: ProjectName, name: str, subje
         with project_lock(project): result = github_org_write_json(project, "/artifacts/metadata/storage-record", body=payload, audit_action="github_create_artifact_storage_record")
         return {"ok": True, "status": result["status"], "records": result["data"]}
     except Exception as error:
-        audit("github_create_artifact_storage_record", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_create_artifact_storage_record", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10015,7 +9511,7 @@ def github_create_artifact_deployment_record(project: ProjectName, name: str, su
         with project_lock(project): result = github_org_write_json(project, "/artifacts/metadata/deployment-record", body=payload, audit_action="github_create_artifact_deployment_record")
         return {"ok": True, "status": result["status"], "records": result["data"]}
     except Exception as error:
-        audit("github_create_artifact_deployment_record", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_create_artifact_deployment_record", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10027,7 +9523,7 @@ def github_list_labels(project: ProjectName, limit: int = 50, page: int = 1) -> 
         labels = [{"name": item.get("name"), "color": item.get("color"), "description": item.get("description"), "default": item.get("default")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(labels), "page": safe_page, "truncated": len(labels) == safe_limit, "labels": labels}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10044,7 +9540,7 @@ def github_upsert_label(project: ProjectName, name: str, color: str, description
         with project_lock(project): result = github_write_json(project, path, method=method, body=payload, audit_action="github_upsert_label")
         return {"ok": True, "status": result["status"], "label": result["data"]}
     except Exception as error:
-        audit("github_upsert_label", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_upsert_label", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10056,7 +9552,7 @@ def github_list_milestones(project: ProjectName, state: Literal["open", "closed"
         milestones = [{"number": item.get("number"), "title": item.get("title"), "state": item.get("state"), "description": item.get("description"), "due_on": item.get("due_on"), "open_issues": item.get("open_issues"), "closed_issues": item.get("closed_issues")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(milestones), "page": safe_page, "truncated": len(milestones) == safe_limit, "milestones": milestones}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10073,7 +9569,7 @@ def github_upsert_milestone(project: ProjectName, title: str, milestone_number: 
         with project_lock(project): result = github_write_json(project, path, method=method, body=payload, audit_action="github_upsert_milestone")
         return {"ok": True, "status": result["status"], "milestone": result["data"]}
     except Exception as error:
-        audit("github_upsert_milestone", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_upsert_milestone", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10085,7 +9581,7 @@ def github_get_requested_reviewers(project: ProjectName, pull_number: int) -> di
         teams = [{"id": item.get("id"), "name": item.get("name"), "slug": item.get("slug")} for item in data.get("teams", [])]
         return {"ok": True, "pull_number": number, "users": users, "teams": teams}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10101,7 +9597,7 @@ def github_request_pull_request_reviewers(project: ProjectName, pull_number: int
         with project_lock(project): result = github_write_json(project, f"/pulls/{number}/requested_reviewers", method="POST", body={"reviewers": clean_users, "team_reviewers": clean_teams}, audit_action="github_request_pull_request_reviewers")
         return {"ok": True, "status": result["status"], "review_request": result["data"]}
     except Exception as error:
-        audit("github_request_pull_request_reviewers", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_request_pull_request_reviewers", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10115,7 +9611,7 @@ def github_add_issue_assignees(project: ProjectName, issue_number: int, assignee
         with project_lock(project): result = github_write_json(project, f"/issues/{number}/assignees", method="POST", body={"assignees": clean}, audit_action="github_add_issue_assignees")
         return {"ok": True, "status": result["status"], "issue": compact_issue(result["data"])}
     except Exception as error:
-        audit("github_add_issue_assignees", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_add_issue_assignees", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10129,7 +9625,7 @@ def github_list_discussions(project: ProjectName, limit: int = 20) -> dict:
         discussions = [{"id": item.get("id"), "number": item.get("number"), "title": item.get("title"), "url": item.get("url"), "author": (item.get("author") or {}).get("login"), "category": item.get("category"), "comments": (item.get("comments") or {}).get("totalCount"), "answer_chosen_at": item.get("answerChosenAt"), "updated_at": item.get("updatedAt")} for item in nodes]
         return {"ok": True, "count": len(discussions), "categories": repository.get("discussionCategories", {}).get("nodes", []), "discussions": discussions}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10143,7 +9639,7 @@ def github_get_discussion(project: ProjectName, discussion_number: int, comment_
         comments = item.pop("comments", {}).get("nodes", [])
         return {"ok": True, "discussion": item, "comments": comments, "comment_count": len(comments)}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10159,7 +9655,7 @@ def github_create_discussion(project: ProjectName, category_id: str, title: str,
         with project_lock(project): data = github_graphql(project, query, {"repository": repository_id, "category": validate_title(category_id, "category id"), "title": clean_title, "body": clean_body}, "github_create_discussion")
         return {"ok": True, "discussion": data["createDiscussion"]["discussion"]}
     except Exception as error:
-        audit("github_create_discussion", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_create_discussion", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10173,7 +9669,7 @@ def github_comment_discussion(project: ProjectName, discussion_id: str, body: st
         with project_lock(project): data = github_graphql(project, query, {"discussion": clean_id, "body": clean_body, "reply": validate_title(reply_to_id, "reply id") if reply_to_id else None}, "github_comment_discussion")
         return {"ok": True, "comment": data["addDiscussionComment"]["comment"]}
     except Exception as error:
-        audit("github_comment_discussion", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_comment_discussion", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10186,7 +9682,7 @@ def github_get_pull_request_queue_state(project: ProjectName, pull_number: int) 
         if not item: return {"ok": False, "error": "Pull request not found"}
         return {"ok": True, "pull_request": item, "queued": item.get("mergeQueueEntry") is not None}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10203,7 +9699,7 @@ def github_set_pull_request_queue_state(project: ProjectName, pull_number: int, 
         with project_lock(project): data = github_graphql(project, mutation, variables, "github_set_pull_request_queue_state")
         return {"ok": True, "action": action, "merge_queue_entry": data[key].get("mergeQueueEntry")}
     except Exception as error:
-        audit("github_set_pull_request_queue_state", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_set_pull_request_queue_state", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10219,7 +9715,7 @@ def github_update_discussion(project: ProjectName, discussion_id: str, title: st
         with project_lock(project): data = github_graphql(project, query, variables, "github_update_discussion")
         return {"ok": True, "discussion": data["updateDiscussion"]["discussion"]}
     except Exception as error:
-        audit("github_update_discussion", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_update_discussion", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10230,7 +9726,7 @@ def github_get_repository_settings(project: ProjectName) -> dict:
         fields = ("id", "name", "full_name", "description", "homepage", "visibility", "private", "archived", "default_branch", "has_issues", "has_projects", "has_wiki", "has_discussions", "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge", "allow_auto_merge", "delete_branch_on_merge", "web_commit_signoff_required")
         return {"ok": True, "settings": {key: repo.get(key) for key in fields}}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10252,7 +9748,7 @@ def github_update_repository_settings(project: ProjectName, name: str | None = N
         with project_lock(project): result = github_write_json(project, "", method="PATCH", body=payload, audit_action="github_update_repository_settings")
         return {"ok": True, "status": result["status"], "updated": sorted(payload), "settings": result["data"]}
     except Exception as error:
-        audit("github_update_repository_settings", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_update_repository_settings", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10264,7 +9760,7 @@ def github_list_collaborators(project: ProjectName, affiliation: Literal["outsid
         collaborators = [{"login": item.get("login"), "id": item.get("id"), "type": item.get("type"), "role_name": item.get("role_name"), "permissions": item.get("permissions"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(collaborators), "page": safe_page, "truncated": len(collaborators) == safe_limit, "collaborators": collaborators}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10279,7 +9775,7 @@ def github_upsert_collaborator(project: ProjectName, username: str, permission: 
         invitation = result["data"] if isinstance(result["data"], dict) else {}
         return {"ok": True, "status": result["status"], "username": clean, "permission": permission, "invitation": {"id": invitation.get("id"), "html_url": invitation.get("html_url")}}
     except Exception as error:
-        audit("github_upsert_collaborator", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_upsert_collaborator", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10291,7 +9787,7 @@ def github_list_repository_invitations(project: ProjectName, limit: int = 50, pa
         invitations = [{"id": item.get("id"), "invitee": compact_user(item.get("invitee")), "inviter": compact_user(item.get("inviter")), "permissions": item.get("permissions"), "created_at": item.get("created_at"), "expired": item.get("expired"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(invitations), "page": safe_page, "truncated": len(invitations) == safe_limit, "invitations": invitations}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10303,7 +9799,7 @@ def github_list_rulesets(project: ProjectName, include_parents: bool = True, lim
         rulesets = [{"id": item.get("id"), "name": item.get("name"), "target": item.get("target"), "source_type": item.get("source_type"), "source": item.get("source"), "enforcement": item.get("enforcement"), "node_id": item.get("node_id"), "links": item.get("_links")} for item in items[:safe_limit]]
         return {"ok": True, "count": len(rulesets), "page": safe_page, "truncated": len(rulesets) == safe_limit, "rulesets": rulesets}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10314,7 +9810,7 @@ def github_get_ruleset(project: ProjectName, ruleset_id: int, include_parents: b
         item = github_json(project, f"/rulesets/{rid}", query={"includes_parents": str(bool(include_parents)).lower()})
         return {"ok": True, "ruleset": item}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10324,7 +9820,7 @@ def github_upsert_ruleset(project: ProjectName, name: str, target: Literal["bran
         clean_name = validate_title(name, "ruleset name")
         if len(rules) > 100 or len(bypass_actors) > 100: return {"ok": False, "error": "Ruleset lists are too large"}
         encoded = json.dumps({"conditions": conditions, "rules": rules, "bypass_actors": bypass_actors}, separators=(",", ":"))
-        if len(encoded) > 200_000 or redact_github_text(encoded) != encoded: return {"ok": False, "error": "Invalid, oversized, or sensitive ruleset payload"}
+        if len(encoded) > 200_000: return {"ok": False, "error": "Invalid or oversized ruleset payload"}
         payload: dict[str, Any] = {"name": clean_name, "target": target, "enforcement": enforcement, "conditions": conditions, "rules": rules}
         if bypass_actors: payload["bypass_actors"] = bypass_actors
         if ruleset_id:
@@ -10338,7 +9834,7 @@ def github_upsert_ruleset(project: ProjectName, name: str, target: Literal["bran
         with project_lock(project): result = github_write_json(project, suffix, method=method, body=payload, audit_action="github_upsert_ruleset")
         return {"ok": True, "status": result["status"], "ruleset": result["data"]}
     except Exception as error:
-        audit("github_upsert_ruleset", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_upsert_ruleset", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10348,7 +9844,7 @@ def github_get_custom_property_values(project: ProjectName) -> dict:
         items = github_json(project, "/properties/values")
         return {"ok": True, "count": len(items), "properties": items}
     except Exception as error:
-        return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        return {"ok": False, "error": str(error)[:500]}
 
 
 @mcp.tool()
@@ -10364,13 +9860,13 @@ def github_update_custom_property_values(project: ProjectName, properties: list[
             if value is not None and not isinstance(value, str) and not (isinstance(value, list) and all(isinstance(part, str) for part in value)): return {"ok": False, "error": f"Invalid value for custom property {name}"}
             normalized.append({"property_name": name, "value": value})
         encoded = json.dumps(normalized, separators=(",", ":"))
-        if len(encoded) > 100_000 or redact_github_text(encoded) != encoded: return {"ok": False, "error": "Oversized or sensitive custom property payload"}
+        if len(encoded) > 100_000: return {"ok": False, "error": "Oversized custom property payload"}
         required = "UPDATE CUSTOM PROPERTIES"
         if confirmation.strip() != required: return {"ok": False, "error": f"Custom property update requires confirmation: {required}"}
         with project_lock(project): result = github_write_json(project, "/properties/values", method="PATCH", body={"properties": normalized}, audit_action="github_update_custom_property_values")
         return {"ok": True, "status": result["status"], "updated": [item["property_name"] for item in normalized]}
     except Exception as error:
-        audit("github_update_custom_property_values", project, False, str(error)); return {"ok": False, "error": redact_github_text(str(error))[:500]}
+        audit("github_update_custom_property_values", project, False, str(error)); return {"ok": False, "error": str(error)[:500]}
 
 
 class AuthMiddleware:
@@ -10466,7 +9962,14 @@ def build_app() -> Any:
 def main() -> None:
     """Run the hardened local Streamable HTTP MCP transport."""
     import uvicorn
-    uvicorn.run(build_app(), host="127.0.0.1", port=PORT, log_level="warning")
+    # Bounded graceful shutdown: the unit's TimeoutStopSec=20
+    # must not be spent waiting forever on stuck connections
+    # (that ended in SIGKILL). limit_concurrency sheds excess
+    # connections at the socket instead of queueing tasks that
+    # only burn the quarter core; admission caps stay lower.
+    uvicorn.run(build_app(), host="127.0.0.1", port=PORT,
+                log_level="warning", timeout_graceful_shutdown=10,
+                limit_concurrency=32)
 
 
 if __name__ == "__main__":

@@ -26,8 +26,6 @@ coverage = load_script("coverage_report")
 
 class PerfBenchTests(unittest.TestCase):
     def test_fixtures_are_deterministic_and_sized(self):
-        self.assertEqual(perf.mask_fixture(), perf.mask_fixture())
-        self.assertGreater(len(perf.mask_fixture()), 150_000)
         records = perf.search_records()
         self.assertEqual(len(records), 20_000)
         self.assertTrue(all(r.count("\x00") == 2 for r in records[:50]))
@@ -39,7 +37,7 @@ class PerfBenchTests(unittest.TestCase):
         # Names are duplicated here on purpose: renaming a bench
         # without recalibrating its budget must fail loudly.
         self.assertEqual(set(perf.BUDGETS_MS), {
-            "mask_200kb", "search_parse_20k", "symbol_index_60_files",
+            "search_parse_20k", "symbol_index_60_files",
             "repo_map_render", "admission_park_resume_2k",
         })
         for budget in perf.BUDGETS_MS.values():

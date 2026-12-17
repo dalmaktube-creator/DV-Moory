@@ -59,20 +59,6 @@ class ResearchImprovements(unittest.TestCase):
         self.m._github_http = http
         return token
 
-    def test_search_masks_whole_multiline_source_before_snippets(self):
-        secret = "private-material-that-must-not-leak"
-        source = "-----BEGIN " + "PRIVATE KEY-----\n" + secret + "\n-----END " + "PRIVATE KEY-----\n"
-        self.add_text("fixture.txt", source)
-        self.git("commit", "-m", "synthetic multiline fixture")
-        for ref in ("", "HEAD"):
-            result = self.m.search_tracked_code("demo", "material", ref=ref)
-            self.assertTrue(result["ok"])
-            self.assertNotIn(secret, json.dumps(result))
-            self.assertTrue(result["redacted"])
-        for detail in ("summary", "evidence", "full"):
-            result = self.m.worker_context("demo", operation="search", query="material", detail=detail)
-            self.assertNotIn(secret, json.dumps(result))
-            self.assertTrue(result["matches"][0]["redacted"])
 
     def test_regex_search_modes_and_discoverability(self):
         self.add_text("alpha.py", "def deposit_bonus_for(user):\n    return 1\nVALUE = 2\n")
@@ -130,86 +116,10 @@ class ResearchImprovements(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertFalse(result['clean'])
 
-    def test_mask_before_pagination_preserves_original_identity_and_positions(self):
-        token = 'ghp_' + 'A' * 24
-        password = 'synthetic-password-value'
-        text = 'سلام\r\ncredential = ' + repr(token) + '\r\npassword = ' + repr(password) + '\r\n'
-        self.add_text('example.txt', text)
-        first = self.m.read_tracked_file('demo', 'example.txt')
-        self.assertTrue(first['redacted'])
-        self.assertNotIn(token, first['content'])
-        self.assertNotIn(password, first['content'])
-        self.assertEqual(first['sha256'], hashlib.sha256(text.encode()).hexdigest())
-        self.assertEqual(len(first['content']), len(text))
-        self.assertEqual(first['content'].count('\r\n'), text.count('\r\n'))
-        cursor = {}
-        chunks = []
-        for _ in range(100):
-            page = self.m.read_tracked_file('demo', 'example.txt', maximum_chars=7, **cursor)
-            self.assertTrue(page['ok'])
-            chunks.append(page['content'])
-            if not page['next_cursor']:
-                break
-            cursor = page['next_cursor']
-        self.assertEqual(''.join(chunks), first['content'])
-        self.git('commit', '-qm', 'synthetic credential fixture')
-        historical = self.m.read_tracked_file('demo', 'example.txt', ref='main')
-        self.assertEqual(historical['content'], first['content'])
-        self.assertEqual(historical['sha256'], first['sha256'])
 
-    def test_multiline_and_generic_assignment_redaction(self):
-        header = '-----BEGIN ' + 'PRIVATE KEY-----'
-        footer = '-----END ' + 'PRIVATE KEY-----'
-        text = header + '\r\nprivate-material\r\n' + footer + '\napi_key="synthetic-api-secret-value"\npassword="short"\n'
-        self.add_text('normal.txt', text)
-        r = self.m.read_tracked_file('demo', 'normal.txt')
-        self.assertNotIn('private-material', r['content'])
-        self.assertNotIn('synthetic-api-secret-value', r['content'])
-        self.assertNotIn('short', r['content'])
-        self.assertTrue(r['redacted'])
-        self.assertEqual(len(text), len(r['content']))
 
-    def test_outbound_nested_payloads_and_search_are_masked(self):
-        token = 'ghp_' + 'B' * 24
-        def nested_output() -> dict:
-            return {'nested': [token], 'public': 'unchanged', 'password': 'short', 'token': 'short-token'}
-        self.m.mcp.tool()(nested_output)
-        r = self.call('nested_output')
-        self.assertNotIn(token, r.model_dump_json())
-        self.assertEqual(json.loads(r.content[0].text)['public'], 'unchanged')
-        self.assertEqual(json.loads(r.content[0].text)['password'], '*****')
-        self.assertNotIn('short-token', r.model_dump_json())
-        self.assertGreater(len(r.content), 1)
-        self.add_text('example.py', 'credential = ' + repr(token) + '\n')
-        for name, args in [('search_tracked_code', {'project': 'demo', 'text': 'credential'}),
-                           ('worker_context', {'project': 'demo', 'operation': 'search', 'query': 'credential', 'detail': 'evidence'})]:
-            result = self.call(name, args)
-            self.assertNotIn(token, result.model_dump_json())
-            self.assertIn('*', result.content[0].text)
 
-    def test_typed_structured_output_is_sanitized_too(self):
-        from pydantic import BaseModel
-        class Model(BaseModel):
-            text: str
-        token = 'ghp_' + 'C' * 24
-        def typed_secret() -> Model:
-            return Model(text=token)
-        self.m.mcp.tool()(typed_secret)
-        result = self.call('typed_secret')
-        self.assertIsNotNone(result.structured_content)
-        self.assertNotIn(token, result.model_dump_json())
-        self.assertEqual(result.structured_content, json.loads(result.content[0].text))
 
-    def test_secret_output_keys_block_without_collisions_and_audit_is_masked(self):
-        token = 'ghp_' + 'D' * 24
-        def keyed_output() -> dict:
-            return {token: 'value'}
-        self.m.mcp.tool()(keyed_output)
-        result = self.call('keyed_output')
-        self.assertTrue(result.is_error)
-        self.assertNotIn(token, result.model_dump_json())
-        self.assertTrue(self.m.audit('probe', 'demo', False, 'Authorization: Bearer ' + token))
-        self.assertNotIn(token, (self.root / 'logs/audit.jsonl').read_text())
 
     def test_profiles_filter_real_registration_and_readonly_wins(self):
         all_names = self.tool_names()
@@ -242,14 +152,13 @@ class ResearchImprovements(unittest.TestCase):
         self.assertTrue(tools['apply_change_set'].annotations.destructive_hint)
         self.assertTrue(tools['code_outline'].annotations.read_only_hint)
 
-    def test_log_snapshot_cache_reuses_redacted_content_and_reauthorizes(self):
+    def test_log_snapshot_cache_reuses_content_and_reauthorizes(self):
         token = self.configure_logs()
         first = self.m.github_get_actions_log('demo', 1, start_offset=0, maximum_chars=8)
         self.assertFalse(first['cache']['hit'])
         second = self.m.github_get_actions_log('demo', 1, maximum_chars=8, **first['next_cursor'])
         self.assertTrue(second['cache']['hit'])
         self.assertEqual(self.log_counts, {'auth_checks': 2, 'downloads': 1})
-        self.assertNotIn(token, repr(self.m.LOG_SNAPSHOT_CACHE))
         self.revoked = True
         denied = self.m.github_get_actions_log('demo', 1, start_offset=0)
         self.assertFalse(denied['ok'])
@@ -317,7 +226,7 @@ class ResearchImprovements(unittest.TestCase):
         self.assertNotEqual(first['schema_sha256'], alternate['schema_sha256'])
         self.assertLessEqual(len(first['tool_metrics']), 256)
 
-    def test_real_http_readonly_profile_and_redacted_read(self):
+    def test_real_http_readonly_profile_and_read(self):
         import socket
         import subprocess
         import sys
@@ -362,8 +271,8 @@ class ResearchImprovements(unittest.TestCase):
                         self.assertIn('disabled', denied.content[0].text.lower())
                         response = await client.call_tool('read_tracked_file', {'project': 'demo', 'path': 'secret-example.txt'})
                         self.assertFalse(response.is_error)
-                        self.assertNotIn(token, response.model_dump_json())
-                        self.assertTrue(json.loads(response.content[0].text)['redacted'])
+                        self.assertIn(token, response.model_dump_json())
+                        self.assertFalse(json.loads(response.content[0].text)['redacted'])
             asyncio.run(asyncio.wait_for(check(), timeout=20))
         finally:
             process.terminate()

@@ -7,7 +7,7 @@ Validation date: 2026-10-29. SDK: pinned `mcp==2.1.1`.
 
 The change reduces generated JSON whitespace, batches exact file ranges,
 serializes transactional apply/validate/rollback, and bounds CI error contexts
-while keeping complete redacted log evidence accessible through SHA-guarded
+while keeping complete log evidence accessible through SHA-guarded
 pagination. It does not introduce arbitrary remote commands, relax allowlists,
 or change workflow/merge/release confirmation requirements.
 
@@ -26,7 +26,7 @@ were serialized as UTF-8 JSON with compact separators for both versions.
 The `list_projects` JSON values were equal after decoding. CI summaries are
 intentionally different representations: the candidate exposes source identity,
 truncation and a full-evidence cursor instead of repeating giant contexts.
-The regression suite separately reconstructs the complete redacted log across
+The regression suite separately reconstructs the complete log across
 pages and compares every character, including the giant assertion line.
 
 These are fixture-specific byte counts, not tokenizer measurements, production
@@ -44,8 +44,7 @@ The existing static, authentication and endpoint-port regressions remain enabled
 - HEAD/file SHA guards and both successful and failed new-file transactions.
 - Rollback of edits, deletions and additions, including validator exceptions.
 - A competing writer blocked throughout validation and rollback.
-- CI failures outside the old tail window, very long assertions, redaction,
-  changed log identities and oversized archive membership.
+- CI failures outside the old tail window, very long assertions, changed log identities and oversized archive membership.
 - Explicit Git output truncation and incomplete static inventories.
 - Compact serialization with the actual SDK, preservation of typed output schema
   and structured content, plus an actual Streamable HTTP client/server round trip.
