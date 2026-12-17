@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Final-review hardening batch.** Maintenance lock now also covers
+  uninstall and transfer freeze/rollback, and the test broker joins
+  the transfer fence; update-journal cleanup removes the journal
+  before its backup so a power loss cannot strand recovery; PKCE
+  challenge/verifier formats are validated; a corrupt token expiry
+  fails closed; queued writes stop on client disconnect instead of
+  running later; test-job status/cancel respect project restrictions;
+  the audit log rotates at 5 MB; `test_job_status` is annotated
+  read-only; GitHub list results add honest `may_have_more`; OAuth
+  pages gain nosniff/frame headers; Windows workflow actions are
+  SHA-pinned; security docs cover PAT mode and the scanner removal.
+
 - **Secret scanner/mask removed; saturation backpressure.** By
   explicit operator decision the secret scanner and output masking
   were removed entirely (tool output, reads, search, logs, patches,

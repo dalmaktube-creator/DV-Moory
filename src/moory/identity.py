@@ -391,7 +391,10 @@ class IdentityStore:
                 return None
             if record.get("revoked_at"):
                 return None
-            expires = _parse_time(str(record.get("expires_at", "")))
+            raw_expires = str(record.get("expires_at", ""))
+            expires = _parse_time(raw_expires)
+            if raw_expires and expires is None:
+                return None  # corrupt expiry must fail closed
             if expires and expires <= _now():
                 return None
             self._touch(str(record["token_id"]))

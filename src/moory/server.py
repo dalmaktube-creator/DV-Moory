@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
-import binascii
 import bisect
 import codecs
 import contextlib
@@ -237,7 +236,11 @@ def project_lock(project: str):
             lock.release()
         return
     with _parked_admission():
-        lock.acquire()
+        # Cancel-aware wait that keeps its FIFO ticket: polling with
+        # a timeout would requeue at the back and scramble order.
+        if not lock.acquire(cancel_event=_CURRENT_CANCEL.get()):
+            raise MooryError("cancelled", "Cancelled while queued",
+                             retryable=True, stage="queue")
     try:
         yield
     finally:
@@ -536,7 +539,8 @@ class _FairLock:
             return self._depth > 0
 
     def acquire(self, blocking: bool = True,
-                timeout: float | None = None) -> bool:
+                timeout: float | None = None,
+                cancel_event: threading.Event | None = None) -> bool:
         me = threading.get_ident()
         with self._cond:
             if self._reentrant and self._depth > 0 and self._owner == me:
@@ -557,13 +561,16 @@ class _FairLock:
                         self._queue.popleft()
                         self._owner, self._depth = me, 1
                         return True
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False
+                    wait_for = 0.25 if cancel_event is not None else None
                     if deadline is not None:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             return False
-                        self._cond.wait(remaining)
-                    else:
-                        self._cond.wait()
+                        wait_for = (remaining if wait_for is None
+                                    else min(wait_for, remaining))
+                    self._cond.wait(wait_for)
             finally:
                 if ticket in self._queue:
                     self._queue.remove(ticket)
@@ -740,7 +747,7 @@ class CompactMCPServer(MCPServer):
             if not hasattr(self, "_moory_registered_names"):
                 self._moory_registered_names = set()
             self._moory_registered_names.add(name)
-            readonly = _is_read_tool(name)
+            readonly = _is_read_tool(name) or name == "test_job_status"
             options = {**kwargs, "annotations": ToolAnnotations(
                 read_only_hint=readonly, destructive_hint=not readonly,
                 idempotent_hint=readonly, open_world_hint=True,
@@ -1713,10 +1720,20 @@ def audit(action: str, project: str, ok: bool, detail: str = "") -> bool:
         "ip": identity.ip if identity else "",
     }
     try:
-        with AUDIT_LOCK, AUDIT_LOG.open("a", encoding="utf-8") as file:
-            file.write(json.dumps(record, ensure_ascii=False) + "\n")
-            file.flush()
-            os.fsync(file.fileno())
+        with AUDIT_LOCK:
+            try:
+                if AUDIT_LOG.stat().st_size > 5_000_000:
+                    AUDIT_LOG.replace(
+                        AUDIT_LOG.with_suffix(".jsonl.1"))
+            except OSError:
+                pass
+            file = AUDIT_LOG.open("a", encoding="utf-8")
+            try:
+                file.write(json.dumps(record, ensure_ascii=False) + "\n")
+                file.flush()
+                os.fsync(file.fileno())
+            finally:
+                file.close()
         return True
     except OSError:
         return False
@@ -6128,9 +6145,14 @@ def test_job_status(job_id: str,
             {"action": "status", "job_id": job_id})
     except RunnerError as error:
         return _err(error.code, str(error), stage="execution")
-    result = format_job(response.get("job") or {}, detail=detail,
-                        maximum_chars=maximum_chars)
-    return result
+    job = response.get("job") or {}
+    identity = CURRENT_IDENTITY.get()
+    if identity is not None and not identity.project_allowed(
+            str(job.get("project", ""))):
+        return _err("project_not_allowed",
+                    "Identity may not access this job's project",
+                    stage="authorization")
+    return format_job(job, detail=detail, maximum_chars=maximum_chars)
 
 
 @mcp.tool()
@@ -6139,6 +6161,18 @@ def cancel_test_job(job_id: str) -> dict:
     Requires moory:execute."""
     if not re.fullmatch(r"[a-f0-9]{32}", job_id or ""):
         return _err("invalid_argument", "invalid job_id", stage="execution")
+    identity = CURRENT_IDENTITY.get()
+    if identity is not None:
+        try:
+            probe = _broker_client().request(
+                {"action": "status", "job_id": job_id})
+        except RunnerError as error:
+            return _err(error.code, str(error), stage="execution")
+        if not identity.project_allowed(
+                str((probe.get("job") or {}).get("project", ""))):
+            return _err("project_not_allowed",
+                        "Identity may not access this job's project",
+                        stage="authorization")
     try:
         response = _broker_client().request(
             {"action": "cancel", "job_id": job_id})
@@ -7559,7 +7593,7 @@ def github_list_issues(
         safe_page = max(1, min(page, 1000))
         items = github_json(project, "/issues", query={"state": state, "per_page": safe_limit, "page": safe_page, "sort": "updated", "direction": "desc"})
         issues = [compact_issue(item) for item in items if "pull_request" not in item]
-        return {"ok": True, "count": len(issues), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "issues": issues}
+        return {"ok": True, "count": len(issues), "page": safe_page, "truncated": len(items) == safe_limit, "may_have_more": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "issues": issues}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -7602,7 +7636,7 @@ def github_list_pull_requests(
         safe_page = max(1, min(page, 1000))
         items = github_json(project, "/pulls", query={"state": state, "per_page": safe_limit, "page": safe_page, "sort": "updated", "direction": "desc"})
         pulls = [compact_pull(item) for item in items[:safe_limit]]
-        return {"ok": True, "count": len(pulls), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "pull_requests": pulls}
+        return {"ok": True, "count": len(pulls), "page": safe_page, "truncated": len(items) == safe_limit, "may_have_more": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "pull_requests": pulls}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -7757,7 +7791,7 @@ def github_list_releases(project: ProjectName, limit: int = 20, page: int = 1) -
         safe_page = max(1, min(page, 1000))
         items = github_json(project, "/releases", query={"per_page": safe_limit, "page": safe_page})
         releases = [compact_release(item) for item in items[:safe_limit]]
-        return {"ok": True, "count": len(releases), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "releases": releases}
+        return {"ok": True, "count": len(releases), "page": safe_page, "truncated": len(items) == safe_limit, "may_have_more": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "releases": releases}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -7800,7 +7834,7 @@ def github_list_workflow_runs(
         safe_page = max(1, min(page, 1000))
         data = github_json(project, "/actions/runs", query={"branch": branch, "status": status, "per_page": safe_limit, "page": safe_page})
         runs = [compact_run(item) for item in data.get("workflow_runs", [])[:safe_limit]]
-        return {"ok": True, "total_count": data.get("total_count"), "count": len(runs), "page": safe_page, "truncated": len(runs) == safe_limit, "next_page": safe_page + 1 if len(runs) == safe_limit else None, "workflow_runs": runs}
+        return {"ok": True, "total_count": data.get("total_count"), "count": len(runs), "page": safe_page, "truncated": len(runs) == safe_limit, "may_have_more": len(runs) == safe_limit, "next_page": safe_page + 1 if len(runs) == safe_limit else None, "workflow_runs": runs}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -8184,7 +8218,7 @@ def github_list_artifacts(project: ProjectName, run_id: int, limit: int = 50, pa
             {"id": item.get("id"), "name": item.get("name"), "size_in_bytes": item.get("size_in_bytes"), "expired": item.get("expired"), "created_at": item.get("created_at"), "expires_at": item.get("expires_at"), "archive_download_url": item.get("archive_download_url")}
             for item in data.get("artifacts", [])[:safe_limit]
         ]
-        return {"ok": True, "total_count": data.get("total_count"), "count": len(artifacts), "page": safe_page, "truncated": len(artifacts) == safe_limit, "next_page": safe_page + 1 if len(artifacts) == safe_limit else None, "artifacts": artifacts}
+        return {"ok": True, "total_count": data.get("total_count"), "count": len(artifacts), "page": safe_page, "truncated": len(artifacts) == safe_limit, "may_have_more": len(artifacts) == safe_limit, "next_page": safe_page + 1 if len(artifacts) == safe_limit else None, "artifacts": artifacts}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -8666,7 +8700,7 @@ def github_list_deployments(project: ProjectName, ref: str = "", environment: st
             }
             for item in items[:safe_limit]
         ]
-        return {"ok": True, "count": len(deployments), "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "deployments": deployments}
+        return {"ok": True, "count": len(deployments), "page": safe_page, "truncated": len(items) == safe_limit, "may_have_more": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None, "deployments": deployments}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -8755,7 +8789,7 @@ def github_list_environments(project: ProjectName, limit: int = 20, page: int = 
             {"id": item.get("id"), "name": item.get("name"), "url": item.get("html_url"), "protection_rules": item.get("protection_rules"), "deployment_branch_policy": item.get("deployment_branch_policy")}
             for item in data.get("environments", [])[:safe_limit]
         ]
-        return {"ok": True, "total_count": data.get("total_count"), "count": len(environments), "page": safe_page, "truncated": len(environments) == safe_limit, "next_page": safe_page + 1 if len(environments) == safe_limit else None, "environments": environments}
+        return {"ok": True, "total_count": data.get("total_count"), "count": len(environments), "page": safe_page, "truncated": len(environments) == safe_limit, "may_have_more": len(environments) == safe_limit, "next_page": safe_page + 1 if len(environments) == safe_limit else None, "environments": environments}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -8818,7 +8852,7 @@ def github_list_actions_variables(project: ProjectName, scope: Literal["reposito
             {"name": item.get("name"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at")}
             for item in data.get("variables", [])[:safe_limit]
         ]
-        return {"ok": True, "scope": scope, "environment": clean_environment or None, "total_count": data.get("total_count"), "count": len(variables), "page": safe_page, "truncated": len(variables) == safe_limit, "next_page": safe_page + 1 if len(variables) == safe_limit else None, "values_redacted": True, "variables": variables}
+        return {"ok": True, "scope": scope, "environment": clean_environment or None, "total_count": data.get("total_count"), "count": len(variables), "page": safe_page, "truncated": len(variables) == safe_limit, "may_have_more": len(variables) == safe_limit, "next_page": safe_page + 1 if len(variables) == safe_limit else None, "values_redacted": True, "variables": variables}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -8870,7 +8904,7 @@ def github_get_pages(project: ProjectName, limit: int = 20, page: int = 1) -> di
             {"id": item.get("id"), "status": item.get("status"), "error": item.get("error"), "commit": item.get("commit"), "duration": item.get("duration"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at")}
             for item in items[:safe_limit]
         ]
-        return {"ok": True, "configured": True, "site": {"url": site.get("html_url"), "status": site.get("status"), "cname": site.get("cname"), "https_enforced": site.get("https_enforced"), "build_type": site.get("build_type"), "source": site.get("source")}, "builds": builds, "page": safe_page, "truncated": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None}
+        return {"ok": True, "configured": True, "site": {"url": site.get("html_url"), "status": site.get("status"), "cname": site.get("cname"), "https_enforced": site.get("https_enforced"), "build_type": site.get("build_type"), "source": site.get("source")}, "builds": builds, "page": safe_page, "truncated": len(items) == safe_limit, "may_have_more": len(items) == safe_limit, "next_page": safe_page + 1 if len(items) == safe_limit else None}
     except Exception as error:
         if "HTTP 404" in str(error):
             return {"ok": True, "configured": False, "site": None, "builds": []}
@@ -8932,7 +8966,7 @@ def github_list_workflows(project: ProjectName, limit: int = 50, page: int = 1) 
             {"id": item.get("id"), "name": item.get("name"), "path": item.get("path"), "state": item.get("state"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url")}
             for item in data.get("workflows", [])[:safe_limit]
         ]
-        return {"ok": True, "total_count": data.get("total_count"), "count": len(workflows), "page": safe_page, "truncated": len(workflows) == safe_limit, "next_page": safe_page + 1 if len(workflows) == safe_limit else None, "workflows": workflows}
+        return {"ok": True, "total_count": data.get("total_count"), "count": len(workflows), "page": safe_page, "truncated": len(workflows) == safe_limit, "may_have_more": len(workflows) == safe_limit, "next_page": safe_page + 1 if len(workflows) == safe_limit else None, "workflows": workflows}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -8981,7 +9015,7 @@ def github_list_commit_checks(project: ProjectName, ref: str, limit: int = 50, p
             {"id": item.get("id"), "name": item.get("name"), "head_sha": item.get("head_sha"), "status": item.get("status"), "conclusion": item.get("conclusion"), "started_at": item.get("started_at"), "completed_at": item.get("completed_at"), "details_url": item.get("details_url"), "html_url": item.get("html_url")}
             for item in data.get("check_runs", [])[:safe_limit]
         ]
-        return {"ok": True, "total_count": data.get("total_count"), "count": len(runs), "page": safe_page, "truncated": len(runs) == safe_limit, "next_page": safe_page + 1 if len(runs) == safe_limit else None, "check_runs": runs}
+        return {"ok": True, "total_count": data.get("total_count"), "count": len(runs), "page": safe_page, "truncated": len(runs) == safe_limit, "may_have_more": len(runs) == safe_limit, "next_page": safe_page + 1 if len(runs) == safe_limit else None, "check_runs": runs}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9068,7 +9102,7 @@ def github_list_commit_statuses(project: ProjectName, ref: str, limit: int = 50,
             {"id": item.get("id"), "sha": item.get("sha"), "state": item.get("state"), "context": item.get("context"), "description": item.get("description"), "target_url": item.get("target_url"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at")}
             for item in items[:safe_limit]
         ]
-        return {"ok": True, "count": len(statuses), "page": safe_page, "truncated": len(statuses) == safe_limit, "next_page": safe_page + 1 if len(statuses) == safe_limit else None, "statuses": statuses}
+        return {"ok": True, "count": len(statuses), "page": safe_page, "truncated": len(statuses) == safe_limit, "may_have_more": len(statuses) == safe_limit, "next_page": safe_page + 1 if len(statuses) == safe_limit else None, "statuses": statuses}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9108,7 +9142,7 @@ def github_list_repository_artifacts(project: ProjectName, name: str = "", limit
             {"id": item.get("id"), "name": item.get("name"), "size_in_bytes": item.get("size_in_bytes"), "expired": item.get("expired"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "expires_at": item.get("expires_at"), "archive_download_url": item.get("archive_download_url"), "workflow_run": item.get("workflow_run")}
             for item in data.get("artifacts", [])[:safe_limit]
         ]
-        return {"ok": True, "total_count": data.get("total_count"), "count": len(artifacts), "page": safe_page, "truncated": len(artifacts) == safe_limit, "next_page": safe_page + 1 if len(artifacts) == safe_limit else None, "artifacts": artifacts}
+        return {"ok": True, "total_count": data.get("total_count"), "count": len(artifacts), "page": safe_page, "truncated": len(artifacts) == safe_limit, "may_have_more": len(artifacts) == safe_limit, "next_page": safe_page + 1 if len(artifacts) == safe_limit else None, "artifacts": artifacts}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9135,7 +9169,7 @@ def github_list_secret_scanning_alerts(project: ProjectName, state: Literal["ope
             {"number": item.get("number"), "state": item.get("state"), "resolution": item.get("resolution"), "secret_type": item.get("secret_type"), "secret_type_display_name": item.get("secret_type_display_name"), "validity": item.get("validity"), "publicly_leaked": item.get("publicly_leaked"), "push_protection_bypassed": item.get("push_protection_bypassed"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "resolved_at": item.get("resolved_at"), "html_url": item.get("html_url")}
             for item in items[:safe_limit]
         ]
-        return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "secrets_redacted": True, "alerts": alerts}
+        return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "may_have_more": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "secrets_redacted": True, "alerts": alerts}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9160,7 +9194,7 @@ def github_list_secret_scanning_locations(project: ProjectName, alert_number: in
         safe_limit = max(1, min(limit, 100)); safe_page = max(1, min(page, 1000))
         items = github_json(project, f"/secret-scanning/alerts/{number}/locations", query={"per_page": safe_limit, "page": safe_page})
         locations = [{"type": item.get("type"), "details": item.get("details")} for item in items[:safe_limit]]
-        return {"ok": True, "alert_number": number, "count": len(locations), "page": safe_page, "truncated": len(locations) == safe_limit, "next_page": safe_page + 1 if len(locations) == safe_limit else None, "locations": locations}
+        return {"ok": True, "alert_number": number, "count": len(locations), "page": safe_page, "truncated": len(locations) == safe_limit, "may_have_more": len(locations) == safe_limit, "next_page": safe_page + 1 if len(locations) == safe_limit else None, "locations": locations}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9200,7 +9234,7 @@ def github_list_code_scanning_alerts(project: ProjectName, state: Literal["open"
             {"number": item.get("number"), "state": item.get("state"), "dismissed_reason": item.get("dismissed_reason"), "rule": item.get("rule"), "tool": item.get("tool"), "most_recent_instance": item.get("most_recent_instance"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "dismissed_at": item.get("dismissed_at"), "fixed_at": item.get("fixed_at"), "html_url": item.get("html_url")}
             for item in items[:safe_limit]
         ]
-        return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "alerts": alerts}
+        return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "may_have_more": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "alerts": alerts}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9251,7 +9285,7 @@ def github_list_dependabot_alerts(project: ProjectName, state: Literal["open", "
             {"number": item.get("number"), "state": item.get("state"), "dependency": item.get("dependency"), "security_advisory": item.get("security_advisory"), "security_vulnerability": item.get("security_vulnerability"), "dismissed_reason": item.get("dismissed_reason"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "fixed_at": item.get("fixed_at"), "html_url": item.get("html_url")}
             for item in items[:safe_limit]
         ]
-        return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "alerts": alerts}
+        return {"ok": True, "count": len(alerts), "page": safe_page, "truncated": len(alerts) == safe_limit, "may_have_more": len(alerts) == safe_limit, "next_page": safe_page + 1 if len(alerts) == safe_limit else None, "alerts": alerts}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9275,7 +9309,7 @@ def github_list_code_quality_findings(project: ProjectName, ref: str = "", limit
         data = github_json(project, "/code-quality/findings", query={"ref": validate_ref(ref, "quality ref") if ref else "", "per_page": safe_limit, "page": safe_page})
         items = data.get("findings", data if isinstance(data, list) else [])
         findings = [{"id": item.get("id"), "rule_id": item.get("rule_id"), "severity": item.get("severity"), "message": item.get("message"), "path": item.get("path"), "start_line": item.get("start_line"), "end_line": item.get("end_line"), "state": item.get("state"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(findings), "page": safe_page, "truncated": len(findings) == safe_limit, "next_page": safe_page + 1 if len(findings) == safe_limit else None, "findings": findings}
+        return {"ok": True, "count": len(findings), "page": safe_page, "truncated": len(findings) == safe_limit, "may_have_more": len(findings) == safe_limit, "next_page": safe_page + 1 if len(findings) == safe_limit else None, "findings": findings}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9288,7 +9322,7 @@ def github_list_secret_scanning_bypass_requests(project: ProjectName, status: Li
         data = github_json(project, "/bypass-requests/secret-scanning", query={"status": "" if status == "all" else status, "per_page": safe_limit, "page": safe_page})
         items = data.get("bypass_requests", data if isinstance(data, list) else [])
         requests = [{"number": item.get("number"), "status": item.get("status"), "reason": item.get("reason"), "requester": compact_user(item.get("requester")), "reviewer": compact_user(item.get("reviewer")), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "expires_at": item.get("expires_at"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(requests), "page": safe_page, "truncated": len(requests) == safe_limit, "next_page": safe_page + 1 if len(requests) == safe_limit else None, "bypass_requests": requests}
+        return {"ok": True, "count": len(requests), "page": safe_page, "truncated": len(requests) == safe_limit, "may_have_more": len(requests) == safe_limit, "next_page": safe_page + 1 if len(requests) == safe_limit else None, "bypass_requests": requests}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9314,7 +9348,7 @@ def github_list_repository_security_advisories(project: ProjectName, state: Lite
             {"ghsa_id": item.get("ghsa_id"), "cve_id": item.get("cve_id"), "summary": item.get("summary"), "severity": item.get("severity"), "state": item.get("state"), "identifiers": item.get("identifiers"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "published_at": item.get("published_at"), "closed_at": item.get("closed_at"), "html_url": item.get("html_url")}
             for item in items[:safe_limit]
         ]
-        return {"ok": True, "count": len(advisories), "truncated": len(advisories) == safe_limit, "advisories": advisories}
+        return {"ok": True, "count": len(advisories), "truncated": len(advisories) == safe_limit, "may_have_more": len(advisories) == safe_limit, "advisories": advisories}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9409,7 +9443,7 @@ def github_list_attestations(project: ProjectName, subject_digest: str, predicat
         data = github_json(project, "/attestations/" + quote_path_value(digest), query={"predicate_type": predicate_type.strip(), "per_page": safe_limit})
         items = data.get("attestations", [])[:safe_limit]
         attestations = [{"repository_id": item.get("repository_id"), "bundle_url": item.get("bundle_url"), "initiator": item.get("initiator")} for item in items]
-        return {"ok": True, "subject_digest": digest, "count": len(attestations), "truncated": len(items) == safe_limit, "attestations": attestations}
+        return {"ok": True, "subject_digest": digest, "count": len(attestations), "truncated": len(items) == safe_limit, "may_have_more": len(items) == safe_limit, "attestations": attestations}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9422,7 +9456,7 @@ def github_list_packages(project: ProjectName, package_type: Literal["npm", "mav
         owner_type = (github_json(project, "").get("owner") or {}).get("type"); account_json = github_org_json if owner_type == "Organization" else github_user_json
         items = account_json(project, "/packages", {"package_type": package_type, "visibility": "" if visibility == "all" else visibility, "per_page": safe_limit, "page": safe_page})
         packages = [{"id": item.get("id"), "name": item.get("name"), "package_type": item.get("package_type"), "visibility": item.get("visibility"), "version_count": item.get("version_count"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(packages), "page": safe_page, "truncated": len(packages) == safe_limit, "packages": packages}
+        return {"ok": True, "count": len(packages), "page": safe_page, "truncated": len(packages) == safe_limit, "may_have_more": len(packages) == safe_limit, "packages": packages}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9435,7 +9469,7 @@ def github_list_package_versions(project: ProjectName, package_type: Literal["np
         owner_type = (github_json(project, "").get("owner") or {}).get("type"); account_json = github_org_json if owner_type == "Organization" else github_user_json
         items = account_json(project, f"/packages/{package_type}/{name}/versions", {"state": state, "per_page": safe_limit, "page": safe_page})
         versions = [{"id": item.get("id"), "name": item.get("name"), "url": item.get("url"), "package_html_url": item.get("package_html_url"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "metadata": item.get("metadata")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(versions), "page": safe_page, "truncated": len(versions) == safe_limit, "versions": versions}
+        return {"ok": True, "count": len(versions), "page": safe_page, "truncated": len(versions) == safe_limit, "may_have_more": len(versions) == safe_limit, "versions": versions}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9521,7 +9555,7 @@ def github_list_labels(project: ProjectName, limit: int = 50, page: int = 1) -> 
         safe_limit = max(1, min(limit, 100)); safe_page = max(1, min(page, 1000))
         items = github_json(project, "/labels", query={"per_page": safe_limit, "page": safe_page})
         labels = [{"name": item.get("name"), "color": item.get("color"), "description": item.get("description"), "default": item.get("default")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(labels), "page": safe_page, "truncated": len(labels) == safe_limit, "labels": labels}
+        return {"ok": True, "count": len(labels), "page": safe_page, "truncated": len(labels) == safe_limit, "may_have_more": len(labels) == safe_limit, "labels": labels}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9550,7 +9584,7 @@ def github_list_milestones(project: ProjectName, state: Literal["open", "closed"
         safe_limit = max(1, min(limit, 100)); safe_page = max(1, min(page, 1000))
         items = github_json(project, "/milestones", query={"state": state, "per_page": safe_limit, "page": safe_page})
         milestones = [{"number": item.get("number"), "title": item.get("title"), "state": item.get("state"), "description": item.get("description"), "due_on": item.get("due_on"), "open_issues": item.get("open_issues"), "closed_issues": item.get("closed_issues")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(milestones), "page": safe_page, "truncated": len(milestones) == safe_limit, "milestones": milestones}
+        return {"ok": True, "count": len(milestones), "page": safe_page, "truncated": len(milestones) == safe_limit, "may_have_more": len(milestones) == safe_limit, "milestones": milestones}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9758,7 +9792,7 @@ def github_list_collaborators(project: ProjectName, affiliation: Literal["outsid
         safe_limit = max(1, min(limit, 100)); safe_page = max(1, min(page, 1000))
         items = github_json(project, "/collaborators", query={"affiliation": affiliation, "permission": "" if permission == "all" else permission, "per_page": safe_limit, "page": safe_page})
         collaborators = [{"login": item.get("login"), "id": item.get("id"), "type": item.get("type"), "role_name": item.get("role_name"), "permissions": item.get("permissions"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(collaborators), "page": safe_page, "truncated": len(collaborators) == safe_limit, "collaborators": collaborators}
+        return {"ok": True, "count": len(collaborators), "page": safe_page, "truncated": len(collaborators) == safe_limit, "may_have_more": len(collaborators) == safe_limit, "collaborators": collaborators}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9785,7 +9819,7 @@ def github_list_repository_invitations(project: ProjectName, limit: int = 50, pa
         safe_limit = max(1, min(limit, 100)); safe_page = max(1, min(page, 1000))
         items = github_json(project, "/invitations", query={"per_page": safe_limit, "page": safe_page})
         invitations = [{"id": item.get("id"), "invitee": compact_user(item.get("invitee")), "inviter": compact_user(item.get("inviter")), "permissions": item.get("permissions"), "created_at": item.get("created_at"), "expired": item.get("expired"), "html_url": item.get("html_url")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(invitations), "page": safe_page, "truncated": len(invitations) == safe_limit, "invitations": invitations}
+        return {"ok": True, "count": len(invitations), "page": safe_page, "truncated": len(invitations) == safe_limit, "may_have_more": len(invitations) == safe_limit, "invitations": invitations}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 
@@ -9797,7 +9831,7 @@ def github_list_rulesets(project: ProjectName, include_parents: bool = True, lim
         safe_limit = max(1, min(limit, 100)); safe_page = max(1, min(page, 1000))
         items = github_json(project, "/rulesets", query={"includes_parents": str(bool(include_parents)).lower(), "per_page": safe_limit, "page": safe_page})
         rulesets = [{"id": item.get("id"), "name": item.get("name"), "target": item.get("target"), "source_type": item.get("source_type"), "source": item.get("source"), "enforcement": item.get("enforcement"), "node_id": item.get("node_id"), "links": item.get("_links")} for item in items[:safe_limit]]
-        return {"ok": True, "count": len(rulesets), "page": safe_page, "truncated": len(rulesets) == safe_limit, "rulesets": rulesets}
+        return {"ok": True, "count": len(rulesets), "page": safe_page, "truncated": len(rulesets) == safe_limit, "may_have_more": len(rulesets) == safe_limit, "rulesets": rulesets}
     except Exception as error:
         return {"ok": False, "error": str(error)[:500]}
 

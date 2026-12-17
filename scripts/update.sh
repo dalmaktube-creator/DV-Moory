@@ -655,12 +655,12 @@ recover_interrupted_update() {
   fi
   if [[ $JOURNAL_PHASE == committed ]]; then
     # The new version already proved healthy; only cleanup was lost.
-    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    rm -f "$UPDATE_JOURNAL"; rm -rf "$JOURNAL_BACKUP"
     return 0
   fi
   say "Recovering from an interrupted update; restoring the previous version first..."
   if restore_previous_version && prove_restored_healthy; then
-    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    rm -f "$UPDATE_JOURNAL"; rm -rf "$JOURNAL_BACKUP"
     say "Previous version restored and healthy; continuing with the update."
     return 0
   fi
@@ -688,7 +688,7 @@ recover_at_boot() {
   if [[ $JOURNAL_PHASE == committed ]]; then
     # The new version already proved healthy; only cleanup was
     # lost. Never disturb the healthy service for that.
-    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    rm -f "$UPDATE_JOURNAL"; rm -rf "$JOURNAL_BACKUP"
     say "Interrupted update had already committed; cleaned up its journal and backup."
     return 0
   fi
@@ -720,11 +720,11 @@ recover_health() {
     return 1
   fi
   if [[ $JOURNAL_PHASE == committed ]]; then
-    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    rm -f "$UPDATE_JOURNAL"; rm -rf "$JOURNAL_BACKUP"
     return 0
   fi
   if poll_restored_healthy; then
-    rm -rf "$JOURNAL_BACKUP" "$UPDATE_JOURNAL"
+    rm -f "$UPDATE_JOURNAL"; rm -rf "$JOURNAL_BACKUP"
     say "Previous version restored and healthy; interrupted-update journal cleared."
     return 0
   fi
@@ -803,7 +803,7 @@ fail_update() {
   printf 'Update failed: %s\n' "$message"
   say "Restoring the previous version..."
   if rollback; then
-    rm -rf "$BACKUP" "$UPDATE_JOURNAL"
+    rm -f "$UPDATE_JOURNAL"; rm -rf "$BACKUP"
     say "Previous version restored and healthy."
   else
     # Keep journal + backup: the next update retries recovery
@@ -1069,7 +1069,7 @@ render_bar Install "$STEP_FINISH" "$INSTALL_TOTAL" "finishing up"
 write_journal committed || true
 if (( VENV_SWAPPED )); then rm -rf "$PREVIOUS_VENV"; fi
 VENV_SWAPPED=0
-rm -rf "$BACKUP" "$UPDATE_JOURNAL"; trap - ERR INT TERM
+rm -f "$UPDATE_JOURNAL"; rm -rf "$BACKUP"; trap - ERR INT TERM
 # Record the exact source now running (update tracks main) in install.env
 # and the install manifest, preserving every other install.env key, so a
 # later transfer pins to this commit. Best-effort: the update is already

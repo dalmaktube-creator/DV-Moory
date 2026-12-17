@@ -2641,7 +2641,8 @@ def receive(layout: Layout, server: str, token: str, *,
 FENCE_UNITS = ["moory.service", "moory-fetch.timer", "moory-fetch.service",
                "moory-update-recovery.service",
                "moory-update-recovery-health.service",
-               "moory-lab-mcp.service", "moory-lab-gateway.service"]
+               "moory-lab-mcp.service", "moory-lab-gateway.service",
+               "moory-test-broker.service"]
 ROLLBACK_KEEP_DAYS = 7
 
 
@@ -2669,7 +2670,42 @@ def maintenance_site(layout: Layout, domain: str, https_port: int) -> None:
         run(["systemctl", "reload", "caddy"], check=False)
 
 
-def freeze_old(layout: Layout, session: dict) -> bytes:
+
+import contextlib as _contextlib
+
+@_contextlib.contextmanager
+def _maintenance_lock(layout):
+    """Shared install/update/transfer/uninstall lock (non-blocking).
+
+    Held only around state-changing transfer steps so a concurrent
+    update cannot swap files under a freeze/import (or vice versa).
+    """
+    if os.environ.get("MOORY_MAINTENANCE_LOCK_HELD") == "1":
+        yield
+        return
+    lock_path = Path(os.environ.get(
+        "MOORY_MAINTENANCE_LOCK",
+        str(layout.p("var/lib/moory/maintenance.lock"))))
+    if lock_path.parent.is_symlink():
+        raise TransferError(f"unsafe maintenance lock path: {lock_path}")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "w")
+    try:
+        import fcntl
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise TransferError(
+                "another Moory install, update or transfer is running")
+        os.environ["MOORY_MAINTENANCE_LOCK_HELD"] = "1"
+        try:
+            yield
+        finally:
+            os.environ.pop("MOORY_MAINTENANCE_LOCK_HELD", None)
+    finally:
+        fh.close()
+
+def _freeze_old_locked(layout: Layout, session: dict) -> bytes:
     """Freeze + fence this server, then build the final delta bundle."""
     env = layout.install_env()
     domain = session.get("domain") or env.get("MOORY_DOMAIN", "")
@@ -2699,7 +2735,7 @@ def freeze_old(layout: Layout, session: dict) -> bytes:
     return ciphertext
 
 
-def rollback_old(layout: Layout, *, force: bool = False,
+def _rollback_old_locked(layout: Layout, *, force: bool = False,
                  runner=None) -> dict:
     """Unfence this server.  Only safe before the new server took writes;
     after that, rollback means a reverse transfer, not DNS flip-back.
@@ -2774,6 +2810,17 @@ def rollback_old(layout: Layout, *, force: bool = False,
 # not strand the placeholder.
 CERT_WATCH_DAYS = 7
 
+
+
+def freeze_old(layout: Layout, session: dict) -> bytes:
+    with _maintenance_lock(layout):
+        return _freeze_old_locked(layout, session)
+
+
+def rollback_old(layout: Layout, *, force: bool = False,
+                 runner=None) -> dict:
+    with _maintenance_lock(layout):
+        return _rollback_old_locked(layout, force=force, runner=runner)
 
 def resolve_domain_ips(domain: str, resolver=None) -> set[str]:
     """All A/AAAA addresses DNS currently returns for domain."""
