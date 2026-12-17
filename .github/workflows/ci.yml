@@ -20,7 +20,7 @@ jobs:
       - run: python -m pip check
       # Same checks as scripts/test.sh, but the suite runs once,
       # under stdlib coverage (sys.monitoring): measured 62.94%
-      # in-process on 2026-12-16 (529 tests, ~102s), floor 57%
+      # in-process when measured, floor 57%
       # leaves ~6 points of margin for a real drop, not noise.
       # Platform jobs below still run plain ./scripts/test.sh on
       # every supported OS, so no gate is lost. Perf bench budgets

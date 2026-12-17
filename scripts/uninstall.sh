@@ -35,6 +35,38 @@ main() {
     exec sudo -- "$0" "$@"
   fi
 
+  # Same maintenance lock as install/update: uninstall must not run
+  # while an update/install/transfer is swapping state underneath it.
+  if [[ ${MOORY_MAINTENANCE_LOCK_HELD:-} != 1 ]]; then
+    command -v flock >/dev/null 2>&1 || {
+      echo "flock is required; no changes made" >&2; return 1; }
+    local lock=${MOORY_MAINTENANCE_LOCK:-}
+    if [[ -z $lock ]]; then
+      # Sandbox: do not create /var/lib/moory just to lock, or a
+      # second uninstall would find (and remove) only that directory.
+      if [[ -n $PREFIX && ! -d $PREFIX/var/lib/moory ]]; then
+        lock=$PREFIX/.moory-maintenance.lock
+      else
+        lock=$PREFIX/var/lib/moory/maintenance.lock
+      fi
+    fi
+    local lock_dir=${lock%/*}
+    [[ $lock_dir != "$lock" && ! -L $lock_dir ]] || {
+      echo "Unsafe Moory maintenance lock path: $lock" >&2; return 1; }
+    if [[ ! -d $lock_dir ]]; then
+      if [[ -z $PREFIX && $EUID -eq 0 ]]; then
+        install -d -o root -g root -m 700 "$lock_dir"
+      else
+        mkdir -p "$lock_dir"
+      fi
+    fi
+    exec 9>"$lock"
+    flock -n 9 || {
+      echo "Another Moory install, update or transfer is already running." >&2
+      return 1; }
+    export MOORY_MAINTENANCE_LOCK_HELD=1
+  fi
+
   local RESET='\033[0m' BOLD='\033[1m' RED='\033[38;5;203m'
   local YELLOW='\033[38;5;220m' GREEN='\033[38;5;82m'
   if [[ ! -t 1 || -n ${NO_COLOR:-} ]]; then

@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -650,6 +650,8 @@ class OAuthHandler:
         body = json.dumps(payload).encode()
         hdrs = [(b"content-type", b"application/json"),
                 (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"x-frame-options", b"DENY"),
                 (b"content-length", str(len(body)).encode())]
         for key, value in (headers or {}).items():
             hdrs.append((key.encode(), value.encode()))
@@ -667,9 +669,12 @@ class OAuthHandler:
         # the authorize page adds the validated redirect origin.
         hdrs = [(b"content-type", b"text/html; charset=utf-8"),
                 (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"x-frame-options", b"DENY"),
                 (b"content-security-policy",
                  ("default-src 'none'; script-src 'unsafe-inline'; "
                   "style-src 'unsafe-inline'; connect-src 'self'; "
+                  "frame-ancestors 'none'; base-uri 'none'; "
                   f"form-action {form_action}").encode()),
                 (b"content-length", str(len(body)).encode())]
         for key, value in (headers or {}).items():
@@ -796,7 +801,9 @@ class OAuthHandler:
             key = loopback_key(redirect_uri)
             if not key or key not in {loopback_key(u) for u in client["redirect_uris"]}:
                 return None, "invalid_redirect_uri"
-        if params.get("code_challenge_method") != "S256" or not params.get("code_challenge"):
+        if (params.get("code_challenge_method") != "S256"
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}",
+                                    params.get("code_challenge", ""))):
             return None, "invalid_request: PKCE S256 required"
         resource = params.get("resource", "")
         if resource and self.resource and resource != self.resource:
@@ -1003,6 +1010,8 @@ and paste it only into that client's private token form — never into chat.</p>
         await send({"type": "http.response.start", "status": 302,
                     "headers": [(b"location", location.encode()),
                                 (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"x-frame-options", b"DENY"),
                                 (b"content-length", b"0")]})
         await send({"type": "http.response.body", "body": b""})
 
@@ -1020,6 +1029,9 @@ and paste it only into that client's private token form — never into chat.</p>
                 return data["codes"].pop(code_hash, None)
             record = self.store.mutate(pop_code)
             verifier = form.get("code_verifier", "")
+            if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier):
+                await self._json(send, 400, {"error": "invalid_grant"})
+                return
             challenge = _b64u(hashlib.sha256(verifier.encode()).digest())
             if (not record or record.get("exp", 0) <= time.time()
                     or record.get("client_id") != form.get("client_id")

@@ -8,7 +8,6 @@ import hmac
 from contextlib import closing
 import json
 import re
-import secrets
 import sqlite3
 import time
 import threading

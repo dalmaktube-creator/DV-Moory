@@ -228,7 +228,7 @@ class ScriptWiringTests(unittest.TestCase):
         self.assertIn("/root/moory-update-backup.*", text)
         # Failed rollback keeps the journal for the next run.
         fail = text[text.index("fail_update() {"):]
-        self.assertIn('rm -rf "$BACKUP" "$UPDATE_JOURNAL"', fail)
+        self.assertIn('rm -f "$UPDATE_JOURNAL"; rm -rf "$BACKUP"', fail)
         self.assertIn("next update retries recovery", fail)
 
 
