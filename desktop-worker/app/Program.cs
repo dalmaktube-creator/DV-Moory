@@ -17,7 +17,7 @@ internal static class Program {
         ApplicationConfiguration.Initialize();
         if(args.Length==1&&args[0]=="--ci-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){Environment.ExitCode=SelfTest.Run();return;}
         if(args.Length==1&&args[0]=="--ci-indicator-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){try{using var w=new WorkerForm();w.CiValidateIndicator();Environment.ExitCode=0;}catch(Exception e){try{File.AppendAllText(Path.Combine(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE_DIR")??Path.GetTempPath(),"selftest-error.txt"),e.ToString()+"\n");}catch{}Environment.ExitCode=1;}return;}
-        if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");var connected=new WorkerForm();connected.CiPreviewConnected();SelfTest.Capture(connected,"worker-connected.png");var small=new WorkerForm();small.CiPreviewConnected();small.ClientSize=new Size(1077,540);small.ApplyResponsiveForCapture();SelfTest.Capture(small,"worker-small.png");System.Threading.Thread.Sleep(6000);return;}
+        if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");var connected=new WorkerForm();connected.CiPreviewConnected();SelfTest.Capture(connected,"worker-connected.png");var small=new WorkerForm();small.CiPreviewConnected();small.ClientSize=new Size(920,540);small.ApplyResponsiveForCapture();SelfTest.Capture(small,"worker-small.png");System.Threading.Thread.Sleep(6000);return;}
         if(args.Length==2&&args[0]=="--update"){Environment.ExitCode=Setup.Update(args[1]);return;}
         string exe = Environment.ProcessPath ?? "";
         if (Path.GetFileName(exe).Equals("MooryLabWorker.exe",StringComparison.OrdinalIgnoreCase))
@@ -241,7 +241,7 @@ internal sealed class WorkerForm:Form {
         var workArea=(Screen.PrimaryScreen?.WorkingArea)??new Rectangle(0,0,1366,720);
         double dpiScale=Math.Max(1.0,DeviceDpi/96.0);
         ClientSize=FitClientSize(workArea,dpiScale);
-        MinimumSize=new Size(Math.Min(880,ClientSize.Width),Math.Min(520,ClientSize.Height));
+        MinimumSize=new Size(Math.Min(920,ClientSize.Width),Math.Min(540,ClientSize.Height));
         foreach(var f in new[]{origin,key,workspace}){f.RightToLeft=RightToLeft.No;f.TextAlign=HorizontalAlignment.Left;}adapter.RightToLeft=RightToLeft.No;
         Directory.CreateDirectory(data);recipient=LoadIdentity();EnsurePublicKey();workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(16,10,16,14),BackColor=Theme.Bg};layoutGrid=layout;
@@ -277,25 +277,34 @@ internal sealed class WorkerForm:Form {
     // settings and the log all stay visible without clipping.
     void ApplyResponsive(){
         if(layoutGrid==null||formGrid==null)return;
-        bool compact=ClientSize.Height<700||ClientSize.Width<1150;
-        if(compact==compactMode&&layoutGrid.RowStyles[0].Height>0)return;
-        compactMode=compact;
-        layoutGrid.Padding=compact?new Padding(10,6,10,8):new Padding(16,10,16,14);
-        layoutGrid.RowStyles[0].Height=compact?60:84;
-        layoutGrid.RowStyles[1].Height=compact?68:74;
-        layoutGrid.RowStyles[2].Height=compact?260:344;
-        if(trafficRow!=null){float[] cols=compact?new float[]{26,21,22,14,17}:new float[]{23,22,23,15,17};for(int i=0;i<cols.Length;i++)trafficRow.ColumnStyles[i].Width=cols[i];}
-        updated.Font=compact?new Font("Segoe UI",8.5f):Theme.Small;
-        float[] rows=compact?new float[]{42,38,38,38,30}:new float[]{50,48,48,48,44};
+        // Three tiers by real client height; the log always keeps a usable
+        // height and nothing overlaps at the locked minimum (920x540).
+        int tier=ClientSize.Height>=760&&ClientSize.Width>=1150?0:ClientSize.Height>=620?1:2;
+        if(tier==responsiveTier){FitColumns();return;}
+        responsiveTier=tier;
+        layoutGrid.Padding=tier==0?new Padding(16,10,16,14):tier==1?new Padding(12,8,12,10):new Padding(10,6,10,8);
+        layoutGrid.RowStyles[0].Height=tier==0?84:tier==1?64:54;
+        layoutGrid.RowStyles[1].Height=tier==0?74:tier==1?66:56;
+        layoutGrid.RowStyles[2].Height=tier==0?344:tier==1?282:230;
+        if(trafficRow!=null){float[] cols=tier==0?new float[]{23,22,23,15,17}:new float[]{26,21,22,14,17};for(int i=0;i<cols.Length;i++)trafficRow.ColumnStyles[i].Width=cols[i];}
+        updated.Font=tier==2?new Font("Segoe UI",8f):tier==1?new Font("Segoe UI",8.5f):Theme.Small;
+        float[] rows=tier==0?new float[]{50,48,48,48,44}:tier==1?new float[]{42,40,40,40,32}:new float[]{34,32,32,32,24};
         for(int i=0;i<rows.Length;i++)formGrid.RowStyles[i].Height=rows[i];
-        if(trafficPanel!=null)trafficPanel.Padding=new Padding(compact?4:8);
-        if(settingsPanel!=null)settingsPanel.Padding=new Padding(compact?8:14);
-        if(logPanel!=null)logPanel.Padding=new Padding(compact?6:10);
-        if(logGrid!=null){logGrid.RowStyles[0].Height=compact?38:46;logGrid.RowStyles[1].Height=compact?26:34;}
-        if(titleLabel!=null)titleLabel.Font=compact?new Font("Segoe UI",16.5f,FontStyle.Bold):Theme.Title;
-        var trafficFont=compact?new Font("Segoe UI",10.5f,FontStyle.Bold):Theme.Big;
+        if(trafficPanel!=null)trafficPanel.Padding=new Padding(tier==0?8:4);
+        if(settingsPanel!=null)settingsPanel.Padding=new Padding(tier==0?14:tier==1?10:6);
+        if(logPanel!=null)logPanel.Padding=new Padding(tier==0?10:6);
+        if(logGrid!=null){logGrid.RowStyles[0].Height=tier==0?46:tier==1?40:34;logGrid.RowStyles[1].Height=tier==0?34:tier==1?28:24;}
+        if(titleLabel!=null)titleLabel.Font=tier==0?Theme.Title:tier==1?new Font("Segoe UI",16.5f,FontStyle.Bold):new Font("Segoe UI",15f,FontStyle.Bold);
+        if(subtitleLabel!=null)subtitleLabel.Visible=tier<2;
+        if(settingsSubtitle!=null)settingsSubtitle.Visible=tier<2;
+        if(autoLabelField!=null)autoLabelField.Font=tier==2?new Font("Segoe UI",8.5f):Theme.Small;
+        var trafficFont=tier==0?Theme.Big:tier==1?new Font("Segoe UI",10.5f,FontStyle.Bold):new Font("Segoe UI",9.5f,FontStyle.Bold);
         todayTotal.Font=todayFlow.Font=sessionFlow.Font=trafficFont;
-        choose.Height=compact?28:36;
+        var actionFont=tier==2?new Font("Segoe UI",11f,FontStyle.Bold):new Font("Segoe UI",13f,FontStyle.Bold);
+        start.Font=stop.Font=security.Font=actionFont;
+        currentJob.Font=tier==2?new Font("Segoe UI",11f,FontStyle.Bold):new Font("Segoe UI",12.5f,FontStyle.Bold);
+        log.Font=history.Font=tier==2?new Font("Segoe UI",11f):Theme.LogFont;
+        choose.Height=tier==0?36:tier==1?30:26;
         pillsPanel?.PerformLayout();
         FitColumns();
     }
@@ -325,11 +334,11 @@ internal sealed class WorkerForm:Form {
         var titles=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         titles.RowStyles.Add(new(SizeType.Percent,58));titles.RowStyles.Add(new(SizeType.Percent,42));
         titleLabel=new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft};titles.Controls.Add(titleLabel,0,0);
-        titles.Controls.Add(new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.TopLeft},0,1);
+        subtitleLabel=new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.TopLeft};titles.Controls.Add(subtitleLabel,0,1);
         left.Controls.Add(titles,1,0);head.Controls.Add(left,0,0);
         // Connection status: right side, above today's traffic (owner correction).
         var pills=new FlowLayoutPanel{AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Anchor=AnchorStyles.Right|AnchorStyles.Top,Margin=new Padding(0,14,0,0)};
-        var autoLabel=new Label{Text="راه‌اندازی مجدد خودکار",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=true,RightToLeft=RightToLeft.Yes,Margin=new Padding(2,6,6,0)};
+        var autoLabel=autoLabelField=new Label{Text="راه‌اندازی مجدد خودکار",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=true,RightToLeft=RightToLeft.Yes,Margin=new Padding(2,6,6,0)};
         autoRestart.Margin=new Padding(0,4,10,0);
         new ToolTip().SetToolTip(autoRestart,"اگر ارتباط ۲۰ ثانیه قطع بماند، خودش توقف و دوباره شروع می‌کند");
         pills.Controls.Add(autoLabel);pills.Controls.Add(autoRestart);
@@ -401,7 +410,7 @@ internal sealed class WorkerForm:Form {
         var headTexts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=new Padding(0)};
         headTexts.RowStyles.Add(new(SizeType.Percent,58));headTexts.RowStyles.Add(new(SizeType.Percent,42));
         headTexts.Controls.Add(Rtl("تنظیمات اتصال",new Font("Segoe UI",13.5f,FontStyle.Bold),Theme.Text,ContentAlignment.BottomLeft),0,0);
-        headTexts.Controls.Add(Rtl("پیکربندی سرور و فضای کاری",Theme.Small,Theme.Dim,ContentAlignment.TopLeft),0,1);
+        settingsSubtitle=Rtl("پیکربندی سرور و فضای کاری",Theme.Small,Theme.Dim,ContentAlignment.TopLeft);headTexts.Controls.Add(settingsSubtitle,0,1);
         form.Controls.Add(headTexts,0,0);form.SetColumnSpan(headTexts,3);
         form.Controls.Add(new Label{Text="⚙",Font=new Font("Segoe UI",17f),ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleRight},3,0);
         form.Controls.Add(FieldBox("◎",origin),0,1);form.SetColumnSpan(form.GetControlFromPosition(0,1)!,3);
@@ -461,7 +470,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         grid.Controls.Add(host,0,2);
         panel.Controls.Add(grid);return panel;
     }
-    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; TableLayoutPanel? headPanel; TableLayoutPanel? trafficRow; Label? titleLabel; bool compactMode;
+    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; TableLayoutPanel? headPanel; TableLayoutPanel? trafficRow; Label? titleLabel; Label? subtitleLabel; Label? settingsSubtitle; Label? autoLabelField; int responsiveTier=-1;
     Control BuildLogHead(){
         logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,BackColor=Color.Transparent,Margin=new Padding(0)};logHead.RowStyles.Add(new(SizeType.Percent,100));
         logHead.ColumnStyles.Add(new(SizeType.Absolute,216));logHead.ColumnStyles.Add(new(SizeType.Absolute,142));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -612,7 +621,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(ShouldAutoRestart(true,true,false,1000,99000,0,false,false,true))throw new InvalidOperationException("running job blocks auto-restart");
         var fitted=FitClientSize(new Rectangle(0,0,1366,720),1.25);
         if(fitted.Width>1093||fitted.Height>576)throw new InvalidOperationException("window must fit 1366x768 at 125% DPI");
-        if(MinimumSize.Width>880||MinimumSize.Height>520)throw new InvalidOperationException("minimum size too large for VM screen");
+        if(MinimumSize.Width>920||MinimumSize.Height>540)throw new InvalidOperationException("minimum size too large for VM screen");
         SetInputsEnabled(false);
         if(security.Enabled||!security.KeepColorWhenDisabled)throw new InvalidOperationException("security button must stay blue while running");
         SetInputsEnabled(true);
