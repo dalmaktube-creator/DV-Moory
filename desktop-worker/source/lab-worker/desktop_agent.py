@@ -93,20 +93,27 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
     job,lease=claim['job'],claim['lease_id']
     if not isinstance(job,dict) or not isinstance(job.get('id'),str) or not isinstance(lease,str):raise ValueError('invalid claim')
     action=job.get('action','unknown')
+    defaults={'device_info':'بررسی وضعیت و مشخصات ماشین مجازی','list_files':'خواندن فهرست فایل‌های پوشه کار','read_text':'خواندن متن یک فایل مشخص','write_text':'نوشتن متن در فایل مشخص‌شده','run_tests':'اجرای تست‌های پروژه داخل ماشین مجازی','exec_signed':'اجرای فرمان امضاشده داخل ماشین مجازی'}
+    title=job.get('title') if isinstance(job.get('title'),str) and job['title'].strip() else defaults.get(action,'انجام کار نامشخص داخل ماشین مجازی')
+    if action=='exec_signed':
+        try:
+            signed_title=json.loads(job.get('payload','')).get('title')
+            if isinstance(signed_title,str) and signed_title.strip():title=signed_title.strip()
+        except (ValueError,AttributeError):pass
     if action not in ('device_info','list_files','read_text','write_text','run_tests','exec_signed'): action='unknown'
     identity=hashlib.sha256(json.dumps(job,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
     cached=stats.pending_results.get(job['id'])
     if cached:
         if cached[0]!=identity:raise ValueError('job identity mismatch')
         output=cached[1];succeeded=output.get('ok') is True
-        stats.event('info','ارسال مجدد نتیجهٔ کار: '+action)
+        stats.event('info','ارسال مجدد نتیجه: '+title)
     else:
         if len(stats.pending_results)>=128:raise ValueError('too many unresolved results')
-        stats.event('info','شروع کار: '+action)
+        stats.event('info','شروع: '+title)
         try:
             if action=='exec_signed':
                 if not exec_config or not exec_config.get('enabled'): raise WorkerError('signed execution disabled')
-                if set(job)!={'id','action','payload','signature'}: raise WorkerError('invalid execution job')
+                if set(job) not in ({'id','action','payload','signature'},{'id','action','payload','signature','title'}): raise WorkerError('invalid execution job')
                 output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t,stdin='',env=None:signed_exec.run_process(a,c,t,on_output=lambda text:emit('process_output',message=text),stdin=stdin,env=env))
             else:
                 result=execute(root,job,allow_tests=allow_tests)
@@ -120,7 +127,7 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
         stats.pending_results[job['id']]=(identity,output)
     send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
     del stats.pending_results[job['id']]
-    stats.event('success' if succeeded else 'error',('کار انجام شد: ' if succeeded else 'کار ناموفق بود: ')+action)
+    stats.event('success' if succeeded else 'error',('انجام شد: ' if succeeded else 'ناموفق بود: ')+title)
     return True
 
 def listen():

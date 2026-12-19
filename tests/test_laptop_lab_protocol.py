@@ -18,6 +18,13 @@ class LaptopLabProtocolTests(unittest.TestCase):
             with self.subTest(raw=raw[:80]), self.assertRaises(ProtocolError):
                 decode_job(raw)
 
+    def test_job_title_is_short_and_display_safe(self):
+        job={'id':'b'*32,'action':'device_info','title':'  بررسی   وضعیت ماشین مجازی  '}
+        self.assertEqual(decode_job(json.dumps(job,ensure_ascii=False).encode())['title'],'بررسی وضعیت ماشین مجازی')
+        for title in ('کوتاه','x '*30,'بد\nعنوان'):
+            bad=dict(job,title=title)
+            with self.assertRaises(ProtocolError):decode_job(json.dumps(bad,ensure_ascii=False).encode())
+
     def test_signed_execution_transport_is_strictly_shaped(self):
         job={'id':'b'*32,'action':'exec_signed','payload':'{}','signature':'a'*768}
         self.assertEqual(decode_job(json.dumps(job).encode()),job)

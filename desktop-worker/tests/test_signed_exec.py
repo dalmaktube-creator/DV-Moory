@@ -70,6 +70,11 @@ class SignedExecution(unittest.TestCase):
   script='import sys;data=sys.stdin.read();sys.stdout.write(str(len(data))+":"+"x"*50000)'
   a=signed_exec.execute(self.db,self.request(version=2,argv=[sys.executable,'-c',script],stdin='y'*60000,timeout=30),self.public,self.recipient)
   self.assertTrue(a['ok'],a);self.assertTrue(a['data']['output'].startswith('60000:'));self.assertFalse(a['data']['truncated'])
+ def test_signed_title_inside_payload(self):
+  job=self.request(version=2,title='نصب ابزار تست روی ماشین مجازی')
+  self.assertEqual(signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)['title'],'نصب ابزار تست روی ماشین مجازی')
+  bad=self.request(version=2,title='کوتاه')
+  with self.assertRaises(signed_exec.SignedExecError):signed_exec.validate(bad['payload'],bad['signature'],self.public,self.recipient)
  def test_v2_timeout_bounds(self):
   job=self.request(version=2,timeout=900,expires=int(time.time())+1500)
   self.assertEqual(signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)['timeout'],900)

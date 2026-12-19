@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from .lab_protocol import ProtocolError
+from .lab_protocol import ProtocolError, clean_job_title
 from .lab_queue import LabQueue
 
 
@@ -30,10 +30,11 @@ def create_app(db_path: Path, token: str, public_domain: str = "localhost"):
                   instructions='Only use a dedicated isolated VM and an explicitly imported project copy. No host filesystem access. Never send credentials to the workspace.')
 
     @mcp.tool()
-    def lab_submit(action: Literal['device_info','list_files','read_text','write_text','run_tests'], path: str='', text: str='', expected_sha256: str='') -> dict:
-        """Submit a bounded diagnostic or workspace operation to the isolated worker."""
+    def lab_submit(action: Literal['device_info','list_files','read_text','write_text','run_tests'], title: str='', path: str='', text: str='', expected_sha256: str='') -> dict:
+        """Submit a bounded operation. Always pass title: a short Persian sentence (5-10 words) saying exactly what this job does; the owner reads it in the worker log."""
         try:
-            job={'id':secrets.token_hex(16),'action':action}
+            defaults={'device_info':'بررسی وضعیت و مشخصات ماشین مجازی','list_files':'خواندن فهرست فایل‌های پوشه کار','read_text':'خواندن متن یک فایل مشخص','write_text':'نوشتن متن در فایل مشخص‌شده','run_tests':'اجرای تست‌های پروژه داخل ماشین مجازی'}
+            job={'id':secrets.token_hex(16),'action':action,'title':clean_job_title(title) if title else defaults[action]}
             if action in ('list_files','read_text','write_text'): job['path']=path
             if action == 'write_text': job.update(text=text,expected_sha256=expected_sha256)
             queue.submit(json.dumps(job,ensure_ascii=False,separators=(',',':')).encode())
@@ -43,15 +44,15 @@ def create_app(db_path: Path, token: str, public_domain: str = "localhost"):
             return {'ok':False,'error':'Invalid request or queue unavailable'}
 
     @mcp.tool()
-    def lab_execute_signed(payload: str, signature: str) -> dict:
+    def lab_execute_signed(payload: str, signature: str, title: str='') -> dict:
         """Submit a controller-signed process request to an explicitly enabled dedicated VM.
 
         The worker verifies its controller key, recipient, expiry and replay state.
-        The relay cannot create valid signatures; submitted payloads and results
+        Always pass title: a short Persian sentence (5-10 words) saying exactly what the command does; the owner reads it in the worker log. The relay cannot create valid signatures; submitted payloads and results
         are visible to the server. Never include credentials in commands or output.
         """
         try:
-            job={'id':secrets.token_hex(16),'action':'exec_signed','payload':payload,'signature':signature}
+            job={'id':secrets.token_hex(16),'action':'exec_signed','payload':payload,'signature':signature,'title':clean_job_title(title) if title else 'اجرای فرمان امضاشده داخل ماشین مجازی'}
             queue.submit(json.dumps(job,ensure_ascii=False,separators=(',',':')).encode())
             audit('submit_exec_signed',job['id'],'accepted')
             return {'ok':True,'job_id':job['id'],'state':'pending'}

@@ -117,28 +117,38 @@ internal sealed class WorkerForm:Form {
     readonly System.Threading.SemaphoreSlim stdinGate=new(1,1);
     readonly CheckBox remember=new(){Text="یادآوری امن کلید در حساب ویندوز",ForeColor=Theme.Dim,AutoSize=true};
     readonly CheckBox allowTests=new(){Text="اجازهٔ اجرای تست پروژه (اختیاری)",ForeColor=Theme.Dim,AutoSize=true};
-    readonly Label state=Theme.Label("متوقف",Theme.Bold,Theme.Gold), today=Theme.Label("۰ بایت",Theme.Bold), session=Theme.Label("۰ بایت",Theme.Bold), measure=Theme.Label("ترافیک آداپتور انتخابی فقط هنگام اجرای برنامه ثبت می‌شود؛ هنگام توقف یا ریست شمارش ناقص است.",Theme.Small,Theme.Dim);
+    readonly Label state=Theme.Label("متوقف",Theme.Bold,Theme.Gold), today=Theme.Label("۰ بایت",Theme.Bold), session=Theme.Label("۰ بایت",Theme.Bold);
     readonly Button start=Theme.Button("شروع ارتباط",Theme.Accent), stop=Theme.Button("توقف",Theme.Gold), choose=Theme.Button("انتخاب",Theme.Blue), security=Theme.Button("امنیت و دسترسی",Theme.Blue);
-    readonly ListView log=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.Nonclickable,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.Body};
+    readonly ListView log=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.Nonclickable,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=new Font("Segoe UI",11f)};
+    readonly Label currentJob=Theme.Label("کاری در حال اجرا نیست",new Font("Segoe UI",12f,FontStyle.Bold),Theme.Dim);
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.Nonclickable,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.Body};
     readonly string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MooryLabWorker");
     Process? agent; bool closing, allowSignedExec, contactFresh, mcpFresh; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(){
         Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
         Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
-        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Padding=new Padding(18),BackColor=Theme.Bg};
-        layout.RowStyles.Add(new(SizeType.Absolute,80));layout.RowStyles.Add(new(SizeType.Absolute,295));layout.RowStyles.Add(new(SizeType.Absolute,150));layout.RowStyles.Add(new(SizeType.Percent,100));layout.RowStyles.Add(new(SizeType.Absolute,38));Controls.Add(layout);
-        var head=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};head.Controls.Add(Theme.Label("Moory Desktop Worker",Theme.Title));head.Controls.Add(Theme.Label("نسخهٔ توسعه • وضعیت، فعالیت و دسترسی امضاشدهٔ اختصاصی VM",Theme.Small,Theme.Dim));layout.Controls.Add(head,0,0);
-        var box=Theme.Panel();box.Dock=DockStyle.Fill;var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=6};form.ColumnStyles.Add(new(SizeType.Absolute,155));form.ColumnStyles.Add(new(SizeType.Percent,100));form.ColumnStyles.Add(new(SizeType.Absolute,110));
-        for(int i=0;i<4;i++)form.RowStyles.Add(new(SizeType.Absolute,39));form.RowStyles.Add(new(SizeType.Absolute,33));form.RowStyles.Add(new(SizeType.Percent,100));
-        AddField(form,"آدرس HTTPS موری",origin,0);AddField(form,"کلید Worker",key,1);AddField(form,"پوشهٔ کار داخل VM",workspace,2);choose.Dock=DockStyle.Fill;choose.Padding=new Padding(0);choose.Margin=new Padding(3);form.Controls.Add(choose,2,2);var adapterLabel=Theme.Label("آداپتور شبکه",Theme.Small,Theme.Dim);adapterLabel.Anchor=AnchorStyles.Right;form.Controls.Add(adapterLabel,0,3);form.Controls.Add(adapter,1,3);form.SetColumnSpan(adapter,2);
-        var options=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};options.Controls.Add(remember);options.Controls.Add(allowTests);form.Controls.Add(options,1,4);form.SetColumnSpan(options,2);
-        var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};actions.Controls.Add(start);actions.Controls.Add(stop);actions.Controls.Add(security);actions.Controls.Add(state);form.Controls.Add(actions,1,5);form.SetColumnSpan(actions,2);box.Controls.Add(form);layout.Controls.Add(box,0,1);
-        var cards=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3};for(int i=0;i<3;i++)cards.ColumnStyles.Add(new(SizeType.Percent,33.333f));
-        cards.Controls.Add(ConnectionStatusCard(),0,0);cards.Controls.Add(Card("ترافیک امروز",false,()=>today),1,0);cards.Controls.Add(Card("ترافیک این نشست",false,()=>session),2,0);layout.Controls.Add(cards,0,2);
-        var tabs=new TabControl{Dock=DockStyle.Fill,Font=Theme.Body};var logTab=new TabPage("فعالیت زنده") {BackColor=Theme.Surface};var histTab=new TabPage("تاریخچهٔ ترافیک") {BackColor=Theme.Surface};
-        log.Columns.Add("زمان",170);log.Columns.Add("سطح",90);log.Columns.Add("رویداد",700);history.Columns.Add("روز",220);history.Columns.Add("ارسال",200);history.Columns.Add("دریافت",200);logTab.Controls.Add(log);histTab.Controls.Add(history);tabs.TabPages.Add(logTab);tabs.TabPages.Add(histTab);layout.Controls.Add(tabs,0,3);
-        measure.Dock=DockStyle.Fill;layout.Controls.Add(measure,0,4);stop.Enabled=false;
+        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(14),BackColor=Theme.Bg};
+        layout.RowStyles.Add(new(SizeType.Absolute,54));layout.RowStyles.Add(new(SizeType.Absolute,176));layout.RowStyles.Add(new(SizeType.Absolute,48));layout.RowStyles.Add(new(SizeType.Percent,100));Controls.Add(layout);
+        var head=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};head.ColumnStyles.Add(new(SizeType.Percent,55));head.ColumnStyles.Add(new(SizeType.Percent,45));
+        var titleBox=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};titleBox.Controls.Add(Theme.Label("Moory Desktop Worker",Theme.Title));titleBox.Controls.Add(Theme.Label("ماشین مجازی اختصاصی",Theme.Small,Theme.Dim));head.Controls.Add(titleBox,0,0);
+        var statusBox=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};
+        var workerRow=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0)};workerRow.Controls.Add(connectionDot);workerRow.Controls.Add(connectionCard);workerRow.Controls.Add(mcpDot);workerRow.Controls.Add(mcpCard);statusBox.Controls.Add(workerRow);
+        var trafficRow=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0)};trafficRow.Controls.Add(Theme.Label("امروز",Theme.Small,Theme.Dim));trafficRow.Controls.Add(today);trafficRow.Controls.Add(Theme.Label("نشست",Theme.Small,Theme.Dim));trafficRow.Controls.Add(session);statusBox.Controls.Add(trafficRow);
+        head.Controls.Add(statusBox,1,0);layout.Controls.Add(head,0,0);
+        var box=Theme.Panel(10);box.Dock=DockStyle.Fill;var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=4,RowCount=3};
+        form.ColumnStyles.Add(new(SizeType.Absolute,130));form.ColumnStyles.Add(new(SizeType.Percent,50));form.ColumnStyles.Add(new(SizeType.Absolute,130));form.ColumnStyles.Add(new(SizeType.Percent,50));
+        form.RowStyles.Add(new(SizeType.Absolute,42));form.RowStyles.Add(new(SizeType.Absolute,42));form.RowStyles.Add(new(SizeType.Percent,100));
+        AddField(form,"آدرس موری",origin,0);var keyLabel=Theme.Label("کلید Worker",Theme.Small,Theme.Dim);keyLabel.Anchor=AnchorStyles.Right;form.Controls.Add(keyLabel,2,0);origin.Dock=DockStyle.Fill;key.Dock=DockStyle.Fill;form.Controls.Add(key,3,0);
+        AddField(form,"پوشهٔ کار",workspace,1);choose.Dock=DockStyle.Fill;choose.Padding=new Padding(0);choose.Margin=new Padding(3);form.Controls.Add(choose,3,1);
+        var adapterLabel=Theme.Label("آداپتور شبکه",Theme.Small,Theme.Dim);adapterLabel.Anchor=AnchorStyles.Right;form.Controls.Add(adapterLabel,0,2);form.Controls.Add(adapter,1,2);
+        var options=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};options.Controls.Add(remember);options.Controls.Add(allowTests);form.Controls.Add(options,2,2);form.SetColumnSpan(options,2);
+        box.Controls.Add(form);layout.Controls.Add(box,0,1);
+        var actionBar=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};actionBar.ColumnStyles.Add(new(SizeType.Percent,62));actionBar.ColumnStyles.Add(new(SizeType.Percent,38));
+        currentJob.Dock=DockStyle.Fill;currentJob.TextAlign=ContentAlignment.MiddleRight;actionBar.Controls.Add(currentJob,0,0);
+        var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};actions.Controls.Add(start);actions.Controls.Add(stop);actions.Controls.Add(security);actions.Controls.Add(state);actionBar.Controls.Add(actions,1,0);layout.Controls.Add(actionBar,0,2);
+        var tabs=new TabControl{Dock=DockStyle.Fill,Font=Theme.Body};var logTab=new TabPage("فعالیت و کارها") {BackColor=Theme.Surface};var histTab=new TabPage("ترافیک") {BackColor=Theme.Surface};
+        log.Columns.Add("زمان",120);log.Columns.Add("وضعیت",110);log.Columns.Add("چه کاری انجام می‌شود؟",760);history.Columns.Add("روز",220);history.Columns.Add("ارسال",200);history.Columns.Add("دریافت",200);logTab.Controls.Add(log);histTab.Controls.Add(history);tabs.TabPages.Add(logTab);tabs.TabPages.Add(histTab);layout.Controls.Add(tabs,0,3);
+        stop.Enabled=false;
         LoadConfig();Shown+=async (_,_)=>await LoadHistory();adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();
         choose.Click+=(_,_)=>{using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;};
         start.Click+=async (_,_)=>await StartWorker();stop.Click+=async (_,_)=>await StopWorker();security.Click+=(_,_)=>ShowSecurity();
@@ -146,13 +156,6 @@ internal sealed class WorkerForm:Form {
     }
     readonly Label connectionCard=Theme.Label("VM: متوقف",Theme.Bold,Theme.Dim), connectionDot=Theme.Label("●",new Font("Segoe UI",12f,FontStyle.Bold),Theme.Dim);
     readonly Label mcpCard=Theme.Label("MCP: متوقف",Theme.Bold,Theme.Dim), mcpDot=Theme.Label("●",new Font("Segoe UI",12f,FontStyle.Bold),Theme.Dim);
-    Control ConnectionStatusCard(){
-        var p=Theme.Panel(8);p.Dock=DockStyle.Fill;var f=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};
-        f.Controls.Add(Theme.Label("ارتباط با موری",Theme.Small,Theme.Dim));
-        var workerRow=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0)};workerRow.Controls.Add(connectionDot);workerRow.Controls.Add(connectionCard);f.Controls.Add(workerRow);
-        var mcpRow=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0)};mcpRow.Controls.Add(mcpDot);mcpRow.Controls.Add(mcpCard);f.Controls.Add(mcpRow);
-        f.Controls.Add(Theme.Label("اتصال خود Notion بررسی نمی‌شود",Theme.Small,Theme.Dim));p.Controls.Add(f);return p;
-    }
     internal void CiPreviewConnected(){if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")!="1")return;using var a=JsonDocument.Parse("{\"kind\":\"contact\"}");ApplyEvent(a.RootElement);using var b=JsonDocument.Parse("{\"kind\":\"mcp_status\",\"value\":\"available\"}");ApplyEvent(b.RootElement);}
     internal void CiValidateIndicator(){
         if(Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")!="1")throw new InvalidOperationException();
@@ -168,7 +171,6 @@ internal sealed class WorkerForm:Form {
     }
     void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;SetStatus("متصل",Theme.Accent);}
     void SetMcpStatus(string text,Color color){mcpCard.Text="MCP: "+text;mcpCard.ForeColor=color;mcpDot.ForeColor=color;}
-    static Control Card(string title,bool state,Func<Label> label){var p=Theme.Panel(10);p.Dock=DockStyle.Fill;var f=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false};f.Controls.Add(Theme.Label(title,Theme.Small,Theme.Dim));f.Controls.Add(label());p.Controls.Add(f);return p;}
     static void AddField(TableLayoutPanel t,string label,TextBox b,int row){var l=Theme.Label(label,Theme.Small,Theme.Dim);l.Anchor=AnchorStyles.Right;t.Controls.Add(l,0,row);b.Dock=DockStyle.Fill;t.Controls.Add(b,1,row);}
     sealed class AdapterChoice{public required NetworkInterface Interface; public override string ToString()=>Interface.Name+"  ("+Interface.NetworkInterfaceType+")";}
     string AdapterId=>(adapter.SelectedItem as AdapterChoice)?.Interface.Id??"";
@@ -253,7 +255,7 @@ internal sealed class WorkerForm:Form {
         else if(kind=="adapter_traffic"){long a=e.GetProperty("today_sent").GetInt64(),b=e.GetProperty("today_received").GetInt64();today.Text=SizeText(a+b)+"  ·  ↑ "+SizeText(a)+"  ↓ "+SizeText(b);a=e.GetProperty("session_sent").GetInt64();b=e.GetProperty("session_received").GetInt64();session.Text=SizeText(a+b)+"  ·  ↑ "+SizeText(a)+"  ↓ "+SizeText(b);}
         else if(kind=="adapter_error"){var item=new ListViewItem(DateTime.Now.ToString("HH:mm:ss"));item.SubItems.Add("خطا");item.SubItems.Add("ثبت ترافیک آداپتور متوقف شد؛ تنظیمات شبکه را بررسی کنید.");item.ForeColor=Theme.Red;log.Items.Add(item);item.EnsureVisible();}
         else if(kind=="process_output"){string text=(e.GetProperty("message").GetString()??"").Replace("\r"," ").Replace("\n","  ");var item=new ListViewItem(DateTime.Now.ToString("HH:mm:ss"));item.SubItems.Add("خروجی");item.SubItems.Add(text);item.ForeColor=Theme.Blue;log.Items.Add(item);if(log.Items.Count>1200)log.Items.RemoveAt(0);item.EnsureVisible();}
-        else if(kind=="log"){string level=e.GetProperty("level").GetString()??"info";var item=new ListViewItem(e.GetProperty("at").GetString()??"");item.SubItems.Add(level);item.SubItems.Add(e.GetProperty("message").GetString()??"");item.ForeColor=level=="error"?Theme.Red:level=="success"?Theme.Accent:Theme.Text;log.Items.Add(item);if(log.Items.Count>1200)log.Items.RemoveAt(0);item.EnsureVisible();}
+        else if(kind=="log"){string level=e.GetProperty("level").GetString()??"info";var item=new ListViewItem(e.GetProperty("at").GetString()??"");string msg=e.GetProperty("message").GetString()??"";item.SubItems.Add(level=="success"?"انجام شد":level=="error"?"خطا":"در حال انجام");item.SubItems.Add(msg);if(msg.StartsWith("شروع: ")){currentJob.Text="▶ "+msg.Substring(6);currentJob.ForeColor=Theme.Accent;}else if(msg.StartsWith("انجام شد: ")){currentJob.Text="✓ "+msg.Substring(10);currentJob.ForeColor=Theme.Accent;}else if(msg.StartsWith("ناموفق بود: ")){currentJob.Text="✕ "+msg.Substring(12);currentJob.ForeColor=Theme.Red;}item.ForeColor=level=="error"?Theme.Red:level=="success"?Theme.Accent:Theme.Text;log.Items.Add(item);if(log.Items.Count>1200)log.Items.RemoveAt(0);item.EnsureVisible();}
         else if(kind=="adapter_history"){history.BeginUpdate();history.Items.Clear();foreach(var row in e.GetProperty("rows").EnumerateArray()){var item=new ListViewItem(row.GetProperty("day").GetString()??"");item.SubItems.Add(SizeText(row.GetProperty("sent").GetInt64()));item.SubItems.Add(SizeText(row.GetProperty("received").GetInt64()));history.Items.Add(item);}history.EndUpdate();}
         else if(kind=="fatal"){SetStatus("خطا",Theme.Red);MessageBox.Show(e.GetProperty("message").GetString()??"خطای ورکر");}
     }

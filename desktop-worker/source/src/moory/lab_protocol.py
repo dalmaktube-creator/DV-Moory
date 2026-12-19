@@ -20,6 +20,15 @@ MAX_CLOCK_SKEW_SECONDS = 60
 _ID = re.compile(r"[a-f0-9]{32}\Z")
 _HEX_MAC = re.compile(r"[a-f0-9]{64}\Z")
 
+def clean_job_title(value: object) -> str:
+    """Validate the short human title shown in the worker log (display only)."""
+    if not isinstance(value, str):
+        raise ProtocolError("invalid job title")
+    title = " ".join(value.split())
+    if not 3 <= len(title.split()) <= 12 or len(title) > 90 or any(ord(c) < 32 for c in title):
+        raise ProtocolError("invalid job title")
+    return title
+
 class ProtocolError(ValueError):
     """An invalid or unauthorized message, without exposing secret values."""
 
@@ -50,8 +59,10 @@ def decode_job(raw: bytes) -> dict[str, Any]:
               "read_text": {"id", "action", "path"},
               "write_text": {"id", "action", "path", "text", "expected_sha256"},
               "exec_signed": {"id", "action", "payload", "signature"}}
-    if action not in fields or set(job) != fields[action]:
+    if action not in fields or set(job) not in (fields[action], fields[action] | {'title'}):
         raise ProtocolError("unsupported action or fields")
+    if 'title' in job:
+        job['title'] = clean_job_title(job['title'])
     if action in ("list_files", "read_text", "write_text") and (not isinstance(job["path"], str) or len(job["path"]) > 512):
         raise ProtocolError("invalid path")
     if action == "write_text":

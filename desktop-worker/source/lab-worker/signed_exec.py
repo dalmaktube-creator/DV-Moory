@@ -9,7 +9,7 @@ from __future__ import annotations
 import codecs, hashlib, hmac, json, os, re, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 from process_job import WindowsJob, kill_tree
-from moory.lab_protocol import _unique_pairs
+from moory.lab_protocol import _unique_pairs, clean_job_title, ProtocolError
 
 DOMAIN=b'moory-lab-exec-v1\n'
 MAX_PAYLOAD_BYTES=100000
@@ -53,7 +53,10 @@ def validate(payload,signature,public,recipient,now=None):
     if not isinstance(obj,dict) or type(obj.get('version')) is not int or obj['version'] not in (1,2):raise SignedExecError('invalid fields')
     fields={'version','id','recipient','issued','expires','argv','cwd','timeout'}
     if obj['version']==2:fields|={'stdin','env'}
-    if set(obj)!=fields:raise SignedExecError('invalid fields')
+    if set(obj) not in (fields,fields|{'title'}):raise SignedExecError('invalid fields')
+    if 'title' in obj:
+        try:obj['title']=clean_job_title(obj['title'])
+        except ProtocolError:raise SignedExecError('invalid title') from None
     if not isinstance(obj['id'],str) or not _ID.fullmatch(obj['id']):raise SignedExecError('invalid request id')
     if not isinstance(recipient,str) or not _ID.fullmatch(recipient) or obj['recipient']!=recipient:raise SignedExecError('incorrect recipient')
     now=int(time.time()) if now is None else now
