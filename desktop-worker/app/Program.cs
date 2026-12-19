@@ -283,7 +283,7 @@ internal sealed class WorkerForm:Form {
     Control BuildTraffic(){
         var panel=Theme.Panel(8);panel.Dock=DockStyle.Fill;
         var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5,RowCount=1};row.RowStyles.Add(new(SizeType.Percent,100));
-        row.ColumnStyles.Add(new(SizeType.Percent,25));row.ColumnStyles.Add(new(SizeType.Percent,20));
+        row.ColumnStyles.Add(new(SizeType.Percent,23));row.ColumnStyles.Add(new(SizeType.Percent,22));
         row.ColumnStyles.Add(new(SizeType.Percent,23));row.ColumnStyles.Add(new(SizeType.Percent,15));row.ColumnStyles.Add(new(SizeType.Percent,17));
         var upd=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.LeftToRight,WrapContents=false};
         var refresh=new GradientButton{Text="↻",From=Theme.Raised,To=Theme.Raised,BackColor=Theme.Surface,Font=Theme.Bold,Width=36,Height=34,Margin=new Padding(2,8,6,0)};
