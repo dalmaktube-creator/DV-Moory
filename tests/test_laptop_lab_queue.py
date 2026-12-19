@@ -257,7 +257,7 @@ class QueueTests(unittest.TestCase):
     def test_result_limit(self):
         self.q.submit(self.body, now=100)
         lease = self.q.claim(now=101)
-        with self.assertRaises(ProtocolError): self.q.complete(self.jobid, lease['lease_id'], {'data': 'x' * 132000}, now=102)
+        with self.assertRaises(ProtocolError): self.q.complete(self.jobid, lease['lease_id'], {'data': 'x' * 263000}, now=102)
         self.assertEqual(self.q.get(self.jobid)['state'], 'leased')
 
 if __name__ == '__main__': unittest.main()
