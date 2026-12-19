@@ -330,7 +330,7 @@ class Stage3RunStepsTests(FastDesktopTestCase):
         out = df.run_steps([{"type": "wait", "ms": 0}],
                            observe="screenshot")
         self.assertIsNotNone(out["observation"]["screenshot"])
-        self.capture.assert_called_with(region=None, max_width=1600)
+        self.capture.assert_called_with(region=None, max_width=1600, hwnd=None, unchanged_since=None)
 
 
 @unittest.skipUnless(sys.platform == "win32", "real UIA needs Windows")

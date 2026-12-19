@@ -66,7 +66,11 @@ def validate(payload,signature,public,recipient,now=None):
         kind='exec'
         fields={'version','id','recipient','issued','expires','argv','cwd','timeout'}
         if obj['version']==2:fields|={'stdin','env'}
-    if set(obj) not in (fields,fields|{'title'}):raise SignedExecError('invalid fields')
+    # Stage 5: screenshot kinds may carry the previous frame_id so an
+    # unchanged screen returns without encoding or transferring a JPEG.
+    optional={'unchanged_since'} if kind in ('desktop','window_state','element_action','run_steps') else set()
+    if set(obj) not in (fields,fields|{'title'},fields|optional,fields|optional|{'title'}):raise SignedExecError('invalid fields')
+    if 'unchanged_since' in obj and obj['unchanged_since'] is not None and not (isinstance(obj['unchanged_since'],str) and _ID.fullmatch(obj['unchanged_since'])):raise SignedExecError('invalid unchanged_since')
     obj['kind']=kind
     if 'title' in obj:
         try:obj['title']=clean_job_title(obj['title'])

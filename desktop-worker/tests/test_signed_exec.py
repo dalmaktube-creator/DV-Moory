@@ -148,6 +148,13 @@ class SignedExecution(unittest.TestCase):
   for job in bad:
    with self.assertRaises(signed_exec.SignedExecError):
     signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
+ def test_unchanged_since_optional_on_screenshot_kinds(self):
+  for job in (self.control('desktop',unchanged_since='a'*32),self.fast('window_state',unchanged_since='b'*32),self.fast('run_steps',unchanged_since=None)):
+   obj=signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
+   self.assertIn('unchanged_since',obj)
+  for job in (self.control('desktop',unchanged_since='nope'),self.control('cancel',unchanged_since='a'*32)):
+   with self.assertRaises(signed_exec.SignedExecError):
+    signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
  def test_cancel_event_kills_process(self):
   import threading
   event=threading.Event();threading.Timer(0.3,event.set).start()

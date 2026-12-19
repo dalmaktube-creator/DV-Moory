@@ -52,7 +52,12 @@ $DOMAIN {
         request_body {
             max_size 132KB
         }
-        reverse_proxy 127.0.0.1:8791
+        # Poll/result plus the live WebSocket (/lab/v1/live, wss on 443):
+        # Caddy proxies the upgrade automatically; flush_interval -1
+        # keeps live frames unbuffered.
+        reverse_proxy 127.0.0.1:8791 {
+            flush_interval -1
+        }
     }
     handle {
         respond "not found" 404

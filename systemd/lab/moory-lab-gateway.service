@@ -7,6 +7,8 @@ User=moory-lab-gw
 Group=moory-lab
 WorkingDirectory=/opt/moory-lab/app
 Environment=PYTHONPATH=/opt/moory-lab/app
+# Live WebSocket channel; set to 0 and restart to revert to polling only.
+Environment=MOORY_LAB_LIVE=1
 LoadCredential=worker-key:/etc/moory-lab/worker.key
 ExecStart=/opt/moory-lab/venv/bin/python -m moory.lab_gateway --db /var/lib/moory-lab/queue.sqlite --worker-key-file ${CREDENTIALS_DIRECTORY}/worker-key
 Restart=on-failure

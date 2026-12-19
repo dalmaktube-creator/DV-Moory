@@ -1,10 +1,17 @@
-"""Experimental loopback-only HTTP gateway. No automatic installation.
+"""Loopback-only lab gateway: signed poll/result plus the live channel.
 
-The reverse proxy must supply TLS. This is NOT ready for production: deployment,
-VM isolation, key provisioning, lifecycle and MCP integration remain unfinished.
+The reverse proxy supplies TLS (wss on the lab domain, port 443) and
+routes /lab/v1/* here.  Poll/result remain the fallback transport; the
+live WebSocket at /lab/v1/live pushes queued jobs to the worker and
+returns results and binary screenshots on the same connection.  Set
+MOORY_LAB_LIVE=0 (or pass --no-live) to disable the live channel and
+revert to polling only.
 """
 from __future__ import annotations
+import base64
+import hashlib
 import hmac
+import os
 from contextlib import closing
 import json
 import re
@@ -14,6 +21,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .lab_protocol import MAX_MESSAGE_BYTES, MAX_CLOCK_SKEW_SECONDS, ProtocolError, sign_request
 from .lab_queue import LabQueue
+from .lab_live import LiveRegistry, LiveSession
+from .lab_protocol import LIVE_PATH
 
 class DurableReplayGuard:
     def __init__(self, path):
@@ -46,12 +55,14 @@ class DurableReplayGuard:
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
-    def __init__(self, address, queue, guard, key):
+    def __init__(self, address, queue, guard, key, *, live_enabled=True):
         if address[0] != '127.0.0.1':
             raise ValueError('gateway must bind to loopback')
         if not isinstance(key, bytes) or len(key)<32:
             raise ValueError('a strong worker key is required')
         self.queue, self.guard, self.key = queue, guard, key
+        self.live_enabled = live_enabled
+        self.live_registry = LiveRegistry()
         self._slots = threading.BoundedSemaphore(16)
         super().__init__(address, Handler)
     def get_request(self):
@@ -88,6 +99,49 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Connection', 'close')
         self.send_header('Content-Length', str(len(data)))
         self.end_headers(); self.wfile.write(data); self.close_connection = True
+    def do_GET(self):
+        # Live channel upgrade.  Authenticated exactly like poll/result
+        # (HMAC over GET + path + empty body, durable nonce); the worker
+        # key never appears in the URL.  No query string is accepted.
+        if self.path != LIVE_PATH:
+            return self._send(404, {'error':'not found'})
+        if not self.server.live_enabled:
+            return self._send(503, {'error':'live channel disabled'})
+        try:
+            if self.headers.get('Transfer-Encoding') is not None \
+                    or self.headers.get('Content-Length') not in (None, '0'):
+                raise ProtocolError('invalid body')
+            if self.headers.get('Upgrade', '').lower() != 'websocket' \
+                    or 'upgrade' not in self.headers.get('Connection', '').lower() \
+                    or self.headers.get('Sec-WebSocket-Version') != '13':
+                raise ProtocolError('invalid upgrade')
+            ws_key = self.headers.get('Sec-WebSocket-Key', '')
+            if len(base64.b64decode(ws_key, validate=True)) != 16:
+                raise ProtocolError('invalid upgrade')
+            timestamp_raw = self.headers.get('X-Lab-Timestamp', '')
+            if not re.fullmatch(r'[0-9]{1,10}', timestamp_raw):
+                raise ProtocolError('authentication failed')
+            self.server.guard.verify(self.server.key, 'GET', LIVE_PATH,
+                int(timestamp_raw), self.headers.get('X-Lab-Nonce',''), b'',
+                self.headers.get('X-Lab-Signature',''))
+        except (ProtocolError, OSError, sqlite3.Error, ValueError):
+            return self._send(401, {'error':'invalid request'})
+        accept = base64.b64encode(hashlib.sha1(
+            (ws_key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+            .encode('ascii')).digest()).decode('ascii')
+        self.send_response(101)
+        self.send_header('Upgrade', 'websocket')
+        self.send_header('Connection', 'Upgrade')
+        self.send_header('Sec-WebSocket-Accept', accept)
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.close_connection = True
+        # The session owns the socket from here; the buffered reader must
+        # not hold bytes back (our client sends hello only after the 101).
+        session = LiveSession(self.connection, self.server.queue,
+                              self.server.live_registry)
+        session.run()
+
     def do_POST(self):
         if self.path not in ('/lab/v1/poll', '/lab/v1/result'):
             return self._send(404, {'error':'not found'})
@@ -134,12 +188,16 @@ def main():
     parser.add_argument('--db',type=Path,required=True)
     parser.add_argument('--worker-key-file',type=Path,required=True)
     parser.add_argument('--port',type=int,default=8791)
+    parser.add_argument('--live',action=argparse.BooleanOptionalAction,
+                        default=os.environ.get('MOORY_LAB_LIVE','1') != '0',
+                        help='live WebSocket channel (default on; '
+                             'MOORY_LAB_LIVE=0 or --no-live reverts to polling)')
     args=parser.parse_args()
     if not 1024 <= args.port <= 65535: parser.error('invalid port')
     key=bytes.fromhex(args.worker_key_file.read_text(encoding='ascii').strip())
     if len(key) != 32: parser.error('worker key must be 32 random bytes encoded as hex')
     queue=LabQueue(args.db)
-    server=Gateway(('127.0.0.1',args.port),queue,DurableReplayGuard(args.db),key)
+    server=Gateway(('127.0.0.1',args.port),queue,DurableReplayGuard(args.db),key,live_enabled=args.live)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
     finally: server.server_close()

@@ -145,7 +145,7 @@ internal static class SelfTest {
         try{
             shortcut=Setup.Install(root);
             var checkInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};checkInfo.ArgumentList.Add("--ci-indicator-selftest");using(var check=Process.Start(checkInfo)??throw new InvalidOperationException()){if(!check.WaitForExit(30000)||check.ExitCode!=0)throw new InvalidOperationException("Indicator selftest failed");}
-            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/desktop_input.py","lab-worker/desktop_fast.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
+            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/desktop_input.py","lab-worker/desktop_fast.py","lab-worker/live_client.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
                 if(!File.Exists(Path.Combine(root,f.Replace('/',Path.DirectorySeparatorChar))))throw new FileNotFoundException(f);
             var info=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};info.ArgumentList.Add("-c");info.ArgumentList.Add("import ssl,sqlite3; print('RUNTIME_OK')");
             using var p=Process.Start(info)??throw new InvalidOperationException();string output=p.StandardOutput.ReadToEnd();string err=p.StandardError.ReadToEnd();if(!p.WaitForExit(30000)||p.ExitCode!=0||!output.Contains("RUNTIME_OK"))throw new InvalidOperationException("Bundled Python failed: "+err);
@@ -235,7 +235,7 @@ internal sealed class WorkerForm:Form {
     readonly List<LogEntry> entries=new();
     internal static string FormatDuration(long seconds){if(seconds<0)seconds=0;long m=seconds/60,sec=seconds%60;return m>0?m+"m "+sec+"s":sec+"s";}
     string logFilter="همه"; bool showHistory;
-    Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh; bool jobRunning=>entries.Any(e=>e.Live&&e.Status=="در حال انجام"); long lastContactTick, lastMcpTick; string recipient="";
+    Process? agent; bool closing, allowSignedExec=true, liveEnabled=true, contactFresh, mcpFresh; bool jobRunning=>entries.Any(e=>e.Live&&e.Status=="در حال انجام"); long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(bool autostart=false){
         Text="Moory Desktop Worker";Theme.Apply(this);AutoScaleMode=AutoScaleMode.Dpi;
         var workArea=(Screen.PrimaryScreen?.WorkingArea)??new Rectangle(0,0,1366,720);
@@ -647,7 +647,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         // Duplicate finish (result resend) must not close another job.
         using var dupDone=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:49:05\",\"level\":\"success\",\"message\":\"انجام شد: کار زنده قطع‌شده (5 ثانیه)\"}");ApplyEvent(dupDone.RootElement);
         if(entries.Last(x=>x.Title=="کار زنده قطع‌شده").Status!="ناتمام")throw new InvalidOperationException("duplicate finish must be ignored");
-        if(!remember.Checked||!allowTests.Checked||!allowSignedExec)throw new InvalidOperationException("permissions must default on");
+        if(!remember.Checked||!allowTests.Checked||!allowSignedExec||!liveEnabled)throw new InvalidOperationException("permissions must default on");
         if(!autoRestart.Checked)throw new InvalidOperationException("auto-restart must default on");
         if(!ShouldAutoRestart(true,true,false,1000,21000,0,false,false,false))throw new InvalidOperationException("auto-restart after 20s unhealthy");
         if(ShouldAutoRestart(true,true,false,1000,20999,0,false,false,false))throw new InvalidOperationException("no auto-restart before 20s");
@@ -705,16 +705,17 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
             File.WriteAllBytes(publicPath+".tmp",bytes);File.Move(publicPath+".tmp",publicPath,true);finger.Text="اثر انگشت کلید کنترلگر: "+print;
         }catch{MessageBox.Show("کلید عمومی معتبر نیست یا ذخیره نشد.");}};
         var allow=new CheckBox{Text="اجازهٔ اجرای فرمان‌های امضاشده در این VM",Checked=allowSignedExec,AutoSize=true,ForeColor=Theme.Text,Margin=new Padding(6,14,6,14)};flow.Controls.Add(allow);
+        var live=new CheckBox{Text="اتصال زنده سریع (خاموش = برگشت به روش صف و سرزدن)",Checked=liveEnabled,AutoSize=true,ForeColor=Theme.Text,Margin=new Padding(6,0,6,14)};flow.Controls.Add(live);
         var ok=Theme.Button("ثبت انتخاب",Theme.Green);var cancel=Theme.Button("انصراف",Theme.Blue);var buttons=new FlowLayoutPanel{AutoSize=true,WrapContents=false};buttons.Controls.Add(ok);buttons.Controls.Add(cancel);flow.Controls.Add(buttons);
-        ok.Click+=(_,_)=>{if(allow.Checked&&!allowSignedExec&&MessageBox.Show("کنترلگر می‌تواند برنامه اجرا و فایل‌های VM را تغییر دهد. فقط در VM اختصاصی ادامه دهید.","تأیید دسترسی",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;allowSignedExec=allow.Checked;SaveConfig();dialog.DialogResult=DialogResult.OK;dialog.Close();};cancel.Click+=(_,_)=>dialog.Close();dialog.ShowDialog(this);
+        ok.Click+=(_,_)=>{if(allow.Checked&&!allowSignedExec&&MessageBox.Show("کنترلگر می‌تواند برنامه اجرا و فایل‌های VM را تغییر دهد. فقط در VM اختصاصی ادامه دهید.","تأیید دسترسی",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;allowSignedExec=allow.Checked;liveEnabled=live.Checked;SaveConfig();dialog.DialogResult=DialogResult.OK;dialog.Close();};cancel.Click+=(_,_)=>dialog.Close();dialog.ShowDialog(this);
     }
     string ConfigPath=>Path.Combine(data,"settings.json");
     string KeyPath=>Path.Combine(data,"worker-key.dpapi");
-    void LoadConfig(){try{if(File.Exists(ConfigPath)){using var j=JsonDocument.Parse(File.ReadAllText(ConfigPath));origin.Text=j.RootElement.GetProperty("origin").GetString()??"";workspace.Text=j.RootElement.GetProperty("workspace").GetString()??workspace.Text;if(j.RootElement.TryGetProperty("allowSignedExec",out var allow))allowSignedExec=allow.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("allowTests",out var tests))allowTests.Checked=tests.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("remember",out var rem))remember.Checked=rem.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("autoRestart",out var ar))autoRestart.Checked=ar.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("adapterId",out var aid)){string? target=aid.GetString();for(int i=0;i<adapter.Items.Count;i++)if((adapter.Items[i] as AdapterChoice)?.Interface.Id==target){adapter.SelectedIndex=i;break;}}}}catch{}
+    void LoadConfig(){try{if(File.Exists(ConfigPath)){using var j=JsonDocument.Parse(File.ReadAllText(ConfigPath));origin.Text=j.RootElement.GetProperty("origin").GetString()??"";workspace.Text=j.RootElement.GetProperty("workspace").GetString()??workspace.Text;if(j.RootElement.TryGetProperty("allowSignedExec",out var allow))allowSignedExec=allow.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("liveEnabled",out var liveCfg))liveEnabled=liveCfg.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("allowTests",out var tests))allowTests.Checked=tests.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("remember",out var rem))remember.Checked=rem.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("autoRestart",out var ar))autoRestart.Checked=ar.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("adapterId",out var aid)){string? target=aid.GetString();for(int i=0;i<adapter.Items.Count;i++)if((adapter.Items[i] as AdapterChoice)?.Interface.Id==target){adapter.SelectedIndex=i;break;}}}}catch{}
         if(LoadSavedKey())remember.Checked=true;
     }
     bool LoadSavedKey(){try{if(!File.Exists(KeyPath))return false;byte[] protectedBytes=File.ReadAllBytes(KeyPath);byte[] clear=ProtectedData.Unprotect(protectedBytes,null,DataProtectionScope.CurrentUser);try{key.Text=Encoding.UTF8.GetString(clear);}finally{Array.Clear(clear);}return true;}catch{return false;}}
-    void SaveConfig(){Directory.CreateDirectory(data);string temp=ConfigPath+".tmp";File.WriteAllText(temp,JsonSerializer.Serialize(new{origin=origin.Text.Trim(),workspace=workspace.Text.Trim(),allowSignedExec,allowTests=allowTests.Checked,remember=remember.Checked,autoRestart=autoRestart.Checked,adapterId=AdapterId}));File.Move(temp,ConfigPath,true);
+    void SaveConfig(){Directory.CreateDirectory(data);string temp=ConfigPath+".tmp";File.WriteAllText(temp,JsonSerializer.Serialize(new{origin=origin.Text.Trim(),workspace=workspace.Text.Trim(),allowSignedExec,liveEnabled,allowTests=allowTests.Checked,remember=remember.Checked,autoRestart=autoRestart.Checked,adapterId=AdapterId}));File.Move(temp,ConfigPath,true);
         if(remember.Checked&&key.Text.Trim().Length==64){byte[] clear=Encoding.UTF8.GetBytes(key.Text.Trim());try{byte[] encrypted=ProtectedData.Protect(clear,null,DataProtectionScope.CurrentUser);File.WriteAllBytes(KeyPath+".tmp",encrypted);File.Move(KeyPath+".tmp",KeyPath,true);}finally{Array.Clear(clear);}}
         else if(!remember.Checked&&File.Exists(KeyPath)) File.Delete(KeyPath);
     }
@@ -744,7 +745,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
             contactFresh=false;mcpFresh=false;vmHealthy=false;mcpHealthy=false;unhealthySince=Environment.TickCount64;
             SetStatus("در حال اتصال",Theme.Gold);SetMcpStatus("در حال بررسی",Theme.Gold);
             var p=new Process{StartInfo=info,EnableRaisingEvents=true};if(!p.Start())throw new InvalidOperationException();agent=p;
-            string setup=JsonSerializer.Serialize(new{origin=u.GetLeftPart(UriPartial.Authority),key=hex,workspace=folder,state=data,allow_tests=allowTests.Checked,recipient,allow_signed_exec=allowSignedExec,network_adapter=AdapterId});
+            string setup=JsonSerializer.Serialize(new{origin=u.GetLeftPart(UriPartial.Authority),key=hex,workspace=folder,state=data,allow_tests=allowTests.Checked,recipient,allow_signed_exec=allowSignedExec,live_enabled=liveEnabled,network_adapter=AdapterId});
             await p.StandardInput.WriteLineAsync(setup);await p.StandardInput.FlushAsync();key.Clear();restartKey=hex;hex="";setup="";
             start.Enabled=false;stop.Enabled=true;SetInputsEnabled(false);networkTimer.Start();connectionTimer.Start();await SampleAdapter();
             _=ReadOutput(p);_=ReadErrors(p);_=ObserveExit(p);

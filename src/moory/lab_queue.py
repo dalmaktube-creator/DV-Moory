@@ -12,6 +12,18 @@ Two lanes share the table but never each other's work:
   and at most 20 control jobs may wait pending, so emergency traffic can
   neither starve behind nor flood the normal lane.
 
+Live channel: a job claimed for the live WebSocket (``live=1``) that is
+still leased when its lease expires, or whose connection drops mid-run,
+moves to state ``unknown`` instead of returning to ``pending`` -- it may
+already have executed, so it is never handed out again automatically.
+Its result reports ``unknown: true``; a late ``complete`` presenting the
+original lease (the worker finishing after a reconnect, or delivering by
+the HTTP fallback) still resolves it to ``done``.  Reading an unknown
+result does not delete it, so that late resolution stays possible until
+the one-hour sweep.  Completing an already-done job with its original
+lease is a harmless no-op, so a result delivered twice (live + HTTP
+fallback after a lost acknowledgement) cannot corrupt the queue.
+
 Cancellation: when a control job completes successfully (result ``ok`` is
 exactly ``True``) and its result carries ``data.cancel_target`` naming
 another job, that target is cancelled atomically in the same transaction --
@@ -53,9 +65,10 @@ STALE_JOB_SECONDS = 24 * 3600
 _SCHEMA = '''CREATE TABLE {name} (
     id TEXT PRIMARY KEY, request BLOB NOT NULL,
     lane TEXT NOT NULL DEFAULT 'normal' CHECK(lane IN ('normal','control')),
-    state TEXT NOT NULL CHECK(state IN ('pending','leased','done','cancelled')),
+    state TEXT NOT NULL CHECK(state IN ('pending','leased','done','cancelled','unknown')),
     created INTEGER NOT NULL, lease_until INTEGER,
-    lease_id TEXT, result TEXT, completed_at INTEGER)'''
+    lease_id TEXT, result TEXT, completed_at INTEGER,
+    live INTEGER NOT NULL DEFAULT 0)'''
 
 
 def lane_for_action(action: str) -> str:
@@ -100,7 +113,8 @@ class LabQueue:
             cls._create_indexes(db)
             return
         columns = {r[1] for r in db.execute('PRAGMA table_info(jobs)')}
-        if {'lane', 'completed_at'} <= columns and "'cancelled'" in (row[0] or ''):
+        if {'lane', 'completed_at', 'live'} <= columns and "'cancelled'" in (row[0] or '') \
+                and "'unknown'" in (row[0] or ''):
             cls._create_indexes(db)
             return
         # Migrate a pre-lane / pre-cancelled database in place, preserving
@@ -119,18 +133,18 @@ class LabQueue:
                     lane = 'normal'
             db.execute(
                 'INSERT INTO jobs_migration_new'
-                '(id,request,lane,state,created,lease_until,lease_id,result,completed_at)'
-                ' VALUES(?,?,?,?,?,?,?,?,?)',
+                '(id,request,lane,state,created,lease_until,lease_id,result,completed_at,live)'
+                ' VALUES(?,?,?,?,?,?,?,?,?,?)',
                 (old['id'], old['request'], lane, old['state'], old['created'],
                  old.get('lease_until'), old.get('lease_id'), old.get('result'),
-                 old.get('completed_at')))
+                 old.get('completed_at'), old.get('live') or 0))
         db.execute('DROP TABLE jobs')
         db.execute('ALTER TABLE jobs_migration_new RENAME TO jobs')
         cls._create_indexes(db)
 
     @staticmethod
     def _cleanup(db, now: int) -> None:
-        db.execute("DELETE FROM jobs WHERE state IN ('done','cancelled')"
+        db.execute("DELETE FROM jobs WHERE state IN ('done','cancelled','unknown')"
                    " AND COALESCE(completed_at, created)<?",
                    (now - DONE_RETENTION_SECONDS,))
         db.execute("DELETE FROM jobs WHERE state='pending' AND created<?",
@@ -162,7 +176,8 @@ class LabQueue:
                 raise
         return job['id']
 
-    def claim(self, lane: str = 'normal', *, now: int | None = None) -> dict | None:
+    def claim(self, lane: str = 'normal', *, now: int | None = None,
+              live: bool = False) -> dict | None:
         """Claim the oldest pending job of one lane; lanes never mix.
 
         The default lane is ``normal`` so existing callers (and a poll body
@@ -177,15 +192,79 @@ class LabQueue:
             db.execute('BEGIN IMMEDIATE')
             try:
                 self._cleanup(db, current)
-                db.execute("UPDATE jobs SET state='pending',lease_id=NULL,lease_until=NULL WHERE state='leased' AND lease_until<?", (current,))
+                self._expire_leases(db, current)
                 row = db.execute("SELECT id,request FROM jobs WHERE state='pending' AND lane=? ORDER BY created,id LIMIT 1", (lane,)).fetchone()
                 if not row:
                     db.execute('COMMIT')
                     return None
                 lease_id = secrets.token_hex(16)
-                db.execute("UPDATE jobs SET state='leased',lease_id=?,lease_until=? WHERE id=?", (lease_id, current + lease_seconds, row[0]))
+                db.execute("UPDATE jobs SET state='leased',lease_id=?,lease_until=?,live=? WHERE id=?", (lease_id, current + lease_seconds, 1 if live else 0, row[0]))
                 db.execute('COMMIT')
                 return {'job': decode_job(row[1]), 'lease_id': lease_id}
+            except Exception:
+                db.execute('ROLLBACK')
+                raise
+
+    @staticmethod
+    def _unknown_result(job_id: str) -> str:
+        return json.dumps(
+            {'ok': False, 'error': 'unknown: connection lost during '
+             'execution; not rerun automatically', 'unknown': True,
+             'data': {'job_id': job_id}},
+            ensure_ascii=False, separators=(',', ':'))
+
+    @classmethod
+    def _expire_leases(cls, db, current: int) -> None:
+        """Expired poll leases return to pending; expired live leases do
+        not -- the job may have run, so it becomes unknown, never rerun."""
+        rows = db.execute(
+            "SELECT id FROM jobs WHERE state='leased' AND live=1 "
+            "AND lease_until<?", (current,)).fetchall()
+        for (job_id,) in rows:
+            db.execute(
+                "UPDATE jobs SET state='unknown',result=?,lease_until=NULL,"
+                "completed_at=? WHERE id=?",
+                (cls._unknown_result(job_id), current, job_id))
+        db.execute(
+            "UPDATE jobs SET state='pending',lease_id=NULL,lease_until=NULL "
+            "WHERE state='leased' AND lease_until<?", (current,))
+
+    def has_pending(self, lane: str) -> bool:
+        """Cheap pending check for the live dispatcher (no claim, no sweep)."""
+        if lane not in LANES:
+            raise ProtocolError('invalid lane')
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT 1 FROM jobs WHERE state='pending' AND lane=? LIMIT 1",
+                (lane,)).fetchone()
+        return row is not None
+
+    def mark_unknown(self, job_id: str, lease_id: str, *,
+                     now: int | None = None) -> bool:
+        """Move a leased job to unknown (live connection lost mid-run).
+
+        Only the lease holder's job moves; done/cancelled/unknown jobs and
+        wrong leases are left untouched.  The lease id is kept so a late
+        result from the worker can still resolve the job to done.
+        """
+        current = int(time.time()) if now is None else now
+        with closing(self._connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                row = db.execute(
+                    'SELECT state,lease_id FROM jobs WHERE id=?',
+                    (job_id,)).fetchone()
+                moved = False
+                if row is not None and row[0] == 'leased' \
+                        and isinstance(lease_id, str) and row[1] is not None \
+                        and hmac.compare_digest(row[1], lease_id):
+                    db.execute(
+                        "UPDATE jobs SET state='unknown',result=?,"
+                        "lease_until=NULL,completed_at=? WHERE id=?",
+                        (self._unknown_result(job_id), current, job_id))
+                    moved = True
+                db.execute('COMMIT')
+                return moved
             except Exception:
                 db.execute('ROLLBACK')
                 raise
@@ -220,11 +299,28 @@ class LabQueue:
                         db.execute('COMMIT')
                         return
                     raise ProtocolError('job cancelled')
-                if (state != 'leased' or not isinstance(lease_id, str)
+                if state == 'done':
+                    # Duplicate delivery (live result + HTTP fallback after
+                    # a lost ack) with the original lease: harmless no-op.
+                    if (stored_lease is not None and isinstance(lease_id, str)
+                            and hmac.compare_digest(stored_lease, lease_id)):
+                        db.execute('COMMIT')
+                        return
+                    raise ProtocolError('invalid or expired lease')
+                if state == 'unknown':
+                    # Late result resolving an unknown job; lease must match
+                    # (expiry no longer applies -- it already ran or not).
+                    if not (stored_lease is not None
+                            and isinstance(lease_id, str)
+                            and hmac.compare_digest(stored_lease, lease_id)):
+                        raise ProtocolError('invalid or expired lease')
+                elif (state != 'leased' or not isinstance(lease_id, str)
                         or stored_lease != lease_id
                         or lease_until is None or lease_until < current):
                     raise ProtocolError('invalid or expired lease')
-                db.execute("UPDATE jobs SET state='done',result=?,lease_id=NULL,lease_until=NULL,completed_at=? WHERE id=?",
+                # lease_id is kept on the done row (never exposed by get)
+                # so a duplicate complete can be recognised above.
+                db.execute("UPDATE jobs SET state='done',result=?,lease_until=NULL,completed_at=? WHERE id=?",
                            (encoded, current, job_id))
                 self._apply_cancel_target(db, lane, job_id, result, current)
                 db.execute('COMMIT')
@@ -257,7 +353,7 @@ class LabQueue:
              'data': {'cancelled_by': job_id}},
             ensure_ascii=False, separators=(',', ':'))
         db.execute("UPDATE jobs SET state='cancelled',result=?,lease_until=NULL,completed_at=?"
-                   " WHERE id=? AND state IN ('pending','leased')",
+                   " WHERE id=? AND state IN ('pending','leased','unknown')",
                    (cancelled, current, target))
 
     def get(self, job_id: str, *, consume: bool = False, now: int | None = None) -> dict | None:

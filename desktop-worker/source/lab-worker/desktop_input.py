@@ -22,8 +22,18 @@ perform(actions, screenshot=True, region=None, max_width=1600) -> dict
     by lowering JPEG quality and, if needed, shrinking the image, so a
     full-screen shot stays readable without bloating the result.
 
-capture_screenshot(region=None, max_width=1600) -> dict
-    Screenshot only, same dict shape as perform()'s "screenshot" value.
+capture_screenshot(region=None, max_width=1600, unchanged_since=None,
+                   hwnd=None) -> dict
+    Screenshot only, same dict shape as perform()'s "screenshot" value,
+    plus "frame_id", "unchanged", "quality", "method", "capture_ms" and
+    "encode_ms".  Pass the previous shot's frame_id as unchanged_since:
+    if the captured pixels are identical (same region and max_width),
+    the reply is {"unchanged": True, "data": None, ...} with the
+    previous size/scale and no JPEG is encoded or transferred at all.
+    hwnd enables the PrintWindow rung of the capture ladder for a
+    window-sized region.  A frame that stays black through the whole
+    ladder raises DesktopInputError with code "SCREENSHOT_BLACK"
+    instead of returning a useless black picture.
 
 Actions (list of dicts, exact key sets; unknown/missing keys are rejected)
 ---------------------------------------------------------------------------
@@ -80,7 +90,10 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
+import re
 import sys
+import threading
 import time
 
 __all__ = ["DesktopInputError", "validate_actions", "perform", "capture_screenshot"]
@@ -101,7 +114,6 @@ _COORD_MIN, _COORD_MAX = -65_536, 65_535
 
 SCREENSHOT_MAX_B64 = 107_000  # base64 chars; JPEG stays ~80 KB and readable
 _JPEG_MAX_BYTES = SCREENSHOT_MAX_B64 * 3 // 4
-_JPEG_QUALITIES = (88, 80, 72, 64, 54, 44, 34, 24, 16)
 _MIN_SCREENSHOT_WIDTH = 240
 
 _BUTTONS = ("left", "right", "middle")
@@ -114,9 +126,11 @@ class DesktopInputError(ValueError):
     execution-time failure happened (0 for validation/platform errors).
     """
 
-    def __init__(self, message: str, completed: int = 0):
+    def __init__(self, message: str, completed: int = 0,
+                 code: str = "DESKTOP_INPUT_ERROR"):
         super().__init__(message)
         self.completed = completed
+        self.code = code
 
 
 # --------------------------------------------------------------------------
@@ -361,6 +375,105 @@ def _scaled_size(width: int, height: int, max_width: int) -> tuple[int, int]:
     return max_width, max(1, round(height * max_width / width))
 
 
+_FRAME_ID = re.compile(r"[a-f0-9]{32}\Z")
+
+
+def _validate_unchanged_since(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _FRAME_ID.fullmatch(value):
+        raise DesktopInputError(
+            "unchanged_since must be a frame_id from a previous screenshot")
+    return value
+
+
+def _validate_hwnd(value):
+    if value is None:
+        return None
+    if type(value) is not int or not 0 < value < 2 ** 63:
+        raise DesktopInputError("hwnd must be a positive integer or None")
+    return value
+
+
+def _frame_fingerprint(pixels: bytes, region: dict) -> str:
+    """Identity of one captured frame: raw pixels plus where they came from."""
+    digest = hashlib.sha256(pixels)
+    digest.update("{width}x{height}@{x},{y}".format(**region).encode())
+    return digest.hexdigest()[:32]
+
+
+def _is_black_frame(pixels: bytes) -> bool:
+    """Near-total black on a sampled scan (locked/protected/DRM capture).
+
+    A genuinely dark but real screen has some sampled channel well above
+    the threshold; a failed capture is uniformly ~0.
+    """
+    if len(pixels) < 4:
+        return True
+    step = max(4, (len(pixels) // 20000 // 4) * 4)
+    peak = 0
+    total = 0
+    count = 0
+    for i in range(0, len(pixels) - 3, step):
+        b, g, r = pixels[i], pixels[i + 1], pixels[i + 2]
+        peak = max(peak, b, g, r)
+        total += b + g + r
+        count += 1
+    if peak > 24:
+        return False
+    return count == 0 or total / (count * 3) <= 4.0
+
+
+def _initial_quality(pixel_count: int, last_quality) -> int:
+    """Adaptive JPEG start quality: remember what fit last time at this
+    size; small crops start high (readable text), full frames at 80."""
+    if type(last_quality) is int and 16 <= last_quality <= 88:
+        return last_quality
+    if pixel_count <= 500_000:
+        return 88
+    if pixel_count <= 1_200_000:
+        return 84
+    return 80
+
+
+def _choose_jpeg(encode, budget: int, start_quality: int):
+    """Encode with at most a few attempts, landing near the byte budget.
+
+    ``encode(quality) -> bytes``.  Returns (data, quality) or None when
+    even the lowest quality overflows (caller then shrinks the width).
+    The old ladder encoded at 88, 80, 72, ... until one fit; this jumps
+    by the measured overflow ratio and spends one extra attempt to
+    raise quality again when the first try lands far under budget, so
+    a full 1600px frame stays readable at ~80 KB.
+    """
+    quality = start_quality
+    best = None
+    for _ in range(4):
+        data = encode(quality)
+        if len(data) <= budget:
+            if best is None or quality > best[1]:
+                best = (data, quality)
+            if len(data) < budget * 0.55 and quality < 88:
+                quality = min(88, quality + 8)
+                continue
+            return best
+        if quality <= 16:
+            return best
+        # JPEG size grows roughly with quality^1.25 here; invert that
+        # instead of walking the old fixed ladder one rung at a time.
+        quality = max(16, min(quality - 6,
+                              int(quality * (budget / len(data)) ** 0.8)))
+    return best
+
+
+def _capture_ladder(hwnd) -> tuple:
+    """Capture methods in order; PrintWindow only helps a known window."""
+    methods = ["bitblt_captureblt", "bitblt"]
+    if hwnd:
+        methods.append("printwindow")
+    return tuple(methods)
+
+
 # --------------------------------------------------------------------------
 # SendInput event construction (pure; unit-testable off Windows)
 # --------------------------------------------------------------------------
@@ -405,6 +518,11 @@ class _INPUT_UNION(ctypes.Union):
 
 class _INPUT(ctypes.Structure):
     _fields_ = [("type", ctypes.c_uint32), ("u", _INPUT_UNION)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_int), ("top", ctypes.c_int),
+                ("right", ctypes.c_int), ("bottom", ctypes.c_int)]
 
 
 class _POINT(ctypes.Structure):
@@ -558,6 +676,12 @@ def _load_win():
     gdi32.DeleteObject.restype = ctypes.c_int
     gdi32.DeleteDC.argtypes = [vp]
     gdi32.DeleteDC.restype = ctypes.c_int
+    gdi32.GetDIBits.argtypes = [vp, vp, u32, u32, vp, vp, u32]
+    gdi32.GetDIBits.restype = ctypes.c_int
+    user32.PrintWindow.argtypes = [vp, vp, u32]
+    user32.PrintWindow.restype = ctypes.c_int
+    user32.GetWindowRect.argtypes = [vp, ctypes.POINTER(_RECT)]
+    user32.GetWindowRect.restype = ctypes.c_int
 
     ole32.CreateStreamOnHGlobal.argtypes = [vp, ctypes.c_int, ctypes.POINTER(vp)]
     ole32.CreateStreamOnHGlobal.restype = i32
@@ -817,17 +941,70 @@ def _save_jpeg(gdiplus, ole32, kernel32, image, clsid, quality: int) -> bytes:
         _com_release(stream.value)
 
 
-def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
-                          max_width: int) -> tuple[bytes, int, int]:
-    """Encode HBITMAP as JPEG with base64 length <= ~107k chars (~80 KB).
+# The capture path stays ready between shots: GDI+ is started once for
+# the process and the JPEG encoder CLSID is enumerated once, instead of
+# paying both on every screenshot.  Captures are serialized so the
+# caches and the last-frame fingerprint are race-free.  Desktop
+# Duplication was deliberately not adopted: in this VM it is the least
+# stable rung, and the optimized BitBlt path below is the contract.
+_capture_lock = threading.Lock()
+_gdiplus_token = None
+_jpeg_clsid_cache = None
+_last_frame = None
+_last_quality = {}
 
-    Lowers quality first, then shrinks width in steps, until it fits.
-    Returns (jpeg_bytes, width, height).
+
+def _ensure_gdiplus(gdiplus):
+    global _gdiplus_token, _jpeg_clsid_cache
+    if _gdiplus_token is None:
+        token = ctypes.c_void_p()
+        startup = _GdiplusStartupInput(1, None, 0, 0)
+        if gdiplus.GdiplusStartup(ctypes.byref(token),
+                                  ctypes.byref(startup), None) != 0:
+            raise DesktopInputError("GDI+ startup failed")
+        _gdiplus_token = token
+        _jpeg_clsid_cache = _jpeg_encoder_clsid(gdiplus)
+    return _jpeg_clsid_cache
+
+
+class _BitmapInfoHeader(ctypes.Structure):
+    _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                ("biBitCount", ctypes.c_uint16),
+                ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32),
+                ("biXPelsPerMeter", ctypes.c_int32),
+                ("biYPelsPerMeter", ctypes.c_int32),
+                ("biClrUsed", ctypes.c_uint32),
+                ("biClrImportant", ctypes.c_uint32)]
+
+
+def _read_pixels(gdi32, mem_dc, bitmap, width: int, height: int) -> bytes:
+    """Raw top-down BGRA pixels, for fingerprint + black detection."""
+    header = _BitmapInfoHeader()
+    header.biSize = ctypes.sizeof(header)
+    header.biWidth = width
+    header.biHeight = -height
+    header.biPlanes = 1
+    header.biBitCount = 32
+    header.biCompression = 0  # BI_RGB
+    buffer = ctypes.create_string_buffer(width * height * 4)
+    lines = gdi32.GetDIBits(mem_dc, bitmap, 0, height, buffer,
+                            ctypes.byref(header), 0)  # DIB_RGB_COLORS
+    if lines != height:
+        raise DesktopInputError("could not read captured pixels")
+    return buffer.raw
+
+
+def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
+                          max_width: int) -> tuple[bytes, int, int, int]:
+    """Encode HBITMAP as JPEG <= ~80 KB; returns (jpeg, w, h, quality).
+
+    Adaptive quality (see _choose_jpeg) with the last quality that fit
+    at this size as the start; width shrinks only when quality alone
+    cannot fit the budget.
     """
-    token = ctypes.c_void_p()
-    startup = _GdiplusStartupInput(1, None, 0, 0)
-    if gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
-        raise DesktopInputError("GDI+ startup failed")
+    clsid = _ensure_gdiplus(gdiplus)
     image = ctypes.c_void_p()
     try:
         if gdiplus.GdipCreateBitmapFromHBITMAP(
@@ -838,8 +1015,7 @@ def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
         gdiplus.GdipGetImageHeight(image, ctypes.byref(src_h))
         if not src_w.value or not src_h.value:
             raise DesktopInputError("captured bitmap has zero size")
-        clsid = _jpeg_encoder_clsid(gdiplus)
-
+        size_key = (src_w.value, src_h.value, max_width)
         target_w = min(src_w.value, max_width)
         while True:
             target_h = max(1, round(src_h.value * target_w / src_w.value))
@@ -853,26 +1029,37 @@ def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
                     if gdiplus.GdipCreateBitmapFromScan0(
                             target_w, target_h, 0, 0x26200A, None,
                             ctypes.byref(scaled)) != 0 or not scaled:
-                        raise DesktopInputError("GDI+ could not allocate scaled bitmap")
+                        raise DesktopInputError(
+                            "GDI+ could not allocate scaled bitmap")
                     graphics = ctypes.c_void_p()
                     try:
                         if gdiplus.GdipGetImageGraphicsContext(
                                 scaled, ctypes.byref(graphics)) != 0:
-                            raise DesktopInputError("GDI+ graphics context failed")
+                            raise DesktopInputError(
+                                "GDI+ graphics context failed")
                         # InterpolationModeHighQualityBicubic = 7
                         gdiplus.GdipSetInterpolationMode(graphics, 7)
                         if gdiplus.GdipDrawImageRectI(
-                                graphics, image, 0, 0, target_w, target_h) != 0:
-                            raise DesktopInputError("GDI+ image scaling failed")
+                                graphics, image, 0, 0,
+                                target_w, target_h) != 0:
+                            raise DesktopInputError(
+                                "GDI+ image scaling failed")
                     finally:
                         if graphics:
                             gdiplus.GdipDeleteGraphics(graphics)
                     encode_image = scaled
-                for quality in _JPEG_QUALITIES:
-                    data = _save_jpeg(gdiplus, ole32, kernel32,
-                                      encode_image, clsid, quality)
-                    if len(data) <= _JPEG_MAX_BYTES:
-                        return data, target_w, target_h
+                start = _initial_quality(
+                    target_w * target_h, _last_quality.get(size_key))
+                chosen = _choose_jpeg(
+                    lambda q: _save_jpeg(gdiplus, ole32, kernel32,
+                                         encode_image, clsid, q),
+                    _JPEG_MAX_BYTES, start)
+                if chosen is not None:
+                    data, quality = chosen
+                    _last_quality[size_key] = quality
+                    if len(_last_quality) > 16:
+                        _last_quality.pop(next(iter(_last_quality)))
+                    return data, target_w, target_h, quality
             finally:
                 if scaled:
                     gdiplus.GdipDisposeImage(scaled)
@@ -883,11 +1070,14 @@ def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
     finally:
         if image:
             gdiplus.GdipDisposeImage(image)
-        gdiplus.GdiplusShutdown(token)
 
 
-def _capture(win, region: dict, max_width: int) -> dict:
-    user32, gdi32, gdiplus, ole32, kernel32 = win
+def _grab_bitmap(win, region: dict, method: str, hwnd):
+    """Capture into a fresh bitmap via one ladder method.
+
+    Returns (mem_dc, bitmap, old_object, screen_dc); caller cleans up.
+    """
+    user32, gdi32 = win[0], win[1]
     width, height = region["width"], region["height"]
     screen_dc = user32.GetDC(None)
     if not screen_dc:
@@ -900,17 +1090,29 @@ def _capture(win, region: dict, max_width: int) -> dict:
         if not mem_dc or not bitmap:
             raise DesktopInputError("could not allocate capture bitmap")
         old_object = gdi32.SelectObject(mem_dc, bitmap)
-        # SRCCOPY | CAPTUREBLT (include layered windows)
-        if not gdi32.BitBlt(mem_dc, 0, 0, width, height,
-                            screen_dc, region["x"], region["y"],
-                            0x00CC0020 | 0x40000000):
-            err = ctypes.get_last_error()
-            raise DesktopInputError(
-                f"screen capture (BitBlt) failed, Win32 error {err}; "
-                "the desktop may be locked")
-        jpeg, out_w, out_h = _encode_jpeg_budgeted(
-            gdiplus, ole32, kernel32, bitmap, max_width)
-    finally:
+        if method == "printwindow":
+            rect = _RECT()
+            if not user32.GetWindowRect(ctypes.c_void_p(hwnd),
+                                        ctypes.byref(rect)) \
+                    or rect.right - rect.left != width \
+                    or rect.bottom - rect.top != height:
+                raise DesktopInputError(
+                    "PrintWindow needs a window-sized region")
+            # PW_RENDERFULLCONTENT = 2 (DWM-composited content)
+            if not user32.PrintWindow(ctypes.c_void_p(hwnd), mem_dc, 2):
+                raise DesktopInputError("PrintWindow capture failed")
+        else:
+            rop = 0x00CC0020  # SRCCOPY
+            if method == "bitblt_captureblt":
+                rop |= 0x40000000  # CAPTUREBLT: include layered windows
+            if not gdi32.BitBlt(mem_dc, 0, 0, width, height,
+                                screen_dc, region["x"], region["y"], rop):
+                err = ctypes.get_last_error()
+                raise DesktopInputError(
+                    f"screen capture (BitBlt) failed, Win32 error {err}; "
+                    "the desktop may be locked")
+        return mem_dc, bitmap, old_object, screen_dc
+    except BaseException:
         if mem_dc and old_object:
             gdi32.SelectObject(mem_dc, old_object)
         if bitmap:
@@ -918,23 +1120,105 @@ def _capture(win, region: dict, max_width: int) -> dict:
         if mem_dc:
             gdi32.DeleteDC(mem_dc)
         user32.ReleaseDC(None, screen_dc)
-    return {
-        "format": "jpeg",
-        "mime": "image/jpeg",
-        "encoding": "base64",
-        "data": base64.b64encode(jpeg).decode("ascii"),
-        "width": out_w,
-        "height": out_h,
-        "bytes": len(jpeg),
-        "region": dict(region),
-        "scale": round(out_w / width, 4),
-    }
+        raise
 
 
-def capture_screenshot(region=None, max_width: int = 1600) -> dict:
-    """Capture the full virtual screen or ``region`` as budgeted JPEG."""
+def _release_bitmap(win, mem_dc, bitmap, old_object, screen_dc) -> None:
+    user32, gdi32 = win[0], win[1]
+    if mem_dc and old_object:
+        gdi32.SelectObject(mem_dc, old_object)
+    if bitmap:
+        gdi32.DeleteObject(bitmap)
+    if mem_dc:
+        gdi32.DeleteDC(mem_dc)
+    user32.ReleaseDC(None, screen_dc)
+
+
+def _capture(win, region: dict, max_width: int, hwnd=None,
+             unchanged_since=None) -> dict:
+    global _last_frame
+    user32, gdi32, gdiplus, ole32, kernel32 = win
+    width, height = region["width"], region["height"]
+    with _capture_lock:
+        started = time.monotonic()
+        last_error = None
+        for method in _capture_ladder(hwnd):
+            try:
+                mem_dc, bitmap, old_object, screen_dc = _grab_bitmap(
+                    win, region, method, hwnd)
+            except DesktopInputError as exc:
+                last_error = exc
+                continue
+            try:
+                pixels = _read_pixels(gdi32, mem_dc, bitmap, width, height)
+                if _is_black_frame(pixels):
+                    last_error = DesktopInputError(
+                        "screenshot is black (screen locked, secure "
+                        "desktop, or protected content); unlock the VM "
+                        "console session and retry",
+                        code="SCREENSHOT_BLACK")
+                    continue
+                capture_ms = round((time.monotonic() - started) * 1000)
+                frame_id = _frame_fingerprint(pixels, region)
+                if unchanged_since is not None \
+                        and frame_id == unchanged_since \
+                        and _last_frame is not None \
+                        and _last_frame["frame_id"] == frame_id \
+                        and _last_frame["region"] == region \
+                        and _last_frame["max_width"] == max_width:
+                    # No encode, no transfer: the caller already has
+                    # this exact frame; scale/size repeat for reference.
+                    return {
+                        "format": "jpeg", "mime": "image/jpeg",
+                        "encoding": "base64", "data": None,
+                        "unchanged": True, "frame_id": frame_id,
+                        "width": _last_frame["width"],
+                        "height": _last_frame["height"],
+                        "bytes": 0, "region": dict(region),
+                        "scale": _last_frame["scale"],
+                        "quality": _last_frame["quality"],
+                        "method": method, "capture_ms": capture_ms,
+                        "encode_ms": 0,
+                    }
+                encode_started = time.monotonic()
+                jpeg, out_w, out_h, quality = _encode_jpeg_budgeted(
+                    gdiplus, ole32, kernel32, bitmap, max_width)
+                encode_ms = round(
+                    (time.monotonic() - encode_started) * 1000)
+                scale = round(out_w / width, 4)
+                _last_frame = {
+                    "frame_id": frame_id, "region": dict(region),
+                    "max_width": max_width, "width": out_w,
+                    "height": out_h, "scale": scale, "quality": quality,
+                }
+                return {
+                    "format": "jpeg", "mime": "image/jpeg",
+                    "encoding": "base64",
+                    "data": base64.b64encode(jpeg).decode("ascii"),
+                    "unchanged": False, "frame_id": frame_id,
+                    "width": out_w, "height": out_h,
+                    "bytes": len(jpeg), "region": dict(region),
+                    "scale": scale, "quality": quality,
+                    "method": method, "capture_ms": capture_ms,
+                    "encode_ms": encode_ms,
+                }
+            finally:
+                _release_bitmap(win, mem_dc, bitmap, old_object, screen_dc)
+        raise last_error or DesktopInputError("screen capture failed")
+
+
+
+def capture_screenshot(region=None, max_width: int = 1600,
+                       unchanged_since=None, hwnd=None) -> dict:
+    """Capture the full virtual screen or ``region`` as budgeted JPEG.
+
+    With unchanged_since=<previous frame_id> an identical frame returns
+    unchanged=True with data=None and skips encoding entirely.
+    """
     region = _validate_region(region)
     max_width = _validate_max_width(max_width)
+    unchanged_since = _validate_unchanged_since(unchanged_since)
+    hwnd = _validate_hwnd(hwnd)
     win = _load_win()
     user32 = win[0]
     _ensure_dpi_awareness(user32)
@@ -947,7 +1231,8 @@ def capture_screenshot(region=None, max_width: int = 1600) -> dict:
         _check_inside(region["x"] + region["width"] - 1,
                       region["y"] + region["height"] - 1,
                       (vx, vy, vw, vh), "region corner")
-    return _capture(win, region, max_width)
+    return _capture(win, region, max_width, hwnd=hwnd,
+                    unchanged_since=unchanged_since)
 
 
 # --------------------------------------------------------------------------
@@ -1023,7 +1308,7 @@ def _action_points(action: dict) -> list[tuple[int, int]]:
 
 
 def perform(actions, screenshot: bool = True, region=None,
-            max_width: int = 1600) -> dict:
+            max_width: int = 1600, unchanged_since=None) -> dict:
     """Execute ``actions`` on the Windows desktop, then screenshot.
 
     All coordinates and the region are bounds-checked against the virtual
@@ -1036,6 +1321,7 @@ def perform(actions, screenshot: bool = True, region=None,
         raise DesktopInputError("screenshot must be a bool")
     region = _validate_region(region)
     max_width = _validate_max_width(max_width)
+    unchanged_since = _validate_unchanged_since(unchanged_since)
 
     win = _load_win()  # raises a clear error off Windows
     user32 = win[0]
@@ -1063,7 +1349,8 @@ def perform(actions, screenshot: bool = True, region=None,
         shot = None
         if screenshot:
             capture_region = region or {"x": vx, "y": vy, "width": vw, "height": vh}
-            shot = _capture(win, capture_region, max_width)
+            shot = _capture(win, capture_region, max_width,
+                            unchanged_since=unchanged_since)
     except DesktopInputError as exc:
         exc.completed = completed
         raise

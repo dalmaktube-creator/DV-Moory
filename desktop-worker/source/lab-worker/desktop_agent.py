@@ -3,7 +3,7 @@ The JSON payload byte counters exclude TLS, HTTP headers, VPN overhead, failed
 partial transfers, and unrelated application downloads. This is not a sandbox.
 """
 from __future__ import annotations
-import datetime as dt, hashlib, json, os, sqlite3, sys, threading, time
+import datetime as dt, hashlib, json, os, queue as queue_module, sqlite3, sys, threading, time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener
@@ -12,6 +12,7 @@ from worker_core import execute, WorkerError, looks_like_windows_vm
 from moory.lab_protocol import sign_request, MAX_MESSAGE_BYTES
 import secrets
 import signed_exec
+import live_client
 
 stop=threading.Event()
 sample_lock=threading.Lock()
@@ -22,6 +23,17 @@ active_jobs={}
 active_lock=threading.Lock()
 pending_lock=threading.Lock()
 interactive_until=0.0
+# Live channel (stage 4): one outbound WebSocket accelerator over the
+# same queue.  Polling stays as fallback and pauses while live is up.
+live=None
+lane_locks={'normal':threading.Lock(),'control':threading.Lock()}
+lane_running={}
+lane_running_lock=threading.Lock()
+# Gateway bounds live dispatch to one in-flight job per lane, so these
+# queues stay tiny; unbounded avoids ever blocking the socket reader.
+live_queues={'normal':queue_module.Queue(),'control':queue_module.Queue()}
+def busy_lanes():
+    with lane_running_lock:return set(lane_running)
 def emit(kind,**data):
     with emit_lock:
         print(json.dumps({'kind':kind,**data},ensure_ascii=True,separators=(',',':')),flush=True)
@@ -107,13 +119,28 @@ def _signed_db(stats):
     return db
 
 def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal'):
-    global interactive_until
     response=send(origin,key,'/lab/v1/poll',{'lane':lane} if lane=='control' else {},stats)
     claim=response.get('claim')
     if claim is None:return False
     if not isinstance(claim,dict) or set(claim)!={'job','lease_id'}:raise ValueError('invalid claim')
     job,lease=claim['job'],claim['lease_id']
     if not isinstance(job,dict) or not isinstance(job.get('id'),str) or not isinstance(lease,str):raise ValueError('invalid claim')
+    return execute_claim(origin,key,root,stats,allow_tests,exec_config,job,lease,lane)
+
+def execute_claim(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,deliver=None):
+    # One job at a time per lane, whichever transport claimed it; the
+    # control lane (cancel/desktop) still runs beside a normal job.
+    with lane_locks[lane]:
+        with lane_running_lock:lane_running[lane]=job['id']
+        if live is not None:live.send_busy(lane,job['id'])
+        try:
+            return _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,deliver)
+        finally:
+            with lane_running_lock:lane_running.pop(lane,None)
+            if live is not None:live.send_idle(lane)
+
+def _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,deliver):
+    global interactive_until
     action=job.get('action','unknown')
     defaults={'device_info':'بررسی وضعیت و مشخصات ماشین مجازی','list_files':'خواندن فهرست فایل‌های پوشه کار','read_text':'خواندن متن یک فایل مشخص','write_text':'نوشتن متن در فایل مشخص‌شده','run_tests':'اجرای تست‌های پروژه داخل ماشین مجازی','exec_signed':'اجرای فرمان امضاشده داخل ماشین مجازی','desktop_signed':'کنترل دسکتاپ و گرفتن اسکرین‌شات ماشین مجازی'}
     title=job.get('title') if isinstance(job.get('title'),str) and job['title'].strip() else defaults.get(action,'انجام کار نامشخص داخل ماشین مجازی')
@@ -159,7 +186,7 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
                                 interactive_until=time.monotonic()+120
                                 if obj['kind']=='desktop':
                                     import desktop_input
-                                    return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'])
+                                    return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'],unchanged_since=obj.get('unchanged_since'))
                                 if obj['kind'] in ('list_windows','window_state','element_action','run_steps'):
                                     import desktop_fast
                                     return desktop_fast.handle(obj)
@@ -172,6 +199,8 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
                         result['worker_instance_id']=exec_config['recipient']
                         result['signed_exec_enabled']=bool(exec_config.get('enabled'))
                         result['control_lane']=True
+                        result['live_enabled']=bool(exec_config.get('live_enabled',True))
+                        result['live_connected']=bool(live is not None and live.connected.is_set())
                     output={'ok':True,'data':result}
                 succeeded=output.get('ok') is True
             except (WorkerError,OSError,ValueError,TypeError):
@@ -182,7 +211,8 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
         cancelled=cancel_event.is_set()
         delivery_error=None
         try:
-            send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
+            if deliver is not None:deliver(output)
+            else:send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
         except HTTPError as e:
             if not cancelled:delivery_error=e
             # Server already recorded the cancellation; do not retry forever.
@@ -203,6 +233,33 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
     finally:
         with active_lock:
             if active_jobs.get(job['id']) is cancel_event:del active_jobs[job['id']]
+
+def live_deliver(origin,key,stats,job,lease):
+    # Result over the live connection (screenshots binary); on any
+    # failure fall back to the HTTP result endpoint with the same lease.
+    # The server resolves unknown->done on that late delivery and treats
+    # a duplicate as a no-op, so this can never rerun the job.
+    def deliver(output):
+        if live is not None and live.send_result(job['id'],lease,output):
+            try:stats.traffic(0,len(json.dumps(output,ensure_ascii=False).encode('utf-8')))
+            except Exception:pass
+            emit('contact')
+            return
+        send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
+    return deliver
+
+def live_executor(lane,origin,key,root,stats,allow_tests,exec_config):
+    while not stop.is_set():
+        try:job,lease=live_queues[lane].get(timeout=1)
+        except queue_module.Empty:continue
+        if live is not None:live.send_started(job['id'])
+        try:
+            execute_claim(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,
+                          deliver=live_deliver(origin,key,stats,job,lease))
+        except Exception:
+            # Row already closed by execute_claim; the job is unknown on
+            # the server if delivery failed, never rerun automatically.
+            pass
 
 def listen():
     global latest_sample
@@ -277,14 +334,38 @@ def run(config,require_vm=True):
     if exec_config['enabled']:
         public_path=state/'controller-public.json'
         exec_config['public']=json.loads(public_path.read_text(encoding='utf-8'))
+    global live
+    live_enabled=bool(config.get('live_enabled',True))
+    exec_config['live_enabled']=live_enabled
     adapter=config.get('network_adapter','');stats=Stats(state/'worker-history.sqlite3');stats.snapshot();stats.event('info','ورکر شروع شد؛ منتظر اتصال')
     network=threading.Thread(target=network_monitor,args=(state/'worker-history.sqlite3',adapter),daemon=True);network.start()
     mcp=threading.Thread(target=mcp_monitor,args=(origin,),daemon=True);mcp.start()
     if exec_config['enabled']:stats.event('info','اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است')
     emit('status',value='connecting')
+    if live_enabled:
+        def on_live_state(connected):
+            if connected:
+                emit('contact');emit('status',value='connected')
+                stats.event('success','اتصال زنده برقرار شد')
+            elif not stop.is_set():
+                stats.event('error','اتصال زنده قطع شد؛ صف پشتیبان فعال است')
+        live=live_client.LiveClient(
+            origin,key,recipient,
+            on_job=lambda job,lease,lane:live_queues[lane].put((job,lease)),
+            busy_lanes=busy_lanes,on_state=on_live_state)
+        for lane in ('normal','control'):
+            threading.Thread(target=live_executor,args=(lane,origin,key,root,stats,bool(config.get('allow_tests',False)),exec_config),daemon=True).start()
+        threading.Thread(target=live.run_forever,args=(stop,),daemon=True).start()
+        def live_contact():
+            while not stop.wait(10):
+                if live is not None and live.connected.is_set():emit('contact')
+        threading.Thread(target=live_contact,daemon=True).start()
     def loop(lane):
         connected=False
         while not stop.is_set():
+            if live is not None and live.connected.is_set():
+                # Live channel is dispatching; polling would only race it.
+                connected=True;stop.wait(0.25);continue
             try:
                 did=serve_once(origin,key,root,stats,bool(config.get('allow_tests',False)),exec_config,lane=lane)
                 if lane=='normal' and not connected:

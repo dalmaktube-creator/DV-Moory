@@ -114,7 +114,7 @@ on_interrupt() { rollback; exit 130; }
 trap rollback ERR
 trap on_interrupt INT TERM
 mkdir -p "$STAGE/moory"; chmod 755 "$STAGE" "$STAGE/moory"
-for file in __init__.py lab_protocol.py lab_queue.py lab_gateway.py lab_mcp.py; do
+for file in __init__.py lab_protocol.py lab_queue.py lab_gateway.py lab_live.py lab_mcp.py; do
   install -m 644 "$SOURCE/src/moory/$file" "$STAGE/moory/$file"
 done
 # Refresh both units from source (hardening changes must reach an
@@ -125,7 +125,7 @@ chmod 644 "$STAGE/moory-lab-mcp.service"
 grep -q "@LAB_DOMAIN@" "$STAGE/moory-lab-mcp.service" \
   && { echo 'Lab unit template was not fully rendered' >&2; exit 1; }
 if (( REUSE_VENV )); then
-  PYTHONPATH="$STAGE" "$BASE/venv/bin/python" -c 'from moory.lab_mcp import create_app; from moory.lab_gateway import Gateway'
+  PYTHONPATH="$STAGE" "$BASE/venv/bin/python" -c 'from moory.lab_mcp import create_app; from moory.lab_gateway import Gateway; from moory.lab_live import LiveSession'
 else
   NEXT_VENV=$(mktemp -d "$BASE/.venv-next.XXXXXXXX")
   chmod 755 "$NEXT_VENV"
@@ -134,7 +134,7 @@ else
   "$NEXT_VENV/bin/pip" check
   chmod -R a+rX "$NEXT_VENV"
   printf '%s %s\n' "$LOCK_HASH" "$PYTHON_VERSION" > "$NEXT_VENV/.moory-deps"
-  PYTHONPATH="$STAGE" "$NEXT_VENV/bin/python" -c 'from moory.lab_mcp import create_app; from moory.lab_gateway import Gateway'
+  PYTHONPATH="$STAGE" "$NEXT_VENV/bin/python" -c 'from moory.lab_mcp import create_app; from moory.lab_gateway import Gateway; from moory.lab_live import LiveSession'
 fi
 for unit in moory-lab-mcp.service moory-lab-gateway.service; do
   cp -a "/etc/systemd/system/$unit" "$BACKUP/$unit"

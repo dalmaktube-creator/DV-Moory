@@ -546,11 +546,18 @@ def _clip_region(bounds, screen):
     return {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}
 
 
-def _screenshot(region, max_width):
-    """Best-effort screenshot; returns (shot_or_None, reason_or_None)."""
+def _screenshot(region, max_width, hwnd=None, unchanged_since=None):
+    """Best-effort screenshot; returns (shot_or_None, reason_or_None).
+
+    The shot carries frame_id/scale/quality/method; with
+    unchanged_since an identical frame returns unchanged=True and no
+    image data.  A black frame surfaces as screenshot_error with the
+    SCREENSHOT_BLACK code instead of a useless picture.
+    """
     try:
         return desktop_input.capture_screenshot(
-            region=region, max_width=max_width), None
+            region=region, max_width=max_width, hwnd=hwnd,
+            unchanged_since=unchanged_since), None
     except Exception as exc:  # screenshot must not sink the observation
         return None, f"{type(exc).__name__}: {str(exc)[:160]}"
 
@@ -586,7 +593,7 @@ def _window_state_raw(hwnd, max_elements, max_depth, deadline):
 def window_state(hwnd=None, max_elements: int = DEFAULT_MAX_ELEMENTS,
                  max_depth: int = DEFAULT_MAX_DEPTH, screenshot: bool = True,
                  max_width: int = 1600, timeout: float = 20,
-                 _mint: bool = True) -> dict:
+                 _mint: bool = True, unchanged_since=None) -> dict:
     hwnd = _check_hwnd(hwnd)
     max_elements = _check_int("max_elements", max_elements, 1, MAX_ELEMENTS)
     max_depth = _check_int("max_depth", max_depth, 0, MAX_DEPTH)
@@ -621,7 +628,9 @@ def window_state(hwnd=None, max_elements: int = DEFAULT_MAX_ELEMENTS,
         if region is None or window.get("minimized"):
             shot_error = "window is minimized or outside the screen"
         else:
-            shot, shot_error = _screenshot(region, max_width)
+            shot, shot_error = _screenshot(
+                region, max_width, hwnd=window.get("hwnd"),
+                unchanged_since=unchanged_since)
     return {
         "ok": True, "window": window, "screen": raw.get("screen"),
         "snapshot_id": (f"s{snapshot_id:08x}" if snapshot_id else None),
@@ -666,7 +675,8 @@ def _reread_element(snap, index, deadline):
 
 def element_action(token, action: str, text: str = "",
                    screenshot: bool = False, max_width: int = 1600,
-                   timeout: float = 20, _invalidate: bool = True) -> dict:
+                   timeout: float = 20, _invalidate: bool = True,
+                   unchanged_since=None) -> dict:
     if action not in _ELEMENT_ACTIONS:
         raise FastDesktopError(
             f"action must be one of {', '.join(_ELEMENT_ACTIONS)}",
@@ -738,7 +748,9 @@ def element_action(token, action: str, text: str = "",
         if region is None:
             shot_error = "window is outside the screen"
         else:
-            shot, shot_error = _screenshot(region, max_width)
+            shot, shot_error = _screenshot(
+                region, max_width, hwnd=snap["hwnd"],
+                unchanged_since=unchanged_since)
     return {
         "ok": True, "action": action, "method": method,
         "token": token, "element": _public_element(element),
@@ -817,7 +829,8 @@ def _diff_summary(before_elements, after_elements):
 def run_steps(steps, observe: str = "both", hwnd=None,
               max_elements: int = DEFAULT_MAX_ELEMENTS,
               max_depth: int = DEFAULT_MAX_DEPTH, max_width: int = 1600,
-              delay_ms: int = 0, timeout: float = 50) -> dict:
+              delay_ms: int = 0, timeout: float = 50,
+              unchanged_since=None) -> dict:
     if observe not in _OBSERVE_MODES:
         raise FastDesktopError(
             f"observe must be one of {', '.join(_OBSERVE_MODES)}",
@@ -897,7 +910,8 @@ def run_steps(steps, observe: str = "both", hwnd=None,
                     hwnd=hwnd, max_elements=max_elements,
                     max_depth=max_depth,
                     screenshot=(observe == "both"), max_width=max_width,
-                    timeout=max(1.0, deadline - time.monotonic()))
+                    timeout=max(1.0, deadline - time.monotonic()),
+                    unchanged_since=unchanged_since)
                 observation["window_state"] = state
                 if baseline is not None:
                     diff = _diff_summary(baseline, state["elements"])
@@ -905,7 +919,8 @@ def run_steps(steps, observe: str = "both", hwnd=None,
                 observation["window_state_error"] = (
                     f"{exc.code}: {str(exc)[:200]}")
         if observe == "screenshot":
-            shot, shot_error = _screenshot(None, max_width)
+            shot, shot_error = _screenshot(
+                None, max_width, unchanged_since=unchanged_since)
             observation["screenshot"] = shot
             observation["screenshot_error"] = shot_error
     return {
@@ -938,17 +953,18 @@ def handle(obj: dict) -> dict:
         return window_state(
             hwnd=obj["hwnd"], max_elements=obj["max_elements"],
             max_depth=obj["max_depth"], screenshot=obj["screenshot"],
-            max_width=obj["max_width"], timeout=timeout)
+            max_width=obj["max_width"], timeout=timeout,
+            unchanged_since=obj.get("unchanged_since"))
     if kind == "element_action":
         return element_action(
             obj["token"], obj["action"], text=obj["text"],
             screenshot=obj["screenshot"], max_width=obj["max_width"],
-            timeout=timeout)
+            timeout=timeout, unchanged_since=obj.get("unchanged_since"))
     if kind == "run_steps":
         return run_steps(
             obj["steps"], observe=obj["observe"], hwnd=obj["hwnd"],
             max_elements=obj["max_elements"], max_depth=obj["max_depth"],
             max_width=obj["max_width"], delay_ms=obj["delay_ms"],
-            timeout=timeout)
+            timeout=timeout, unchanged_since=obj.get("unchanged_since"))
     raise FastDesktopError(f"unknown fast desktop kind {kind!r}",
                            code="INVALID_REQUEST")

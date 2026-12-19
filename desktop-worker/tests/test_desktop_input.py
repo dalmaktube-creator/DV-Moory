@@ -275,3 +275,137 @@ class PlatformTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class FastScreenshotTests(unittest.TestCase):
+    """Stage 5: fingerprint/unchanged, black ladder, adaptive quality."""
+
+    def test_black_frame_detection(self):
+        self.assertTrue(di._is_black_frame(b"\x00" * 40000))
+        self.assertTrue(di._is_black_frame(bytes([2, 3, 2, 255]) * 10000))
+        self.assertFalse(di._is_black_frame(bytes([10, 20, 200, 255]) * 10000))
+        # Mostly dark with a bright taskbar strip is a real screen.
+        pixels = b"\x00" * 36000 + bytes([200, 200, 200, 255]) * 1000
+        self.assertFalse(di._is_black_frame(pixels))
+
+    def test_frame_fingerprint_depends_on_pixels_and_region(self):
+        region = {"x": 0, "y": 0, "width": 10, "height": 10}
+        a = di._frame_fingerprint(b"x" * 400, region)
+        self.assertEqual(a, di._frame_fingerprint(b"x" * 400, region))
+        self.assertNotEqual(a, di._frame_fingerprint(b"y" * 400, region))
+        self.assertNotEqual(a, di._frame_fingerprint(
+            b"x" * 400, {**region, "x": 5}))
+
+    def test_adaptive_quality_lands_in_budget_few_attempts(self):
+        calls = []
+
+        def encode(quality):
+            calls.append(quality)
+            return b"x" * int(2000 * quality)
+
+        data, quality = di._choose_jpeg(encode, 80250, 80)
+        self.assertLessEqual(len(data), 80250)
+        self.assertLessEqual(len(calls), 4)
+        # Far under budget: one extra attempt raises quality for text.
+        data, quality = di._choose_jpeg(lambda q: b"x" * 1000, 80250, 80)
+        self.assertEqual(quality, 88)
+        # Never fits: caller shrinks width instead.
+        self.assertIsNone(di._choose_jpeg(
+            lambda q: b"x" * 200000, 80250, 80))
+
+    def test_initial_quality_by_size_and_memory(self):
+        self.assertEqual(di._initial_quality(400_000, None), 88)
+        self.assertEqual(di._initial_quality(1_000_000, None), 84)
+        self.assertEqual(di._initial_quality(2_000_000, None), 80)
+        self.assertEqual(di._initial_quality(2_000_000, 62), 62)
+
+    def test_capture_ladder_order(self):
+        self.assertEqual(di._capture_ladder(None),
+                         ("bitblt_captureblt", "bitblt"))
+        self.assertEqual(di._capture_ladder(123),
+                         ("bitblt_captureblt", "bitblt", "printwindow"))
+
+    def _fake_capture(self, pixels_by_method):
+        """Run _capture with faked grab/read/encode; return (shot, calls)."""
+        calls = []
+        region = {"x": 0, "y": 0, "width": 100, "height": 50}
+
+        def grab(win, reg, method, hwnd):
+            calls.append(method)
+            return object(), object(), object(), object()
+
+        def read(gdi32, mem_dc, bitmap, width, height):
+            return pixels_by_method[calls[-1]]
+
+        def encode(gdiplus, ole32, kernel32, bitmap, max_width):
+            return b"\xff\xd8jpeg", 100, 50, 80
+
+        saved = (di._grab_bitmap, di._read_pixels,
+                 di._encode_jpeg_budgeted, di._release_bitmap,
+                 di._last_frame)
+        di._grab_bitmap, di._read_pixels = grab, read
+        di._encode_jpeg_budgeted = encode
+        di._release_bitmap = lambda *args: None
+        di._last_frame = None
+        try:
+            shot = di._capture((None,) * 5, region, 1600)
+            return shot, calls, region
+        finally:
+            (di._grab_bitmap, di._read_pixels, di._encode_jpeg_budgeted,
+             di._release_bitmap, di._last_frame) = saved
+
+    def test_unchanged_frame_skips_encode_and_data(self):
+        pixels = bytes([30, 60, 90, 255]) * 5000
+        region = {"x": 0, "y": 0, "width": 100, "height": 50}
+        calls = []
+        encodes = []
+
+        def grab(win, reg, method, hwnd):
+            calls.append(method)
+            return object(), object(), object(), object()
+
+        def encode(gdiplus, ole32, kernel32, bitmap, max_width):
+            encodes.append(1)
+            return b"\xff\xd8jpeg", 100, 50, 80
+
+        saved = (di._grab_bitmap, di._read_pixels,
+                 di._encode_jpeg_budgeted, di._release_bitmap,
+                 di._last_frame)
+        di._grab_bitmap = grab
+        di._read_pixels = lambda *args: pixels
+        di._encode_jpeg_budgeted = encode
+        di._release_bitmap = lambda *args: None
+        di._last_frame = None
+        try:
+            first = di._capture((None,) * 5, region, 1600)
+            second = di._capture((None,) * 5, region, 1600,
+                                 unchanged_since=first["frame_id"])
+        finally:
+            (di._grab_bitmap, di._read_pixels, di._encode_jpeg_budgeted,
+             di._release_bitmap, di._last_frame) = saved
+        self.assertFalse(first["unchanged"])
+        self.assertEqual(first["scale"], 1.0)
+        self.assertTrue(second["unchanged"])
+        self.assertIsNone(second["data"])
+        self.assertEqual(second["bytes"], 0)
+        self.assertEqual(second["frame_id"], first["frame_id"])
+        self.assertEqual(second["scale"], first["scale"])
+        self.assertEqual(len(encodes), 1)  # second shot never encoded
+
+    def test_black_ladder_falls_through_and_errors_clearly(self):
+        bright = bytes([30, 60, 90, 255]) * 5000
+        shot, calls, _ = self._fake_capture(
+            {"bitblt_captureblt": b"\x00" * 20000, "bitblt": bright})
+        self.assertEqual(calls, ["bitblt_captureblt", "bitblt"])
+        self.assertEqual(shot["method"], "bitblt")
+        with self.assertRaises(di.DesktopInputError) as ctx:
+            self._fake_capture({"bitblt_captureblt": b"\x00" * 20000,
+                                "bitblt": b"\x00" * 20000})
+        self.assertEqual(ctx.exception.code, "SCREENSHOT_BLACK")
+        self.assertIn("black", str(ctx.exception))
+
+    def test_unchanged_since_validation(self):
+        self.assertIsNone(di._validate_unchanged_since(None))
+        self.assertEqual(di._validate_unchanged_since("a" * 32), "a" * 32)
+        with self.assertRaises(di.DesktopInputError):
+            di._validate_unchanged_since("not-a-frame")

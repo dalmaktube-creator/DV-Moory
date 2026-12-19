@@ -62,7 +62,7 @@ cleanup() { [[ -n ${STAGE:-} && $STAGE == /opt/.moory-lab-stage.* && -d $STAGE ]
 trap cleanup EXIT
 mkdir -p "$STAGE/app/moory"
 chmod 755 "$STAGE/app" "$STAGE/app/moory"
-for file in __init__.py lab_protocol.py lab_queue.py lab_gateway.py lab_mcp.py; do
+for file in __init__.py lab_protocol.py lab_queue.py lab_gateway.py lab_live.py lab_mcp.py; do
   install -m 644 "$SOURCE/src/moory/$file" "$STAGE/app/moory/$file"
 done
 python3 -m venv "$STAGE/venv"

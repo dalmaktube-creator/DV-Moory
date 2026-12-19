@@ -23,7 +23,11 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(ProtocolError): self.q.complete(self.jobid, 'wrong', {}, now=102)
         self.q.complete(self.jobid, lease['lease_id'], {'ready': True}, now=102)
         self.assertEqual(self.q.get(self.jobid, now=103), {'state': 'done', 'result': {'ready': True}})
-        with self.assertRaises(ProtocolError): self.q.complete(self.jobid, lease['lease_id'], {}, now=102)
+        # Duplicate delivery with the original lease is a harmless
+        # no-op (live result + HTTP fallback); a wrong lease is not.
+        self.q.complete(self.jobid, lease['lease_id'], {}, now=102)
+        self.assertEqual(self.q.get(self.jobid, now=103), {'state': 'done', 'result': {'ready': True}})
+        with self.assertRaises(ProtocolError): self.q.complete(self.jobid, 'f' * 32, {}, now=102)
 
     def test_expired_lease_is_reassigned(self):
         self.q.submit(self.body, now=100)
