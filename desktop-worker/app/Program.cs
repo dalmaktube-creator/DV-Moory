@@ -256,9 +256,9 @@ internal sealed class WorkerForm:Form {
     static Label Rtl(string text,Font? font=null,Color? color=null,ContentAlignment align=ContentAlignment.MiddleRight)
         =>new(){Text=text,Font=font??Theme.Body,ForeColor=color??Theme.Text,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=align,RightToLeft=RightToLeft.Yes};
     Control BuildHeader(){
-        var head=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,Margin=new Padding(2,0,2,0)};
+        var head=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(2,0,2,0)};head.RowStyles.Add(new(SizeType.Percent,100));
         head.ColumnStyles.Add(new(SizeType.Percent,100));head.ColumnStyles.Add(new(SizeType.AutoSize));
-        var left=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};
+        var left=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};left.RowStyles.Add(new(SizeType.Percent,100));
         left.ColumnStyles.Add(new(SizeType.Absolute,62));left.ColumnStyles.Add(new(SizeType.Percent,100));
         var logo=new RoundedPanel{Fill=Theme.GreenDark,Stroke=Theme.Green,Radius=14,Width=54,Height=54,Margin=new Padding(0,8,8,8),Dock=DockStyle.Fill};
         logo.Controls.Add(new Label{Text="M",Font=new Font("Segoe UI",23f,FontStyle.Bold|FontStyle.Italic),ForeColor=Color.White,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
@@ -282,7 +282,7 @@ internal sealed class WorkerForm:Form {
     }
     Control BuildTraffic(){
         var panel=Theme.Panel(8);panel.Dock=DockStyle.Fill;
-        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5};
+        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5,RowCount=1};row.RowStyles.Add(new(SizeType.Percent,100));
         row.ColumnStyles.Add(new(SizeType.Percent,30));row.ColumnStyles.Add(new(SizeType.Percent,17));
         row.ColumnStyles.Add(new(SizeType.Percent,20));row.ColumnStyles.Add(new(SizeType.Percent,17));row.ColumnStyles.Add(new(SizeType.Percent,16));
         var upd=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.LeftToRight,WrapContents=false};
@@ -307,7 +307,7 @@ internal sealed class WorkerForm:Form {
         return shell;
     }
     Control ToggleRow(ToggleSwitch toggle,string title,string subtitle){
-        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,Margin=new Padding(8,4,8,4)};
+        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(8,4,8,4)};row.RowStyles.Add(new(SizeType.Percent,100));
         row.ColumnStyles.Add(new(SizeType.Percent,100));row.ColumnStyles.Add(new(SizeType.Absolute,64));
         var texts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         texts.RowStyles.Add(new(SizeType.Percent,55));texts.RowStyles.Add(new(SizeType.Percent,45));
@@ -318,7 +318,7 @@ internal sealed class WorkerForm:Form {
         return row;
     }
     Control BuildMiddle(){
-        var middle=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};
+        var middle=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};middle.RowStyles.Add(new(SizeType.Percent,100));
         middle.ColumnStyles.Add(new(SizeType.Percent,29));middle.ColumnStyles.Add(new(SizeType.Percent,71));
         // Actions (left column, as in the design).
         var actions=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Margin=new Padding(0,4,6,4)};
@@ -353,7 +353,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         choose.Width=110;choose.Height=36;choose.Anchor=AnchorStyles.Left;choose.Margin=new Padding(4,2,4,2);
         form.Controls.Add(choose,1,4);
         var strip=new RoundedPanel{Fill=Theme.Raised,Stroke=Theme.Border,Radius=11,Dock=DockStyle.Fill,Margin=new Padding(2,4,2,2)};
-        var stripRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};
+        var stripRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};stripRow.RowStyles.Add(new(SizeType.Percent,100));
         stripRow.ColumnStyles.Add(new(SizeType.Percent,50));stripRow.ColumnStyles.Add(new(SizeType.Percent,50));
         stripRow.Controls.Add(ToggleRow(remember,"یادآوری امن کلید در حساب ویندوز","ذخیرهٔ امن با رمزنگاری ویندوز"),0,0);
         stripRow.Controls.Add(ToggleRow(allowTests,"اجازهٔ اجرای تست پروژه (اختیاری)","اجرای تست در محیط ایزوله"),1,0);
@@ -366,7 +366,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         var panel=Theme.Panel(10);panel.Dock=DockStyle.Fill;
         var grid=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3};
         grid.RowStyles.Add(new(SizeType.Absolute,46));grid.RowStyles.Add(new(SizeType.Absolute,34));grid.RowStyles.Add(new(SizeType.Percent,100));
-        var bar=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};
+        var bar=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};bar.RowStyles.Add(new(SizeType.Percent,100));
         bar.ColumnStyles.Add(new(SizeType.Percent,100));bar.ColumnStyles.Add(new(SizeType.AutoSize));
         var tools=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0,4,0,0)};
         GradientButton Tool(string glyph,string tip){var b=new GradientButton{Text=glyph,From=Theme.Raised,To=Theme.Raised,BackColor=Theme.Surface,Font=Theme.Bold,Width=42,Height=36,Margin=new Padding(3,0,3,0)};new ToolTip().SetToolTip(b,tip);return b;}
@@ -400,7 +400,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     }
     TableLayoutPanel? logHead;
     Control BuildLogHead(){
-        logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,BackColor=Color.Transparent,Margin=new Padding(0)};
+        logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,BackColor=Color.Transparent,Margin=new Padding(0)};logHead.RowStyles.Add(new(SizeType.Percent,100));
         logHead.ColumnStyles.Add(new(SizeType.Absolute,180));logHead.ColumnStyles.Add(new(SizeType.Absolute,160));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
         logHead.Controls.Add(new Label{Text="زمان",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);
         logHead.Controls.Add(new Label{Text="وضعیت",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter,RightToLeft=RightToLeft.Yes},1,0);
