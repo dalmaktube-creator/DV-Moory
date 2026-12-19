@@ -78,7 +78,7 @@ class MCPFunctionalTests(unittest.IsolatedAsyncioTestCase):
                         async with ClientSession(read,write) as session:
                             await session.initialize()
                             tools=await session.list_tools()
-                            self.assertEqual({t.name for t in tools.tools},{'lab_submit','lab_result','lab_execute_signed'})
+                            self.assertEqual({t.name for t in tools.tools},{'lab_submit','lab_result','lab_execute_signed','lab_desktop_signed'})
                             bad=await session.call_tool('lab_execute_signed', {'payload':'{}','signature':'bad'})
                             bad_obj=bad.structured_content or __import__('json').loads(bad.content[0].text)
                             self.assertFalse(bad_obj['ok'])
@@ -90,5 +90,40 @@ class MCPFunctionalTests(unittest.IsolatedAsyncioTestCase):
                             res=await session.call_tool('lab_result', {'job_id':obj['job_id']})
                             out=res.structured_content or __import__('json').loads(res.content[0].text)
                             self.assertEqual(out['result']['data']['logical_cpu_count'],8)
+                            # The consumed result is deleted: a second read misses.
+                            res=await session.call_tool('lab_result', {'job_id':obj['job_id']})
+                            out=res.structured_content or __import__('json').loads(res.content[0].text)
+                            self.assertFalse(out['ok'])
+                            # Emergency desktop control: bad signature queues nothing.
+                            bad=await session.call_tool('lab_desktop_signed', {'payload':'{}','signature':'bad'})
+                            bad_obj=bad.structured_content or __import__('json').loads(bad.content[0].text)
+                            self.assertFalse(bad_obj['ok'])
+                            self.assertIsNone(LabQueue(db).claim('control'))
+                            # A pending target, then a signed control job for it.
+                            target=await session.call_tool('lab_submit', {'action':'run_tests'})
+                            target_obj=target.structured_content or __import__('json').loads(target.content[0].text)
+                            self.assertTrue(target_obj['ok'])
+                            control=await session.call_tool('lab_desktop_signed',
+                                {'payload':'{"op":"cancel"}','signature':'a'*768,
+                                 'title':'توقف اضطراری کار در حال اجرا'})
+                            control_obj=control.structured_content or __import__('json').loads(control.content[0].text)
+                            self.assertTrue(control_obj['ok'])
+                            self.assertEqual(LabQueue(db).get(control_obj['job_id'])['state'],'pending')
+                            # Control work is only on the control lane.
+                            control_claim=LabQueue(db).claim('control')
+                            self.assertEqual(control_claim['job']['id'],control_obj['job_id'])
+                            self.assertEqual(control_claim['job']['action'],'desktop_signed')
+                            self.assertEqual(control_claim['job']['payload'],'{"op":"cancel"}')
+                            self.assertEqual(control_claim['job']['title'],'توقف اضطراری کار در حال اجرا')
+                            LabQueue(db).complete(control_obj['job_id'],control_claim['lease_id'],
+                                {'ok':True,'data':{'cancel_target':target_obj['job_id']}})
+                            res=await session.call_tool('lab_result', {'job_id':target_obj['job_id']})
+                            out=res.structured_content or __import__('json').loads(res.content[0].text)
+                            self.assertTrue(out['ok']);self.assertEqual(out['state'],'cancelled')
+                            self.assertEqual(out['result']['error'],'cancelled')
+                            # Cancelled result is deleted after being read.
+                            res=await session.call_tool('lab_result', {'job_id':target_obj['job_id']})
+                            out=res.structured_content or __import__('json').loads(res.content[0].text)
+                            self.assertFalse(out['ok'])
             finally:
                 server.should_exit=True;thread.join(timeout=5);sock.close()

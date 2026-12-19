@@ -36,6 +36,25 @@ class LaptopLabProtocolTests(unittest.TestCase):
         invalid=dict(job);invalid['extra']=1
         with self.assertRaises(ProtocolError):decode_job(json.dumps(invalid).encode())
 
+    def test_desktop_signed_transport_is_strictly_shaped(self):
+        job={'id':'b'*32,'action':'desktop_signed','payload':'{}','signature':'a'*768,
+             'title':'توقف اضطراری کار در حال اجرا'}
+        self.assertEqual(decode_job(json.dumps(job,ensure_ascii=False).encode()),job)
+        # Title stays optional at the protocol layer (the MCP tool always
+        # supplies one), exactly as for exec_signed.
+        untitled={k:v for k,v in job.items() if k!='title'}
+        self.assertEqual(decode_job(json.dumps(untitled).encode()),untitled)
+        for key,value in [('signature','xyz'),('signature','0'*766),
+                          ('payload','x'*100001),('payload',123),
+                          ('title','کوتاه'),('extra',1)]:
+            invalid=dict(job);invalid[key]=value
+            with self.subTest(key=key), self.assertRaises(ProtocolError):
+                decode_job(json.dumps(invalid,ensure_ascii=False).encode())
+        for missing in ('payload','signature'):
+            invalid=dict(job);del invalid[missing]
+            with self.subTest(missing=missing), self.assertRaises(ProtocolError):
+                decode_job(json.dumps(invalid,ensure_ascii=False).encode())
+
     def test_signature_binds_request_and_prevents_replay(self):
         guard = ReplayGuard()
         sig = sign_request(KEY, 'POST', '/lab/v1/result', 1000, NONCE, BODY)

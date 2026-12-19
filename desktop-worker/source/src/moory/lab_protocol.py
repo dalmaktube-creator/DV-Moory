@@ -58,7 +58,11 @@ def decode_job(raw: bytes) -> dict[str, Any]:
     fields = {"device_info": {"id", "action"}, "run_tests": {"id", "action"}, "list_files": {"id", "action", "path"},
               "read_text": {"id", "action", "path"},
               "write_text": {"id", "action", "path", "text", "expected_sha256"},
-              "exec_signed": {"id", "action", "payload", "signature"}}
+              "exec_signed": {"id", "action", "payload", "signature"},
+              # Emergency desktop control: same signed transport shape as
+              # exec_signed (payload/signature, optional display title);
+              # the queue routes it to the separate control lane.
+              "desktop_signed": {"id", "action", "payload", "signature"}}
     if action not in fields or set(job) not in (fields[action], fields[action] | {'title'}):
         raise ProtocolError("unsupported action or fields")
     if 'title' in job:
@@ -71,7 +75,7 @@ def decode_job(raw: bytes) -> dict[str, Any]:
         expected = job["expected_sha256"]
         if not isinstance(expected, str) or not (expected == "new" or _HEX_MAC.fullmatch(expected)):
             raise ProtocolError("invalid expected hash")
-    if action == "exec_signed":
+    if action in ("exec_signed", "desktop_signed"):
         if not isinstance(job["payload"], str) or len(job["payload"].encode("utf-8")) > 100000:
             raise ProtocolError("invalid execution payload")
         if not isinstance(job["signature"], str) or not re.fullmatch(r"[a-f0-9]{768}", job["signature"]):

@@ -60,6 +60,30 @@ def create_app(db_path: Path, token: str, public_domain: str = "localhost"):
             return {'ok':False,'error':'Invalid request or queue unavailable'}
 
     @mcp.tool()
+    def lab_desktop_signed(payload: str, signature: str, title: str='') -> dict:
+        """Submit a controller-signed emergency desktop control request.
+
+        This is the emergency lane: the job is queued separately from normal
+        work, can be claimed while a normal job is running, has a 60 second
+        lease, and at most 20 such jobs may wait pending. The worker verifies
+        its controller key, recipient, expiry and replay state exactly as for
+        lab_execute_signed; the relay cannot create valid signatures. When
+        the worker returns a successful result carrying data.cancel_target,
+        the relay cancels that target job (pending or leased) and its
+        lab_result reports state 'cancelled'. Always pass title: a short
+        Persian sentence (5-10 words) saying exactly what this control does;
+        the owner reads it in the worker log. Never include credentials in
+        the payload or expected output.
+        """
+        try:
+            job={'id':secrets.token_hex(16),'action':'desktop_signed','payload':payload,'signature':signature,'title':clean_job_title(title) if title else 'اجرای فرمان کنترلی اضطراری روی دسکتاپ'}
+            queue.submit(json.dumps(job,ensure_ascii=False,separators=(',',':')).encode())
+            audit('submit_desktop_signed',job['id'],'accepted')
+            return {'ok':True,'job_id':job['id'],'state':'pending'}
+        except (ProtocolError,ValueError):
+            return {'ok':False,'error':'Invalid request or queue unavailable'}
+
+    @mcp.tool()
     def lab_result(job_id: str) -> dict:
         """Read the status and, when available, the result of a lab job."""
         if not re.fullmatch(r'[a-f0-9]{32}', job_id): return {'ok':False,'error':'Invalid job id'}

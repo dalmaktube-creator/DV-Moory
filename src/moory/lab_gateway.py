@@ -70,6 +70,13 @@ class Gateway(ThreadingHTTPServer):
         try: super().process_request_thread(request,client_address)
         finally: self._slots.release()
 
+def _unique_pairs(pairs):
+    obj={}
+    for key,value in pairs:
+        if key in obj: raise ValueError('duplicate JSON field')
+        obj[key]=value
+    return obj
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *args): pass
@@ -100,11 +107,19 @@ class Handler(BaseHTTPRequestHandler):
         except (ProtocolError, OSError, sqlite3.Error, ValueError):
             return self._send(401, {'error':'invalid request'})
         try:
-            payload = json.loads(body.decode('utf-8'))
+            payload = json.loads(body.decode('utf-8'), object_pairs_hook=_unique_pairs)
             if not isinstance(payload, dict): raise ValueError()
             if self.path == '/lab/v1/poll':
-                if payload: raise ValueError()
-                return self._send(200, {'claim': self.server.queue.claim()})
+                # {} is the historical poll and claims the normal lane only;
+                # {"lane":"control"} claims emergency desktop_signed jobs,
+                # {"lane":"normal"} is the explicit spelling of {}.
+                if payload == {}:
+                    lane = 'normal'
+                elif set(payload) == {'lane'} and payload['lane'] in ('normal', 'control'):
+                    lane = payload['lane']
+                else:
+                    raise ValueError()
+                return self._send(200, {'claim': self.server.queue.claim(lane)})
             if set(payload) != {'id','lease_id','result'}: raise ValueError()
             if not isinstance(payload['id'], str) or not isinstance(payload['lease_id'], str): raise ValueError()
             self.server.queue.complete(payload['id'], payload['lease_id'], payload['result'])
