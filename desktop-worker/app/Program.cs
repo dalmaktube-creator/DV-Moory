@@ -36,7 +36,7 @@ internal static class Theme {
         Blue=Color.FromArgb(59,130,246), BlueDark=Color.FromArgb(29,92,216), Gold=Color.FromArgb(245,158,11), GoldDark=Color.FromArgb(202,116,4),
         Red=Color.FromArgb(248,113,113);
     public static readonly Font Body=new("Segoe UI",10.5f), Small=new("Segoe UI",9.5f), Title=new("Segoe UI",20f,FontStyle.Bold),
-        Bold=new("Segoe UI",10.5f,FontStyle.Bold), Big=new("Segoe UI",12f,FontStyle.Bold), LogFont=new("Segoe UI",12f);
+        Bold=new("Segoe UI",10.5f,FontStyle.Bold), Big=new("Segoe UI",11.5f,FontStyle.Bold), LogFont=new("Segoe UI",12f);
     public static GradientButton Button(string text, Color color) => new() {Text=text, From=color, To=color, AutoSize=true, Padding=new Padding(18,8,18,8), Font=Bold, Margin=new Padding(6)};
     public static Label Label(string text, Font? font=null, Color? color=null) => new() {Text=text, AutoSize=true, Font=font??Body, ForeColor=color??Text, BackColor=Color.Transparent, Margin=new Padding(4)};
     public static TextBox Field(bool secret=false) => new() {BorderStyle=BorderStyle.None, BackColor=FieldBg, ForeColor=Text, Font=new Font("Segoe UI",11f), UseSystemPasswordChar=secret};
@@ -261,12 +261,12 @@ internal sealed class WorkerForm:Form {
         var left=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};left.RowStyles.Add(new(SizeType.Percent,100));
         left.ColumnStyles.Add(new(SizeType.Absolute,62));left.ColumnStyles.Add(new(SizeType.Percent,100));
         var logo=new RoundedPanel{Fill=Theme.GreenDark,Stroke=Theme.Green,Radius=14,Width=54,Height=54,Margin=new Padding(0,8,8,8),Dock=DockStyle.Fill};
-        logo.Controls.Add(new Label{Text="M",Font=new Font("Segoe UI",23f,FontStyle.Bold|FontStyle.Italic),ForeColor=Color.White,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
+        logo.Controls.Add(new Label{Text="M",Font=new Font("Segoe UI",23f,FontStyle.Bold|FontStyle.Italic),ForeColor=Color.White,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
         left.Controls.Add(logo,0,0);
         var titles=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         titles.RowStyles.Add(new(SizeType.Percent,58));titles.RowStyles.Add(new(SizeType.Percent,42));
-        titles.Controls.Add(new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);
-        titles.Controls.Add(new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,RightToLeft=RightToLeft.Yes},0,1);
+        titles.Controls.Add(new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft},0,0);
+        titles.Controls.Add(new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.TopLeft},0,1);
         left.Controls.Add(titles,1,0);head.Controls.Add(left,0,0);
         // Connection status: right side, above today's traffic (owner correction).
         var pills=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Anchor=AnchorStyles.Right|AnchorStyles.Top,Margin=new Padding(0,14,0,0)};
@@ -283,8 +283,8 @@ internal sealed class WorkerForm:Form {
     Control BuildTraffic(){
         var panel=Theme.Panel(8);panel.Dock=DockStyle.Fill;
         var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5,RowCount=1};row.RowStyles.Add(new(SizeType.Percent,100));
-        row.ColumnStyles.Add(new(SizeType.Percent,30));row.ColumnStyles.Add(new(SizeType.Percent,17));
-        row.ColumnStyles.Add(new(SizeType.Percent,20));row.ColumnStyles.Add(new(SizeType.Percent,17));row.ColumnStyles.Add(new(SizeType.Percent,16));
+        row.ColumnStyles.Add(new(SizeType.Percent,25));row.ColumnStyles.Add(new(SizeType.Percent,20));
+        row.ColumnStyles.Add(new(SizeType.Percent,23));row.ColumnStyles.Add(new(SizeType.Percent,15));row.ColumnStyles.Add(new(SizeType.Percent,17));
         var upd=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.LeftToRight,WrapContents=false};
         var refresh=new GradientButton{Text="↻",From=Theme.Raised,To=Theme.Raised,BackColor=Theme.Surface,Font=Theme.Bold,Width=36,Height=34,Margin=new Padding(2,8,6,0)};
         refresh.Click+=async (_,_)=>{if(agent!=null)await SampleAdapter();else await LoadHistory();};
