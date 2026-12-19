@@ -15,7 +15,7 @@ internal static class Program {
     [STAThread] static void Main(string[] args) {
         ApplicationConfiguration.Initialize();
         if(args.Length==1&&args[0]=="--ci-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){Environment.ExitCode=SelfTest.Run();return;}
-        if(args.Length==1&&args[0]=="--ci-indicator-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){try{using var w=new WorkerForm();w.CiValidateIndicator();Environment.ExitCode=0;}catch{Environment.ExitCode=1;}return;}
+        if(args.Length==1&&args[0]=="--ci-indicator-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){try{using var w=new WorkerForm();w.CiValidateIndicator();Environment.ExitCode=0;}catch(Exception e){Console.Error.WriteLine(e);Environment.ExitCode=1;}return;}
         if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");var connected=new WorkerForm();connected.CiPreviewConnected();SelfTest.Capture(connected,"worker-connected.png");System.Threading.Thread.Sleep(6000);return;}
         if(args.Length==2&&args[0]=="--update"){Environment.ExitCode=Setup.Update(args[1]);return;}
         string exe = Environment.ProcessPath ?? "";
@@ -150,7 +150,7 @@ internal static class SelfTest {
             using var p=Process.Start(info)??throw new InvalidOperationException();string output=p.StandardOutput.ReadToEnd();string err=p.StandardError.ReadToEnd();if(!p.WaitForExit(30000)||p.ExitCode!=0||!output.Contains("RUNTIME_OK"))throw new InvalidOperationException("Bundled Python failed: "+err);
             var guiInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};guiInfo.Environment.Remove("MOORY_CI_SELFTEST");if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1")guiInfo.ArgumentList.Add("--ci-capture");using var gui=Process.Start(guiInfo)??throw new InvalidOperationException();
             if(gui.WaitForExit(4000))throw new InvalidOperationException("Worker window exited during startup");gui.Kill(true);gui.WaitForExit(10000);return 0;
-        }catch{return 1;}
+        }catch(Exception e){Console.Error.WriteLine(e);return 1;}
         finally{try{if(shortcut)File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),"Moory Desktop Worker.lnk"));}catch{}try{if(Directory.Exists(root))Directory.Delete(root,true);}catch{}}
     }
 }
@@ -174,7 +174,7 @@ internal static class Setup {
                 try{Directory.Move(stage,dest);}catch{if(Directory.Exists(backup)&&!Directory.Exists(dest))Directory.Move(backup,dest);throw;}
             }catch{if(Directory.Exists(stage))Directory.Delete(stage,true);throw;}
             return 0;
-        }catch{return 1;}
+        }catch(Exception e){Console.Error.WriteLine(e);return 1;}
     }
     public static bool Install(string dest){
         var parent=Directory.GetParent(dest)?.FullName??throw new InvalidOperationException();Directory.CreateDirectory(parent);
