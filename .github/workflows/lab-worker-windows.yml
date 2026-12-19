@@ -11,7 +11,7 @@ on:
         required: true
         type: string
 permissions:
-  contents: read
+  contents: write
 jobs:
   windows-smoke:
     runs-on: windows-latest
@@ -69,3 +69,14 @@ jobs:
           path: desktop-worker/publish/MooryLabWorkerSetup.exe
           retention-days: 1
           if-no-files-found: error
+
+      - name: Publish installer for VM self-download (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "worker-$($env:GITHUB_SHA.Substring(0,7))"
+          $hash = (Get-FileHash desktop-worker/publish/MooryLabWorkerSetup.exe -Algorithm SHA256).Hash.ToLower()
+          "SHA256: $hash" | Set-Content installer-sha256.txt
+          gh release create $tag desktop-worker/publish/MooryLabWorkerSetup.exe installer-sha256.txt --title "Moory Desktop Worker $tag" --notes "Worker installer for VM self-download. SHA256: $hash" --target $env:GITHUB_SHA
