@@ -126,7 +126,7 @@ internal sealed class WorkerForm:Form {
     Process? agent; bool closing, allowSignedExec, contactFresh, mcpFresh; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(){
         Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
-        Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
+        foreach(var f in new[]{origin,key,workspace}){f.RightToLeft=RightToLeft.No;f.TextAlign=HorizontalAlignment.Left;}adapter.RightToLeft=RightToLeft.No;log.RightToLeft=RightToLeft.Yes;Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(14),BackColor=Theme.Bg};
         layout.RowStyles.Add(new(SizeType.Absolute,54));layout.RowStyles.Add(new(SizeType.Absolute,176));layout.RowStyles.Add(new(SizeType.Absolute,48));layout.RowStyles.Add(new(SizeType.Percent,100));Controls.Add(layout);
         var head=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};head.ColumnStyles.Add(new(SizeType.Percent,55));head.ColumnStyles.Add(new(SizeType.Percent,45));
@@ -141,11 +141,11 @@ internal sealed class WorkerForm:Form {
         AddField(form,"آدرس موری",origin,0);var keyLabel=Theme.Label("کلید Worker",Theme.Small,Theme.Dim);keyLabel.Anchor=AnchorStyles.Right;form.Controls.Add(keyLabel,2,0);origin.Dock=DockStyle.Fill;key.Dock=DockStyle.Fill;form.Controls.Add(key,3,0);
         AddField(form,"پوشهٔ کار",workspace,1);choose.Dock=DockStyle.Fill;choose.Padding=new Padding(0);choose.Margin=new Padding(3);form.Controls.Add(choose,3,1);
         var adapterLabel=Theme.Label("آداپتور شبکه",Theme.Small,Theme.Dim);adapterLabel.Anchor=AnchorStyles.Right;form.Controls.Add(adapterLabel,0,2);form.Controls.Add(adapter,1,2);
-        var options=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};options.Controls.Add(remember);options.Controls.Add(allowTests);form.Controls.Add(options,2,2);form.SetColumnSpan(options,2);
+        var options=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.RightToLeft};options.Controls.Add(remember);options.Controls.Add(allowTests);form.Controls.Add(options,2,2);form.SetColumnSpan(options,2);
         box.Controls.Add(form);layout.Controls.Add(box,0,1);
         var actionBar=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};actionBar.ColumnStyles.Add(new(SizeType.Percent,62));actionBar.ColumnStyles.Add(new(SizeType.Percent,38));
         currentJob.Dock=DockStyle.Fill;currentJob.TextAlign=ContentAlignment.MiddleRight;actionBar.Controls.Add(currentJob,0,0);
-        var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.LeftToRight};actions.Controls.Add(start);actions.Controls.Add(stop);actions.Controls.Add(security);actions.Controls.Add(state);actionBar.Controls.Add(actions,1,0);layout.Controls.Add(actionBar,0,2);
+        var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,FlowDirection=FlowDirection.RightToLeft};actions.Controls.Add(start);actions.Controls.Add(stop);actions.Controls.Add(security);actions.Controls.Add(state);actionBar.Controls.Add(actions,1,0);layout.Controls.Add(actionBar,0,2);
         var tabs=new TabControl{Dock=DockStyle.Fill,Font=Theme.Body};var logTab=new TabPage("فعالیت و کارها") {BackColor=Theme.Surface};var histTab=new TabPage("ترافیک") {BackColor=Theme.Surface};
         log.Columns.Add("زمان",120);log.Columns.Add("وضعیت",110);log.Columns.Add("چه کاری انجام می‌شود؟",760);history.Columns.Add("روز",220);history.Columns.Add("ارسال",200);history.Columns.Add("دریافت",200);logTab.Controls.Add(log);histTab.Controls.Add(history);tabs.TabPages.Add(logTab);tabs.TabPages.Add(histTab);layout.Controls.Add(tabs,0,3);
         stop.Enabled=false;

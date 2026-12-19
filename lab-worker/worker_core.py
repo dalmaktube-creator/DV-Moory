@@ -175,7 +175,7 @@ def execute(root: Path, job: dict, *, allow_tests: bool = False) -> dict:
         'read_text': {'id', 'action', 'path'},
         'write_text': {'id', 'action', 'path', 'text', 'expected_sha256'},
     }
-    if not isinstance(action, str) or action not in expected or set(job) != expected[action]:
+    if not isinstance(action, str) or action not in expected or set(job) not in (expected[action], expected[action] | {'title'}):
         raise WorkerError('unsupported action or fields')
     if action == 'device_info': return device_info()
     if action == 'run_tests':
