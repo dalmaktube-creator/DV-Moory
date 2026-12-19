@@ -220,6 +220,10 @@ internal sealed class WorkerForm:Form {
     readonly Label currentJob=new(){Text="کاری در حال اجرا نیست",Font=new Font("Segoe UI",12.5f,FontStyle.Bold),ForeColor=Theme.Accent,BackColor=Color.Transparent,TextAlign=ContentAlignment.MiddleCenter,Dock=DockStyle.Fill,AutoEllipsis=true,RightToLeft=RightToLeft.Yes};
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
     readonly StatusPill vmPill=new("VM: متوقف"), mcpPill=new("MCP: متوقف");
+    readonly ToggleSwitch autoRestart=new(){Checked=true,Size=new Size(46,26),BackColor=Theme.Bg};
+    bool vmHealthy,mcpHealthy,manualStop,restarting,autoRestartGaveUp; long unhealthySince; int restartAttempts; string restartKey="";
+    internal static bool ShouldAutoRestart(bool enabled,bool started,bool healthy,long unhealthySince,long now,int attempts,bool manual,bool restarting,bool jobRunning)
+        =>enabled&&started&&!healthy&&!manual&&!restarting&&!jobRunning&&attempts<10&&unhealthySince>0&&now-unhealthySince>=20000;
     Label connectionCard=>vmPill.Caption; Label connectionDot=>vmPill.Dot;
     Label mcpCard=>mcpPill.Caption; Label mcpDot=>mcpPill.Dot;
     readonly string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MooryLabWorker");
@@ -256,7 +260,9 @@ internal sealed class WorkerForm:Form {
         adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};
         networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();logTimer.Tick+=(_,_)=>TickLogTimers();logTimer.Start();
         choose.Click+=(_,_)=>BrowseWorkspace();
-        start.Click+=async (_,_)=>await StartWorker();stop.Click+=async (_,_)=>await StopWorker();
+        start.Click+=async (_,_)=>{manualStop=false;autoRestartGaveUp=false;restartAttempts=0;unhealthySince=0;await StartWorker();};
+        stop.Click+=async (_,_)=>{manualStop=true;restartKey="";await StopWorker();};
+        autoRestart.CheckedChanged+=(_,_)=>{unhealthySince=0;autoRestartGaveUp=false;restartAttempts=0;try{SaveConfig();}catch{}};
         security.Click+=(_,_)=>{ShowSecurity();RefreshBanner();};
         FormClosing+=OnClosing;
     }
@@ -323,6 +329,10 @@ internal sealed class WorkerForm:Form {
         left.Controls.Add(titles,1,0);head.Controls.Add(left,0,0);
         // Connection status: right side, above today's traffic (owner correction).
         var pills=new FlowLayoutPanel{AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Anchor=AnchorStyles.Right|AnchorStyles.Top,Margin=new Padding(0,14,0,0)};
+        var autoLabel=new Label{Text="راه‌اندازی مجدد خودکار",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=true,RightToLeft=RightToLeft.Yes,Margin=new Padding(2,6,6,0)};
+        autoRestart.Margin=new Padding(0,4,10,0);
+        new ToolTip().SetToolTip(autoRestart,"اگر ارتباط ۲۰ ثانیه قطع بماند، خودش توقف و دوباره شروع می‌کند");
+        pills.Controls.Add(autoLabel);pills.Controls.Add(autoRestart);
         pills.Controls.Add(vmPill);pills.Controls.Add(mcpPill);pillsPanel=pills;head.Controls.Add(pills,1,0);
         return head;
     }
@@ -591,6 +601,15 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         var failRows=entries.Where(x=>x.Title=="کار ناموفق آزمایشی").ToList();
         if(failRows.Count!=1||failRows[0].Status!="خطا"||failRows[0].FinalSeconds!=3)throw new InvalidOperationException("failed job must stay one row with خطا");
         if(!remember.Checked||!allowTests.Checked||!allowSignedExec)throw new InvalidOperationException("permissions must default on");
+        if(!autoRestart.Checked)throw new InvalidOperationException("auto-restart must default on");
+        if(!ShouldAutoRestart(true,true,false,1000,21000,0,false,false,false))throw new InvalidOperationException("auto-restart after 20s unhealthy");
+        if(ShouldAutoRestart(true,true,false,1000,20999,0,false,false,false))throw new InvalidOperationException("no auto-restart before 20s");
+        if(ShouldAutoRestart(true,true,true,1000,99000,0,false,false,false))throw new InvalidOperationException("no auto-restart while healthy");
+        if(!ShouldAutoRestart(true,true,false,1000,99000,9,false,false,false))throw new InvalidOperationException("10th auto-restart attempt allowed");
+        if(ShouldAutoRestart(true,true,false,1000,99000,10,false,false,false))throw new InvalidOperationException("auto-restart stops after 10 attempts");
+        if(ShouldAutoRestart(true,true,false,1000,99000,0,true,false,false))throw new InvalidOperationException("manual stop blocks auto-restart");
+        if(ShouldAutoRestart(false,true,false,1000,99000,0,false,false,false))throw new InvalidOperationException("switch off blocks auto-restart");
+        if(ShouldAutoRestart(true,true,false,1000,99000,0,false,false,true))throw new InvalidOperationException("running job blocks auto-restart");
         var fitted=FitClientSize(new Rectangle(0,0,1366,720),1.25);
         if(fitted.Width>1093||fitted.Height>576)throw new InvalidOperationException("window must fit 1366x768 at 125% DPI");
         if(MinimumSize.Width>880||MinimumSize.Height>520)throw new InvalidOperationException("minimum size too large for VM screen");
@@ -604,10 +623,11 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         // While a job runs the worker does not poll, so no fresh contact is
         // expected; that is "working", not an unknown/disconnected state.
         if(jobRunning)SetStatus("در حال انجام کار",Theme.Accent);
-        else if(contactFresh && Environment.TickCount64-lastContactTick>20000){contactFresh=false;SetStatus("نامشخص",Theme.Gold);}
-        if(mcpFresh && Environment.TickCount64-lastMcpTick>30000){mcpFresh=false;SetMcpStatus("نامشخص",Theme.Gold);}
+        else if(contactFresh && Environment.TickCount64-lastContactTick>20000){contactFresh=false;vmHealthy=false;SetStatus("نامشخص",Theme.Gold);}
+        if(mcpFresh && Environment.TickCount64-lastMcpTick>30000){mcpFresh=false;mcpHealthy=false;SetMcpStatus("نامشخص",Theme.Gold);}
+        EvaluateAutoRestart();
     }
-    void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;SetStatus(jobRunning?"در حال انجام کار":"متصل",Theme.Accent);}
+    void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;vmHealthy=true;SetStatus(jobRunning?"در حال انجام کار":"متصل",Theme.Accent);}
     void SetMcpStatus(string text,Color color){mcpCard.Text="MCP: "+text;mcpPill.Tint(color);headPanel?.PerformLayout();pillsPanel?.PerformLayout();}
     sealed class AdapterChoice{public required NetworkInterface Interface; public override string ToString(){int index=0;try{index=Interface.GetIPProperties().GetIPv4Properties()?.Index??0;}catch{}return index>0?Interface.Name+"  ("+index+")":Interface.Name;}}
     string AdapterId=>(adapter.SelectedItem as AdapterChoice)?.Interface.Id??"";
@@ -643,11 +663,11 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     }
     string ConfigPath=>Path.Combine(data,"settings.json");
     string KeyPath=>Path.Combine(data,"worker-key.dpapi");
-    void LoadConfig(){try{if(File.Exists(ConfigPath)){using var j=JsonDocument.Parse(File.ReadAllText(ConfigPath));origin.Text=j.RootElement.GetProperty("origin").GetString()??"";workspace.Text=j.RootElement.GetProperty("workspace").GetString()??workspace.Text;if(j.RootElement.TryGetProperty("allowSignedExec",out var allow))allowSignedExec=allow.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("allowTests",out var tests))allowTests.Checked=tests.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("remember",out var rem))remember.Checked=rem.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("adapterId",out var aid)){string? target=aid.GetString();for(int i=0;i<adapter.Items.Count;i++)if((adapter.Items[i] as AdapterChoice)?.Interface.Id==target){adapter.SelectedIndex=i;break;}}}}catch{}
+    void LoadConfig(){try{if(File.Exists(ConfigPath)){using var j=JsonDocument.Parse(File.ReadAllText(ConfigPath));origin.Text=j.RootElement.GetProperty("origin").GetString()??"";workspace.Text=j.RootElement.GetProperty("workspace").GetString()??workspace.Text;if(j.RootElement.TryGetProperty("allowSignedExec",out var allow))allowSignedExec=allow.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("allowTests",out var tests))allowTests.Checked=tests.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("remember",out var rem))remember.Checked=rem.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("autoRestart",out var ar))autoRestart.Checked=ar.ValueKind==JsonValueKind.True;if(j.RootElement.TryGetProperty("adapterId",out var aid)){string? target=aid.GetString();for(int i=0;i<adapter.Items.Count;i++)if((adapter.Items[i] as AdapterChoice)?.Interface.Id==target){adapter.SelectedIndex=i;break;}}}}catch{}
         if(LoadSavedKey())remember.Checked=true;
     }
     bool LoadSavedKey(){try{if(!File.Exists(KeyPath))return false;byte[] protectedBytes=File.ReadAllBytes(KeyPath);byte[] clear=ProtectedData.Unprotect(protectedBytes,null,DataProtectionScope.CurrentUser);try{key.Text=Encoding.UTF8.GetString(clear);}finally{Array.Clear(clear);}return true;}catch{return false;}}
-    void SaveConfig(){Directory.CreateDirectory(data);string temp=ConfigPath+".tmp";File.WriteAllText(temp,JsonSerializer.Serialize(new{origin=origin.Text.Trim(),workspace=workspace.Text.Trim(),allowSignedExec,allowTests=allowTests.Checked,remember=remember.Checked,adapterId=AdapterId}));File.Move(temp,ConfigPath,true);
+    void SaveConfig(){Directory.CreateDirectory(data);string temp=ConfigPath+".tmp";File.WriteAllText(temp,JsonSerializer.Serialize(new{origin=origin.Text.Trim(),workspace=workspace.Text.Trim(),allowSignedExec,allowTests=allowTests.Checked,remember=remember.Checked,autoRestart=autoRestart.Checked,adapterId=AdapterId}));File.Move(temp,ConfigPath,true);
         if(remember.Checked&&key.Text.Trim().Length==64){byte[] clear=Encoding.UTF8.GetBytes(key.Text.Trim());try{byte[] encrypted=ProtectedData.Protect(clear,null,DataProtectionScope.CurrentUser);File.WriteAllBytes(KeyPath+".tmp",encrypted);File.Move(KeyPath+".tmp",KeyPath,true);}finally{Array.Clear(clear);}}
         else if(!remember.Checked&&File.Exists(KeyPath)) File.Delete(KeyPath);
     }
@@ -665,7 +685,8 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     async Task StartWorker(){
         if(agent!=null)return;
         if(!Uri.TryCreate(origin.Text.Trim(),UriKind.Absolute,out var u)||u.Scheme!="https"||!string.IsNullOrEmpty(u.UserInfo)||u.AbsolutePath!="/"||!string.IsNullOrEmpty(u.Query)||!string.IsNullOrEmpty(u.Fragment)) {MessageBox.Show("آدرس باید فقط یک مبدأ HTTPS باشد.");return;}
-        string hex=key.Text.Trim();if(hex.Length!=64||!hex.All(Uri.IsHexDigit)){MessageBox.Show("کلید Worker باید ۶۴ رقم هگزادسیمال باشد.");return;}
+        string hex=key.Text.Trim();if(hex.Length!=64||!hex.All(Uri.IsHexDigit))hex=restartKey;
+        if(hex.Length!=64||!hex.All(Uri.IsHexDigit)){MessageBox.Show("کلید Worker باید ۶۴ رقم هگزادسیمال باشد.");return;}
         string folder=workspace.Text.Trim();try{folder=Path.GetFullPath(folder);if(folder==Path.GetPathRoot(folder))throw new Exception();Directory.CreateDirectory(folder);}catch{MessageBox.Show("پوشهٔ کار معتبر نیست.");return;}
         string root=AppContext.BaseDirectory;string py=Path.Combine(root,"runtime","python.exe");string script=Path.Combine(root,"lab-worker","desktop_agent.py");
         if(!File.Exists(py)||!File.Exists(script)){MessageBox.Show("فایل‌های برنامه ناقص‌اند؛ نصب را بررسی کنید.");return;}
@@ -673,23 +694,58 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
             SaveConfig();
             var info=new ProcessStartInfo(py){UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true,WorkingDirectory=root,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
             info.ArgumentList.Add("-u");info.ArgumentList.Add(script);info.Environment.Remove("PYTHONPATH");info.Environment.Remove("PYTHONHOME");info.Environment["PYTHONNOUSERSITE"]="1";info.Environment["PYTHONUTF8"]="1";
-            contactFresh=false;mcpFresh=false;SetStatus("در حال اتصال",Theme.Gold);SetMcpStatus("در حال بررسی",Theme.Gold);
+            contactFresh=false;mcpFresh=false;vmHealthy=false;mcpHealthy=false;unhealthySince=Environment.TickCount64;
+            SetStatus("در حال اتصال",Theme.Gold);SetMcpStatus("در حال بررسی",Theme.Gold);
             var p=new Process{StartInfo=info,EnableRaisingEvents=true};if(!p.Start())throw new InvalidOperationException();agent=p;
             string setup=JsonSerializer.Serialize(new{origin=u.GetLeftPart(UriPartial.Authority),key=hex,workspace=folder,state=data,allow_tests=allowTests.Checked,recipient,allow_signed_exec=allowSignedExec,network_adapter=AdapterId});
-            await p.StandardInput.WriteLineAsync(setup);await p.StandardInput.FlushAsync();key.Clear();hex="";setup="";
+            await p.StandardInput.WriteLineAsync(setup);await p.StandardInput.FlushAsync();key.Clear();restartKey=hex;hex="";setup="";
             start.Enabled=false;stop.Enabled=true;SetInputsEnabled(false);networkTimer.Start();connectionTimer.Start();await SampleAdapter();
             _=ReadOutput(p);_=ReadErrors(p);_=ObserveExit(p);
         }catch(Exception e){if(agent is Process failed){try{failed.Kill(true);}catch{}failed.Dispose();}agent=null;SetStatus("خطا",Theme.Red);MessageBox.Show("شروع ورکر ناموفق بود: "+e.GetType().Name);}
     }
     async Task ReadOutput(Process p){try{while(await p.StandardOutput.ReadLineAsync() is string line){if(line.Length>250000)continue;try{using var doc=JsonDocument.Parse(line);ApplyEvent(doc.RootElement);}catch(JsonException){}}}catch(ObjectDisposedException){}catch(IOException){}}
     async Task ReadErrors(Process p){try{while(await p.StandardError.ReadLineAsync() is string _){} }catch(ObjectDisposedException){}catch(IOException){}}
-    async Task ObserveExit(Process p){try{await p.WaitForExitAsync();}catch{} if(agent==p){agent=null;if(!closing){start.Enabled=true;stop.Enabled=false;SetInputsEnabled(true);networkTimer.Stop();connectionTimer.Stop();contactFresh=false;mcpFresh=false;SetStatus("متوقف",Theme.Dim);SetMcpStatus("متوقف",Theme.Dim);if(remember.Checked)LoadSavedKey();}}p.Dispose();}
+    async Task ObserveExit(Process p){try{await p.WaitForExitAsync();}catch{} if(agent==p){agent=null;if(!closing){start.Enabled=true;stop.Enabled=false;SetInputsEnabled(true);networkTimer.Stop();if(!restarting)connectionTimer.Stop();contactFresh=false;mcpFresh=false;vmHealthy=false;mcpHealthy=false;SetStatus("متوقف",Theme.Dim);SetMcpStatus("متوقف",Theme.Dim);if(remember.Checked)LoadSavedKey();
+        // Unexpected exit while auto-restart is on: same guarded restart.
+        if(autoRestart.Checked&&!manualStop&&!restarting&&restartAttempts<10&&restartKey.Length==64)_=RestartWorker();
+        else if(autoRestart.Checked&&!manualStop&&!restarting&&restartAttempts>=10)_=GiveUpAutoRestart();}}p.Dispose();}
+    void EvaluateAutoRestart(){
+        bool healthy=vmHealthy&&mcpHealthy;
+        if(healthy){unhealthySince=0;restartAttempts=0;autoRestartGaveUp=false;return;}
+        if(agent==null||manualStop||restarting||jobRunning||!autoRestart.Checked)return;
+        long now=Environment.TickCount64;
+        if(unhealthySince==0){unhealthySince=now;return;}
+        if(restartAttempts>=10){if(now-unhealthySince>=20000)_=GiveUpAutoRestart();return;}
+        if(ShouldAutoRestart(autoRestart.Checked,true,false,unhealthySince,now,restartAttempts,manualStop,restarting,jobRunning))
+            _=RestartWorker();
+    }
+    async Task GiveUpAutoRestart(){
+        if(autoRestartGaveUp||closing)return;
+        autoRestartGaveUp=true;manualStop=true;restartKey="";unhealthySince=0;
+        AddLog(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),"خطا","بعد از ۱۰ بار تلاش راه‌اندازی مجدد متوقف شد");
+        currentJob.Text="✕ بعد از ۱۰ بار تلاش راه‌اندازی مجدد متوقف شد";currentJob.ForeColor=Theme.Red;
+        try{await StopWorker();}catch{}
+    }
+    async Task RestartWorker(){
+        if(restarting||manualStop||closing||!autoRestart.Checked||restartAttempts>=10)return;
+        restarting=true;restartAttempts++;unhealthySince=0;
+        try{
+            AddLog(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),"در حال انجام","ارتباط ۲۰ ثانیه قطع بود؛ راه‌اندازی مجدد خودکار");
+            var p=agent;
+            if(p!=null){await StopWorker();
+                for(int i=0;i<50&&agent!=null;i++)await Task.Delay(200);
+                if(agent!=null){try{agent.Kill(true);}catch{}for(int i=0;i<25&&agent!=null;i++)await Task.Delay(200);}
+            }
+            await Task.Delay(2000);
+            if(!manualStop&&!closing&&autoRestart.Checked&&agent==null)await StartWorker();
+        }catch{}finally{restarting=false;}
+    }
     async Task StopWorker(){var p=agent;if(p==null)return;stop.Enabled=false;SetStatus("در حال توقف",Theme.Gold);try{networkTimer.Stop();await SampleAdapter();await SendControl(new{command="stop"});}catch{}}
     void ApplyEvent(JsonElement e){
         if(!e.TryGetProperty("kind",out var k))return;string kind=k.GetString()??"";
         if(kind=="contact")ContactSucceeded();
-        else if(kind=="mcp_status") {lastMcpTick=Environment.TickCount64;mcpFresh=true;if(e.GetProperty("value").GetString()=="available")SetMcpStatus("در دسترس",Theme.Accent);else SetMcpStatus("در دسترس نیست",Theme.Red);}
-        else if(kind=="status") {switch(e.GetProperty("value").GetString()){case "connecting":contactFresh=false;SetStatus("در حال اتصال",Theme.Gold);break;case "connected":CheckContactFreshness();break;case "retrying":contactFresh=false;SetStatus("قطع",Theme.Red);break;case "stopped":contactFresh=false;SetStatus("متوقف",Theme.Dim);break;}}
+        else if(kind=="mcp_status") {lastMcpTick=Environment.TickCount64;mcpFresh=true;mcpHealthy=e.GetProperty("value").GetString()=="available";if(mcpHealthy)SetMcpStatus("در دسترس",Theme.Accent);else SetMcpStatus("در دسترس نیست",Theme.Red);}
+        else if(kind=="status") {switch(e.GetProperty("value").GetString()){case "connecting":contactFresh=false;vmHealthy=false;SetStatus("در حال اتصال",Theme.Gold);break;case "connected":CheckContactFreshness();break;case "retrying":contactFresh=false;vmHealthy=false;SetStatus("قطع",Theme.Red);break;case "stopped":contactFresh=false;vmHealthy=false;SetStatus("متوقف",Theme.Dim);break;}}
         else if(kind=="adapter_traffic"){
             long sent=e.GetProperty("today_sent").GetInt64(),received=e.GetProperty("today_received").GetInt64();
             todayTotal.Text=SizeText(sent+received);todayFlow.Text="↓ "+SizeText(received)+"    ↑ "+SizeText(sent);
