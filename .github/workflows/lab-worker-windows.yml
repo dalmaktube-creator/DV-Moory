@@ -44,6 +44,8 @@ jobs:
           $env:MOORY_CI_CAPTURE_DIR=Join-Path $env:RUNNER_TEMP 'moory-captures'
           $exe = Join-Path $PWD 'desktop-worker/publish/MooryLabWorkerSetup.exe'
           $p = Start-Process -FilePath $exe -ArgumentList '--ci-selftest' -Wait -PassThru
+          $errFile = Join-Path $env:MOORY_CI_CAPTURE_DIR 'selftest-error.txt'
+          if (Test-Path $errFile) { Get-Content $errFile }
           if ($p.ExitCode -ne 0) { throw "Installer/GUI smoke test failed: $($p.ExitCode)" }
           Write-Host 'Installer, bundled Python, and GUI startup smoke test passed.'
           foreach ($name in @('setup.png','worker.png','worker-connected.png')) {
