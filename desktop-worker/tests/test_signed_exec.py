@@ -115,6 +115,13 @@ class SignedExecution(unittest.TestCase):
   self.assertNotIn('SECRET_IMAGE',stored)
   again=signed_exec.execute_control(self.db,job,self.public,self.recipient,handler)
   self.assertFalse(again['ok']);self.assertEqual(handler.call_count,1)
+ def test_control_error_names_exception_type(self):
+  def boom(obj):raise OverflowError('int too long to convert')
+  out=signed_exec.execute_control(self.db,self.control('desktop'),self.public,self.recipient,boom)
+  self.assertFalse(out['ok']);self.assertEqual(out['error'],'control operation failed (OverflowError)')
+  def known(obj):raise ValueError('screenshot could not be compressed')
+  out=signed_exec.execute_control(self.db,self.control('desktop'),self.public,self.recipient,known)
+  self.assertFalse(out['ok']);self.assertEqual(out['error'],'ValueError: screenshot could not be compressed')
  def test_v3_cancel_validation_and_timeout_cap(self):
   job=self.control('cancel')
   out=signed_exec.execute_control(self.db,job,self.public,self.recipient,lambda obj:{'cancel_target':obj['target_job_id'],'active':True})

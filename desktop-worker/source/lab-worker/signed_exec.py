@@ -233,7 +233,10 @@ def execute_control(db:sqlite3.Connection, job:dict, public:dict, recipient:str,
         result={'ok':True,'data':data}
     except Exception as exc:
         # Handler errors are fixed, non-sensitive strings by contract.
-        message=str(exc)[:200] if isinstance(exc,(ValueError,RuntimeError,OSError)) else 'control operation failed'
+        # Name the exception type so a failure is diagnosable from the
+        # result alone; the message of an unexpected error is not echoed.
+        message=(f'{type(exc).__name__}: {str(exc)[:180]}' if isinstance(exc,(ValueError,RuntimeError,OSError))
+                 else f'control operation failed ({type(exc).__name__})')
         result={'ok':False,'error':message or 'control operation failed'}
     redacted={'ok':result['ok'],'redacted':True}
     if result['ok'] and isinstance(result.get('data'),dict) and isinstance(result['data'].get('cancel_target'),str):

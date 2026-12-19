@@ -18,8 +18,9 @@ perform(actions, screenshot=True, region=None, max_width=1600) -> dict
     where screenshot is {"format": "jpeg", "mime": "image/jpeg",
     "encoding": "base64", "data": <base64 str>, "width", "height",
     "bytes": <jpeg byte count>, "region": {...}, "scale": float}.
-    The base64 payload is kept at or below ~170_000 characters by lowering
-    JPEG quality and, if needed, shrinking the image.
+    The JPEG is kept at or below ~80_000 bytes (base64 ~107_000 characters)
+    by lowering JPEG quality and, if needed, shrinking the image, so a
+    full-screen shot stays readable without bloating the result.
 
 capture_screenshot(region=None, max_width=1600) -> dict
     Screenshot only, same dict shape as perform()'s "screenshot" value.
@@ -98,7 +99,7 @@ MAX_SCROLL_NOTCHES = 100
 MAX_KEYS_PER_COMBO = 6
 _COORD_MIN, _COORD_MAX = -65_536, 65_535
 
-SCREENSHOT_MAX_B64 = 170_000  # characters of base64; text stays readable
+SCREENSHOT_MAX_B64 = 107_000  # base64 chars; JPEG stays ~80 KB and readable
 _JPEG_MAX_BYTES = SCREENSHOT_MAX_B64 * 3 // 4
 _JPEG_QUALITIES = (88, 80, 72, 64, 54, 44, 34, 24, 16)
 _MIN_SCREENSHOT_WIDTH = 240
@@ -569,6 +570,26 @@ def _load_win():
     kernel32.GlobalUnlock.argtypes = [vp]
     kernel32.GlobalUnlock.restype = ctypes.c_int
 
+    # Every GDI+ handle/pointer argument needs an explicit c_void_p
+    # argtype: without one ctypes passes Python ints as C int and a
+    # handle above 2**31 raises ArgumentError (int too long to convert),
+    # which made screenshots fail intermittently depending on the handle.
+    gdiplus.GdiplusStartup.argtypes = [ctypes.POINTER(vp), vp, vp]
+    gdiplus.GdipCreateBitmapFromHBITMAP.argtypes = [vp, vp, ctypes.POINTER(vp)]
+    gdiplus.GdipCreateBitmapFromScan0.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp,
+        ctypes.POINTER(vp)]
+    gdiplus.GdipGetImageWidth.argtypes = [vp, ctypes.POINTER(u32)]
+    gdiplus.GdipGetImageHeight.argtypes = [vp, ctypes.POINTER(u32)]
+    gdiplus.GdipGetImageGraphicsContext.argtypes = [vp, ctypes.POINTER(vp)]
+    gdiplus.GdipSetInterpolationMode.argtypes = [vp, ctypes.c_int]
+    gdiplus.GdipDrawImageRectI.argtypes = [vp, vp] + [ctypes.c_int] * 4
+    gdiplus.GdipSaveImageToStream.argtypes = [vp, vp, vp, vp]
+    gdiplus.GdipDisposeImage.argtypes = [vp]
+    gdiplus.GdipDeleteGraphics.argtypes = [vp]
+    gdiplus.GdipGetImageEncodersSize.argtypes = [ctypes.POINTER(u32),
+                                                 ctypes.POINTER(u32)]
+    gdiplus.GdipGetImageEncoders.argtypes = [u32, u32, vp]
     for name in ("GdiplusStartup", "GdipCreateBitmapFromHBITMAP",
                  "GdipCreateBitmapFromScan0", "GdipGetImageWidth",
                  "GdipGetImageHeight", "GdipGetImageGraphicsContext",
@@ -798,7 +819,7 @@ def _save_jpeg(gdiplus, ole32, kernel32, image, clsid, quality: int) -> bytes:
 
 def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
                           max_width: int) -> tuple[bytes, int, int]:
-    """Encode HBITMAP as JPEG with base64 length <= ~170k chars.
+    """Encode HBITMAP as JPEG with base64 length <= ~107k chars (~80 KB).
 
     Lowers quality first, then shrinks width in steps, until it fits.
     Returns (jpeg_bytes, width, height).
@@ -975,11 +996,17 @@ def _execute(user32, action: dict, virt) -> None:
         _move_to(user32, action["x"], action["y"], virt)
         _send(user32, _scroll_events(action["delta_x"], action["delta_y"]))
     elif kind == "type":
-        events = _type_events(action["text"])
-        for start in range(0, len(events), 200):  # even chunks: pairs intact
-            _send(user32, events[start:start + 200])
-            if start + 200 < len(events):
-                time.sleep(0.005)
+        # One character per SendInput, with a short pause between
+        # characters: a single batch of KEYEVENTF_UNICODE events
+        # corrupts Persian text in Windows 11 Notepad (the first word
+        # survives, the rest collapses to one repeated letter).
+        # _type_events encodes astral characters as a surrogate pair,
+        # so one Python character per batch keeps the pair together.
+        text = action["text"]
+        for i, ch in enumerate(text):
+            _send(user32, _type_events(ch))
+            if i + 1 < len(text):
+                time.sleep(0.015)
     elif kind == "key":
         _send(user32, _combo_events(action["keys"]))
     elif kind == "wait":
