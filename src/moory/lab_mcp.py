@@ -63,7 +63,7 @@ def create_app(db_path: Path, token: str, public_domain: str = "localhost"):
     def lab_result(job_id: str) -> dict:
         """Read the status and, when available, the result of a lab job."""
         if not re.fullmatch(r'[a-f0-9]{32}', job_id): return {'ok':False,'error':'Invalid job id'}
-        result=queue.get(job_id)
+        result=queue.get(job_id, consume=True)
         audit('result',job_id,'found' if result else 'missing')
         return {'ok':True,**result} if result else {'ok':False,'error':'Job not found'}
 

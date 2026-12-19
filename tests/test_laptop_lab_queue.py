@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from moory.lab_protocol import ProtocolError
-from moory.lab_queue import LabQueue, LEASE_SECONDS
+from moory.lab_queue import LabQueue, LEASE_SECONDS, DONE_RETENTION_SECONDS, STALE_JOB_SECONDS
 
 class QueueTests(unittest.TestCase):
     def setUp(self):
@@ -38,6 +38,24 @@ class QueueTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             items = list(pool.map(lambda _: self.q.claim(now=101), range(20)))
         self.assertEqual(len([x for x in items if x is not None]), 1)
+
+    def test_done_result_is_deleted_after_read(self):
+        self.q.submit(self.body, now=100)
+        lease = self.q.claim(now=101)
+        self.q.complete(self.jobid, lease['lease_id'], {'shot': 'x' * 1000}, now=102)
+        self.assertEqual(self.q.get(self.jobid, consume=True, now=103)['state'], 'done')
+        self.assertIsNone(self.q.get(self.jobid, now=104))
+
+    def test_unread_done_result_expires(self):
+        self.q.submit(self.body, now=100)
+        lease = self.q.claim(now=101)
+        self.q.complete(self.jobid, lease['lease_id'], {'ready': True}, now=102)
+        later = 102 + DONE_RETENTION_SECONDS + 1
+        self.assertIsNone(self.q.get(self.jobid, now=later))
+
+    def test_stale_pending_job_expires(self):
+        self.q.submit(self.body, now=100)
+        self.assertIsNone(self.q.get(self.jobid, now=100 + STALE_JOB_SECONDS + 1))
 
     def test_result_limit(self):
         self.q.submit(self.body, now=100)
