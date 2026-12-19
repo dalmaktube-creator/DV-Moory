@@ -6,7 +6,7 @@ The local receipt database prevents rerunning an accepted request ID; a crash
 can leave its final outcome unknown. Do not run this on a personal host.
 """
 from __future__ import annotations
-import codecs, hashlib, hmac, json, os, re, sqlite3, subprocess, sys, threading, time
+import codecs, hashlib, hmac, inspect, json, os, re, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 from process_job import WindowsJob, kill_tree
 from moory.lab_protocol import _unique_pairs, clean_job_title, ProtocolError
@@ -50,29 +50,46 @@ def validate(payload,signature,public,recipient,now=None):
     verify_signature(payload,signature,public)
     try: obj=json.loads(payload,object_pairs_hook=_unique_pairs)
     except (ValueError,RecursionError):raise SignedExecError('invalid payload') from None
-    if not isinstance(obj,dict) or type(obj.get('version')) is not int or obj['version'] not in (1,2):raise SignedExecError('invalid fields')
-    fields={'version','id','recipient','issued','expires','argv','cwd','timeout'}
-    if obj['version']==2:fields|={'stdin','env'}
+    if not isinstance(obj,dict) or type(obj.get('version')) is not int or obj['version'] not in (1,2,3):raise SignedExecError('invalid fields')
+    if obj['version']==3:
+        kind=obj.get('kind')
+        if kind not in ('exec','desktop','cancel'):raise SignedExecError('invalid fields')
+        fields={'version','id','recipient','issued','expires','timeout','kind'}
+        if kind=='exec':fields|={'argv','cwd','stdin','env'}
+        elif kind=='desktop':fields|={'actions','screenshot','region','max_width'}
+        else:fields|={'target_job_id'}
+    else:
+        kind='exec'
+        fields={'version','id','recipient','issued','expires','argv','cwd','timeout'}
+        if obj['version']==2:fields|={'stdin','env'}
     if set(obj) not in (fields,fields|{'title'}):raise SignedExecError('invalid fields')
+    obj['kind']=kind
     if 'title' in obj:
         try:obj['title']=clean_job_title(obj['title'])
         except ProtocolError:raise SignedExecError('invalid title') from None
     if not isinstance(obj['id'],str) or not _ID.fullmatch(obj['id']):raise SignedExecError('invalid request id')
     if not isinstance(recipient,str) or not _ID.fullmatch(recipient) or obj['recipient']!=recipient:raise SignedExecError('incorrect recipient')
     now=int(time.time()) if now is None else now
-    max_timeout=180 if obj['version']==1 else 900
+    max_timeout=180 if obj['version']==1 else 30 if kind in ('desktop','cancel') else 900
     if any(type(obj[k]) is not int for k in ('issued','expires','timeout')) or not 1<=obj['timeout']<=max_timeout:raise SignedExecError('invalid time')
     if obj['issued']>now+60 or obj['expires']<now or obj['expires']<=obj['issued'] or obj['expires']-obj['issued']>1800:raise SignedExecError('expired request')
-    if not isinstance(obj['argv'],list) or not 1<=len(obj['argv'])<=64 or any(not isinstance(a,str) or not a or '\x00' in a or len(a)>4000 for a in obj['argv']):raise SignedExecError('invalid argv')
-    if not isinstance(obj['cwd'],str) or not obj['cwd'] or '\x00' in obj['cwd'] or len(obj['cwd'])>2000 or not Path(obj['cwd']).is_absolute():raise SignedExecError('invalid cwd')
-    if obj['version']==1:
-        obj['stdin']='';obj['env']={}
-    else:
-        if not isinstance(obj['stdin'],str) or len(obj['stdin'])>MAX_STDIN_CHARS:raise SignedExecError('invalid stdin')
-        _validate_env(obj['env'])
+    if kind=='exec':
+        if not isinstance(obj['argv'],list) or not 1<=len(obj['argv'])<=64 or any(not isinstance(a,str) or not a or '\x00' in a or len(a)>4000 for a in obj['argv']):raise SignedExecError('invalid argv')
+        if not isinstance(obj['cwd'],str) or not obj['cwd'] or '\x00' in obj['cwd'] or len(obj['cwd'])>2000 or not Path(obj['cwd']).is_absolute():raise SignedExecError('invalid cwd')
+        if obj['version']==1:
+            obj['stdin']='';obj['env']={}
+        else:
+            if not isinstance(obj['stdin'],str) or len(obj['stdin'])>MAX_STDIN_CHARS:raise SignedExecError('invalid stdin')
+            _validate_env(obj['env'])
+    elif kind=='desktop':
+        if not isinstance(obj['actions'],list) or len(obj['actions'])>50:raise SignedExecError('invalid desktop actions')
+        if type(obj['screenshot']) is not bool:raise SignedExecError('invalid desktop screenshot')
+        if obj['region'] is not None and (not isinstance(obj['region'],dict) or set(obj['region'])!={'x','y','width','height'} or any(type(obj['region'][k]) is not int for k in obj['region'])):raise SignedExecError('invalid desktop region')
+        if type(obj['max_width']) is not int or not 320<=obj['max_width']<=1920:raise SignedExecError('invalid desktop width')
+    elif not isinstance(obj['target_job_id'],str) or not _ID.fullmatch(obj['target_job_id']):raise SignedExecError('invalid cancel target')
     return obj
 
-def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None):
+def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None,cancel_event=None):
     if not isinstance(stdin,str) or len(stdin)>MAX_STDIN_CHARS:raise SignedExecError('invalid stdin')
     env={} if env is None else _validate_env(env)
     # A waiting bootstrap is assigned to a Windows job BEFORE starting the target.
@@ -138,15 +155,22 @@ def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None):
                 try:p.stdin.close()
                 except (BrokenPipeError,OSError,ValueError):pass
         writer=threading.Thread(target=write_stdin,daemon=True);writer.start()
-        timed_out=False
-        try: code=p.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out=True;kill_tree(p,job);p.wait(timeout=10);code=p.returncode;job=None
-        finally:
-            if job or os.name!='nt':kill_tree(p,job);job=None
+        timed_out=False;cancelled=False
+        deadline=time.monotonic()+timeout
+        while True:
+            remaining=deadline-time.monotonic()
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled=True;kill_tree(p,job);p.wait(timeout=10);code=p.returncode;job=None;break
+            if remaining<=0:
+                timed_out=True;kill_tree(p,job);p.wait(timeout=10);code=p.returncode;job=None;break
+            try:
+                code=p.wait(timeout=min(0.1,remaining));break
+            except subprocess.TimeoutExpired:
+                continue
+        if job or os.name!='nt':kill_tree(p,job);job=None
         reader.join(timeout=3);writer.join(timeout=3)
         if not reader.is_alive():p.stdout.close()
-        return {'exit_code':code,'timed_out':timed_out,'output':buf.decode('utf-8','replace'),'truncated':truncated or reader.is_alive()}
+        return {'exit_code':code,'timed_out':timed_out,'cancelled':cancelled,'output':buf.decode('utf-8','replace'),'truncated':truncated or reader.is_alive()}
     except Exception:
         if p is not None:
             try:kill_tree(p,job);p.wait(timeout=5)
@@ -156,7 +180,7 @@ def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None):
     finally:
         if job:job.close()
 
-def execute(db:sqlite3.Connection, job:dict, public:dict, recipient:str, *, now=None, runner=run_process):
+def execute(db:sqlite3.Connection, job:dict, public:dict, recipient:str, *, now=None, runner=run_process, cancel_event=None):
     obj=validate(job['payload'],job['signature'],public,recipient,now)
     digest=hashlib.sha256(job['payload'].encode('utf-8')).hexdigest()
     db.execute('CREATE TABLE IF NOT EXISTS signed_receipts(id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, result TEXT, expires INTEGER NOT NULL)');db.commit()
@@ -169,7 +193,10 @@ def execute(db:sqlite3.Connection, job:dict, public:dict, recipient:str, *, now=
     db.execute('INSERT INTO signed_receipts VALUES(?,?,?,?,?)',(obj['id'],digest,'running',None,obj['expires']));db.commit()
     try:
         if not Path(obj['cwd']).is_dir():raise OSError('invalid working directory')
-        result={'ok':True,'data':runner(obj['argv'],obj['cwd'],obj['timeout'],stdin=obj['stdin'],env=obj['env'])}
+        if obj.get('kind')!='exec':raise SignedExecError('not an exec request')
+        kwargs={'stdin':obj['stdin'],'env':obj['env']}
+        if 'cancel_event' in inspect.signature(runner).parameters:kwargs['cancel_event']=cancel_event
+        result={'ok':True,'data':runner(obj['argv'],obj['cwd'],obj['timeout'],**kwargs)}
     except Exception:
         result={'ok':False,'error':'Process could not complete; inspect VM locally if needed.'}
     # Output may hold 100000 bytes, but JSON escaping (quotes, controls) can
@@ -181,4 +208,35 @@ def execute(db:sqlite3.Connection, job:dict, public:dict, recipient:str, *, now=
             data['output']=data['output'][:max(0,len(data['output'])-4096)];data['truncated']=True
     encoded=json.dumps(result,ensure_ascii=False,separators=(',',':'))
     db.execute('UPDATE signed_receipts SET state=?,result=? WHERE id=?',('done',encoded,obj['id']));db.commit()
+    return result
+
+
+def execute_control(db:sqlite3.Connection, job:dict, public:dict, recipient:str, handler, *, now=None):
+    """Verify + anti-replay a signed desktop/cancel request, then run handler.
+
+    The receipt stores only a redacted outcome: screenshots and typed text
+    must never persist in the worker database. A duplicate therefore returns
+    an explicit not-rerun error instead of the original image/result.
+    """
+    obj=validate(job['payload'],job['signature'],public,recipient,now)
+    if obj.get('kind') not in ('desktop','cancel'):raise SignedExecError('not a control request')
+    digest=hashlib.sha256(job['payload'].encode('utf-8')).hexdigest()
+    db.execute('CREATE TABLE IF NOT EXISTS signed_receipts(id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, result TEXT, expires INTEGER NOT NULL)');db.commit()
+    row=db.execute('SELECT digest,state,result FROM signed_receipts WHERE id=?',(obj['id'],)).fetchone()
+    if row:
+        if row[0]!=digest:raise SignedExecError('request identity conflict')
+        return {'ok':False,'error':'Previously started; outcome unknown. Not rerun.'}
+    db.execute('INSERT INTO signed_receipts VALUES(?,?,?,?,?)',(obj['id'],digest,'running',None,obj['expires']));db.commit()
+    try:
+        data=handler(obj)
+        if not isinstance(data,dict):raise ValueError('invalid control result')
+        result={'ok':True,'data':data}
+    except Exception as exc:
+        # Handler errors are fixed, non-sensitive strings by contract.
+        message=str(exc)[:200] if isinstance(exc,(ValueError,RuntimeError,OSError)) else 'control operation failed'
+        result={'ok':False,'error':message or 'control operation failed'}
+    redacted={'ok':result['ok'],'redacted':True}
+    if result['ok'] and isinstance(result.get('data'),dict) and isinstance(result['data'].get('cancel_target'),str):
+        redacted['cancel_target']=result['data']['cancel_target']
+    db.execute('UPDATE signed_receipts SET state=?,result=? WHERE id=?',('done',json.dumps(redacted,separators=(',',':')),obj['id']));db.commit()
     return result

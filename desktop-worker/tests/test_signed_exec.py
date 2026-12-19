@@ -100,4 +100,31 @@ class SignedExecution(unittest.TestCase):
   job=self.request();self.assertEqual(decode_job(json.dumps(job).encode())['action'],'exec_signed')
   job['signature']='123'
   with self.assertRaises(ProtocolError):decode_job(json.dumps(job).encode())
+
+ def control(self,kind,**override):
+  now=int(time.time());data={'version':3,'id':uuid.uuid4().hex,'recipient':self.recipient,'issued':now,'expires':now+300,'timeout':30,'kind':kind}
+  if kind=='desktop':data.update(actions=[],screenshot=True,region=None,max_width=1280)
+  if kind=='cancel':data.update(target_job_id=uuid.uuid4().hex)
+  data.update(override);job=self.signed(data);job['action']='desktop_signed';return job
+ def test_v3_desktop_control_and_redacted_receipt(self):
+  job=self.control('desktop',actions=[{'type':'click','x':10,'y':20}])
+  handler=Mock(return_value={'image_base64':'SECRET_IMAGE','screen':{'width':100,'height':100}})
+  out=signed_exec.execute_control(self.db,job,self.public,self.recipient,handler)
+  self.assertTrue(out['ok']);handler.assert_called_once()
+  stored=self.db.execute('SELECT result FROM signed_receipts').fetchone()[0]
+  self.assertNotIn('SECRET_IMAGE',stored)
+  again=signed_exec.execute_control(self.db,job,self.public,self.recipient,handler)
+  self.assertFalse(again['ok']);self.assertEqual(handler.call_count,1)
+ def test_v3_cancel_validation_and_timeout_cap(self):
+  job=self.control('cancel')
+  out=signed_exec.execute_control(self.db,job,self.public,self.recipient,lambda obj:{'cancel_target':obj['target_job_id'],'active':True})
+  self.assertTrue(out['ok'])
+  bad=self.control('desktop',timeout=31)
+  with self.assertRaises(signed_exec.SignedExecError):signed_exec.validate(bad['payload'],bad['signature'],self.public,self.recipient)
+ def test_cancel_event_kills_process(self):
+  import threading
+  event=threading.Event();threading.Timer(0.3,event.set).start()
+  started=time.monotonic()
+  out=signed_exec.run_process([sys.executable,'-c','import time;time.sleep(10)'],self.tmp.name,20,cancel_event=event)
+  self.assertTrue(out['cancelled']);self.assertLess(time.monotonic()-started,5)
 if __name__=='__main__':unittest.main()

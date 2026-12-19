@@ -167,7 +167,7 @@ def write_text(root: Path, name: str, text: str, expected_sha256: str) -> dict:
             temp.unlink(missing_ok=True)
     return {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
 
-def execute(root: Path, job: dict, *, allow_tests: bool = False) -> dict:
+def execute(root: Path, job: dict, *, allow_tests: bool = False, cancel_event=None) -> dict:
     """Execute fixed workspace actions only; no shell and no network access."""
     action = job.get('action')
     expected = {
@@ -180,14 +180,14 @@ def execute(root: Path, job: dict, *, allow_tests: bool = False) -> dict:
     if action == 'device_info': return device_info()
     if action == 'run_tests':
         if not allow_tests: raise WorkerError('test runs disabled by operator')
-        return run_tests(root)
+        return run_tests(root,cancel_event=cancel_event)
     if action == 'list_files': return list_files(root, job['path'])
     if action == 'read_text': return read_text(root, job['path'])
     if action == 'write_text': return write_text(root, job['path'], job['text'], job['expected_sha256'])
     raise WorkerError('unsupported action')
 
 
-def run_tests(root: Path) -> dict:
+def run_tests(root: Path, cancel_event=None) -> dict:
     """Run a fixed unittest command inside the VM; no command arguments accepted.
 
     Tests execute project code. They are not a sandbox: the VM must be isolated,
@@ -216,13 +216,21 @@ def run_tests(root: Path) -> dict:
             if remaining > 0: captured.extend(chunk[:remaining])
             if len(chunk)>remaining: truncated=True
     reader=threading.Thread(target=read_output,daemon=True); reader.start()
-    timed_out=False
-    try: code=proc.wait(timeout=120)
-    except subprocess.TimeoutExpired:
-        timed_out=True; kill_tree(proc,job); proc.wait(timeout=10); code=proc.returncode
-    finally:
-        kill_tree(proc,job)
+    timed_out=False;cancelled=False
+    import time as _time
+    end=_time.monotonic()+120
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled=True;kill_tree(proc,job);proc.wait(timeout=10);code=proc.returncode;break
+        remaining=end-_time.monotonic()
+        if remaining<=0:
+            timed_out=True;kill_tree(proc,job);proc.wait(timeout=10);code=proc.returncode;break
+        try:
+            code=proc.wait(timeout=min(0.1,remaining));break
+        except subprocess.TimeoutExpired:
+            continue
+    kill_tree(proc,job)
     reader.join(timeout=3)
     if not reader.is_alive(): proc.stdout.close()
-    return {'exit_code':code, 'timed_out':timed_out, 'output':captured.decode('utf-8','replace'),
+    return {'exit_code':code, 'timed_out':timed_out, 'cancelled':cancelled, 'output':captured.decode('utf-8','replace'),
             'truncated':truncated or reader.is_alive()}

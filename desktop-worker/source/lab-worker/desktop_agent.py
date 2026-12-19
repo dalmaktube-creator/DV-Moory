@@ -18,24 +18,32 @@ sample_lock=threading.Lock()
 emit_lock=threading.Lock()
 sample_ready=threading.Event()
 latest_sample=None
+active_jobs={}
+active_lock=threading.Lock()
+pending_lock=threading.Lock()
+interactive_until=0.0
 def emit(kind,**data):
     with emit_lock:
         print(json.dumps({'kind':kind,**data},ensure_ascii=True,separators=(',',':')),flush=True)
 
 class Stats:
     def __init__(self,db):
-        self.db=sqlite3.connect(str(db))
+        self.db_path=str(db);self.lock=threading.RLock();self.db=sqlite3.connect(str(db),check_same_thread=False,timeout=5);self.db.execute('PRAGMA busy_timeout=5000')
         self.db.execute('CREATE TABLE IF NOT EXISTS traffic(day TEXT PRIMARY KEY, sent INTEGER NOT NULL, received INTEGER NOT NULL)')
         self.db.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL)')
         self.db.execute('CREATE TABLE IF NOT EXISTS adapter_traffic(day TEXT NOT NULL, adapter TEXT NOT NULL, sent INTEGER NOT NULL, received INTEGER NOT NULL, PRIMARY KEY(day,adapter))')
         self.db.commit(); self.sent=0; self.received=0; self.pending_results={}; self.adapter_previous=None; self.adapter_sent=0; self.adapter_received=0
     def event(self,level,message):
+        with self.lock:self._event(level,message)
+    def _event(self,level,message):
         now=dt.datetime.now().astimezone().isoformat(timespec='seconds')
         # Messages are fixed application strings, not remote payloads or keys.
         self.db.execute('INSERT INTO events(at,level,message) VALUES(?,?,?)',(now,level,message))
         self.db.execute('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 10000)')
         self.db.commit();emit('log',at=now,level=level,message=message)
     def traffic(self,sent,received):
+        with self.lock:self._traffic(sent,received)
+    def _traffic(self,sent,received):
         if min(sent,received)<0:raise ValueError('invalid byte counts')
         day=dt.date.today().isoformat();self.sent+=sent;self.received+=received
         self.db.execute('INSERT INTO traffic VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET sent=sent+excluded.sent,received=received+excluded.received',(day,sent,received));self.db.commit()
@@ -44,12 +52,16 @@ class Stats:
         rows=self.db.execute('SELECT day,sent,received FROM traffic ORDER BY day DESC LIMIT 30').fetchall()
         emit('history',rows=[{'day':d,'sent':s,'received':r} for d,s,r in rows])
     def snapshot(self):
+        with self.lock:self._snapshot()
+    def _snapshot(self):
         day=dt.date.today().isoformat();row=self.db.execute('SELECT sent,received FROM traffic WHERE day=?',(day,)).fetchone() or (0,0)
         emit('traffic',session_sent=self.sent,session_received=self.received,today_sent=row[0],today_received=row[1])
         for at,level,message in reversed(self.db.execute('SELECT at,level,message FROM events ORDER BY id DESC LIMIT 200').fetchall()): emit('log',at=at,level=level,message=message)
         rows=self.db.execute('SELECT day,sent,received FROM traffic ORDER BY day DESC LIMIT 30').fetchall()
         emit('history',rows=[{'day':d,'sent':s,'received':r} for d,s,r in rows])
     def adapter_snapshot(self,adapter):
+        with self.lock:self._adapter_snapshot(adapter)
+    def _adapter_snapshot(self,adapter):
         if not isinstance(adapter,str) or len(adapter)>200:return
         day=dt.date.today().isoformat()
         row=self.db.execute('SELECT sent,received FROM adapter_traffic WHERE day=? AND adapter=?',(day,adapter)).fetchone() or (0,0)
@@ -57,6 +69,8 @@ class Stats:
         rows=self.db.execute('SELECT day,sent,received FROM adapter_traffic WHERE adapter=? ORDER BY day DESC LIMIT 30',(adapter,)).fetchall()
         emit('adapter_history',rows=[{'day':d,'sent':s,'received':r} for d,s,r in rows])
     def adapter_sample(self,sample,adapter):
+        with self.lock:self._adapter_sample(sample,adapter)
+    def _adapter_sample(self,sample,adapter):
         if not isinstance(sample,dict) or sample.get('adapter')!=adapter:return
         sent,received=sample.get('sent'),sample.get('received')
         if type(sent) is not int or type(received) is not int or not 0<=sent<2**63 or not 0<=received<2**63:return
@@ -64,7 +78,7 @@ class Stats:
         if previous is not None and sent>=previous[0] and received>=previous[1]:
             ds,dr=sent-previous[0],received-previous[1];self.adapter_sent+=ds;self.adapter_received+=dr
             day=dt.date.today().isoformat();self.db.execute('INSERT INTO adapter_traffic VALUES(?,?,?,?) ON CONFLICT(day,adapter) DO UPDATE SET sent=sent+excluded.sent,received=received+excluded.received',(day,adapter,ds,dr));self.db.commit()
-        self.adapter_snapshot(adapter)
+        self._adapter_snapshot(adapter)
     def close(self):self.db.close()
 
 def send(origin,key,path,obj,stats):
@@ -85,55 +99,92 @@ def send(origin,key,path,obj,stats):
     emit('contact')
     return parsed
 
-def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
-    response=send(origin,key,'/lab/v1/poll',{},stats)
+def _signed_db(stats):
+    db=sqlite3.connect(stats.db_path,timeout=5)
+    db.execute('PRAGMA busy_timeout=5000')
+    return db
+
+def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal'):
+    global interactive_until
+    response=send(origin,key,'/lab/v1/poll',{'lane':lane} if lane=='control' else {},stats)
     claim=response.get('claim')
     if claim is None:return False
     if not isinstance(claim,dict) or set(claim)!={'job','lease_id'}:raise ValueError('invalid claim')
     job,lease=claim['job'],claim['lease_id']
     if not isinstance(job,dict) or not isinstance(job.get('id'),str) or not isinstance(lease,str):raise ValueError('invalid claim')
     action=job.get('action','unknown')
-    defaults={'device_info':'بررسی وضعیت و مشخصات ماشین مجازی','list_files':'خواندن فهرست فایل‌های پوشه کار','read_text':'خواندن متن یک فایل مشخص','write_text':'نوشتن متن در فایل مشخص‌شده','run_tests':'اجرای تست‌های پروژه داخل ماشین مجازی','exec_signed':'اجرای فرمان امضاشده داخل ماشین مجازی'}
+    defaults={'device_info':'بررسی وضعیت و مشخصات ماشین مجازی','list_files':'خواندن فهرست فایل‌های پوشه کار','read_text':'خواندن متن یک فایل مشخص','write_text':'نوشتن متن در فایل مشخص‌شده','run_tests':'اجرای تست‌های پروژه داخل ماشین مجازی','exec_signed':'اجرای فرمان امضاشده داخل ماشین مجازی','desktop_signed':'کنترل دسکتاپ و گرفتن اسکرین‌شات ماشین مجازی'}
     title=job.get('title') if isinstance(job.get('title'),str) and job['title'].strip() else defaults.get(action,'انجام کار نامشخص داخل ماشین مجازی')
-    if action=='exec_signed':
+    if action in ('exec_signed','desktop_signed'):
         try:
             signed_title=json.loads(job.get('payload','')).get('title')
             if isinstance(signed_title,str) and signed_title.strip():title=signed_title.strip()
         except (ValueError,AttributeError):pass
-    if action not in ('device_info','list_files','read_text','write_text','run_tests','exec_signed'): action='unknown'
+    if action not in defaults:action='unknown'
     identity=hashlib.sha256(json.dumps(job,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
-    cached=stats.pending_results.get(job['id'])
-    started=time.monotonic()
-    if cached:
-        if cached[0]!=identity:raise ValueError('job identity mismatch')
-        output=cached[1];succeeded=output.get('ok') is True
-        stats.event('info','ارسال مجدد نتیجه: '+title)
-    else:
-        if len(stats.pending_results)>=128:raise ValueError('too many unresolved results')
-        stats.event('info','شروع: '+title)
+    with pending_lock:cached=stats.pending_results.get(job['id'])
+    started=time.monotonic();cancel_event=threading.Event()
+    with active_lock:active_jobs[job['id']]=cancel_event
+    try:
+        if cached:
+            if cached[0]!=identity:raise ValueError('job identity mismatch')
+            output=cached[1];succeeded=output.get('ok') is True
+            stats.event('info','ارسال مجدد نتیجه: '+title)
+        else:
+            with pending_lock:
+                if len(stats.pending_results)>=128:raise ValueError('too many unresolved results')
+            stats.event('info','شروع: '+title)
+            try:
+                if action in ('exec_signed','desktop_signed'):
+                    if not exec_config or not exec_config.get('enabled'):raise WorkerError('signed execution disabled')
+                    if set(job) not in ({'id','action','payload','signature'},{'id','action','payload','signature','title'}):raise WorkerError('invalid execution job')
+                    db=_signed_db(stats)
+                    try:
+                        if action=='exec_signed':
+                            output=signed_exec.execute(db,job,exec_config['public'],exec_config['recipient'],cancel_event=cancel_event,runner=lambda a,c,t,stdin='',env=None,cancel_event=None:signed_exec.run_process(a,c,t,stdin=stdin,env=env,cancel_event=cancel_event))
+                        else:
+                            def handler(obj):
+                                global interactive_until
+                                if obj['kind']=='cancel':
+                                    target=obj['target_job_id']
+                                    with active_lock:event=active_jobs.get(target)
+                                    if event is not None:event.set()
+                                    return {'cancel_target':target,'active':event is not None}
+                                if obj['kind']!='desktop':raise ValueError('invalid control kind')
+                                import desktop_input
+                                interactive_until=time.monotonic()+120
+                                return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'])
+                            output=signed_exec.execute_control(db,job,exec_config['public'],exec_config['recipient'],handler)
+                    finally:db.close()
+                else:
+                    result=execute(root,job,allow_tests=allow_tests,cancel_event=cancel_event)
+                    if action=='device_info' and exec_config:
+                        result['worker_instance_id']=exec_config['recipient']
+                        result['signed_exec_enabled']=bool(exec_config.get('enabled'))
+                        result['control_lane']=True
+                    output={'ok':True,'data':result}
+                succeeded=output.get('ok') is True
+            except (WorkerError,OSError,ValueError,TypeError):
+                output={'ok':False,'error':'workspace operation failed'};succeeded=False
+            # Screenshots must not be retained for result resend.
+            if action!='desktop_signed':
+                with pending_lock:stats.pending_results[job['id']]=(identity,output)
+        cancelled=cancel_event.is_set()
         try:
-            if action=='exec_signed':
-                if not exec_config or not exec_config.get('enabled'): raise WorkerError('signed execution disabled')
-                if set(job) not in ({'id','action','payload','signature'},{'id','action','payload','signature','title'}): raise WorkerError('invalid execution job')
-                # Raw command output is captured for the result only and is
-                # never streamed to the UI log; the log shows the Persian
-                # title plus start/finish/error and a short summary.
-                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t,stdin='',env=None:signed_exec.run_process(a,c,t,stdin=stdin,env=env))
-            else:
-                result=execute(root,job,allow_tests=allow_tests)
-                if action=='device_info' and exec_config:
-                    result['worker_instance_id']=exec_config['recipient']
-                    result['signed_exec_enabled']=bool(exec_config.get('enabled'))
-                output={'ok':True,'data':result}
-            succeeded=output.get('ok') is True
-        except (WorkerError,OSError,ValueError,TypeError):
-            output={'ok':False,'error':'workspace operation failed'};succeeded=False
-        stats.pending_results[job['id']]=(identity,output)
-    send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
-    del stats.pending_results[job['id']]
-    elapsed=max(0,round(time.monotonic()-started))
-    stats.event('success' if succeeded else 'error',('انجام شد: ' if succeeded else 'ناموفق بود: ')+title+f' ({elapsed} ثانیه)')
-    return True
+            send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
+        except HTTPError:
+            if not cancelled:raise
+            # Server already recorded the cancellation; do not retry forever.
+        with pending_lock:stats.pending_results.pop(job['id'],None)
+        elapsed=max(0,round(time.monotonic()-started))
+        if cancelled:
+            stats.event('error','لغو شد: '+title+f' ({elapsed} ثانیه)')
+        else:
+            stats.event('success' if succeeded else 'error',('انجام شد: ' if succeeded else 'ناموفق بود: ')+title+f' ({elapsed} ثانیه)')
+        return True
+    finally:
+        with active_lock:
+            if active_jobs.get(job['id']) is cancel_event:del active_jobs[job['id']]
 
 def listen():
     global latest_sample
@@ -212,20 +263,33 @@ def run(config,require_vm=True):
     network=threading.Thread(target=network_monitor,args=(state/'worker-history.sqlite3',adapter),daemon=True);network.start()
     mcp=threading.Thread(target=mcp_monitor,args=(origin,),daemon=True);mcp.start()
     if exec_config['enabled']:stats.event('info','اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است')
-    emit('status',value='connecting');connected=False
-    try:
+    emit('status',value='connecting')
+    def loop(lane):
+        connected=False
         while not stop.is_set():
             try:
-                did=serve_once(origin,key,root,stats,bool(config.get('allow_tests',False)),exec_config)
-                if not connected:
+                did=serve_once(origin,key,root,stats,bool(config.get('allow_tests',False)),exec_config,lane=lane)
+                if lane=='normal' and not connected:
                     connected=True;stats.event('success','اتصال به درگاه برقرار شد');emit('status',value='connected')
-                stop.wait(2 if did else 5)
+                if lane=='control':
+                    delay=0.1 if did else 0.5 if time.monotonic()<interactive_until else 1
+                else:
+                    delay=0.2 if did else 2
+                stop.wait(delay)
             except Exception as e:
-                if connected or not getattr(run,'_reported_initial_error',False):
-                    connected=False;run._reported_initial_error=True
-                    status=('HTTP '+str(e.code)) if isinstance(e,HTTPError) else type(e).__name__
-                    stats.event('error','اتصال یا کار ناموفق؛ تلاش مجدد ('+status+')');emit('status',value='retrying')
-                stop.wait(10)
+                if lane=='normal':
+                    if connected or not getattr(run,'_reported_initial_error',False):
+                        connected=False;run._reported_initial_error=True
+                        status=('HTTP '+str(e.code)) if isinstance(e,HTTPError) else type(e).__name__
+                        stats.event('error','اتصال یا کار ناموفق؛ تلاش مجدد ('+status+')');emit('status',value='retrying')
+                    stop.wait(5)
+                else:
+                    # Old relay without the control lane: back off, normal lane keeps working.
+                    stop.wait(30 if isinstance(e,HTTPError) and e.code==400 else 5)
+    normal=threading.Thread(target=loop,args=('normal',),daemon=True);normal.start()
+    control=threading.Thread(target=loop,args=('control',),daemon=True);control.start()
+    try:
+        while not stop.is_set():stop.wait(1)
     finally:
         stop.set();sample_ready.set();network.join(timeout=5);mcp.join(timeout=6)
         stats.event('info','ورکر متوقف شد');emit('status',value='stopped');stats.close()
