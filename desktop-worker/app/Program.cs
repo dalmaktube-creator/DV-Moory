@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
@@ -49,7 +50,7 @@ internal static class Theme {
     }
 }
 internal class RoundedPanel:Panel {
-    public Color Fill{get;set;}=Theme.Surface; public Color Stroke{get;set;}=Theme.Border; public int Radius{get;set;}=14;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color Fill{get;set;}=Theme.Surface; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color Stroke{get;set;}=Theme.Border; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public int Radius{get;set;}=14;
     public RoundedPanel(){DoubleBuffered=true;BackColor=Color.Transparent;}
     protected override void OnPaint(PaintEventArgs e){
         e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
@@ -60,8 +61,8 @@ internal class RoundedPanel:Panel {
     }
 }
 internal class GradientButton:Button {
-    public Color From{get;set;}=Theme.Green; public Color To{get;set;}=Theme.GreenDark;
-    public string Icon{get;set;}=""; public int Radius{get;set;}=10; bool hover;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color From{get;set;}=Theme.Green; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color To{get;set;}=Theme.GreenDark;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public string Icon{get;set;}=""; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public int Radius{get;set;}=10; bool hover;
     public GradientButton(){FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;ForeColor=Color.White;Cursor=Cursors.Hand;DoubleBuffered=true;BackColor=Color.Transparent;}
     protected override void OnMouseEnter(EventArgs e){hover=true;Invalidate();base.OnMouseEnter(e);}
     protected override void OnMouseLeave(EventArgs e){hover=false;Invalidate();base.OnMouseLeave(e);}
@@ -79,7 +80,7 @@ internal class GradientButton:Button {
 }
 internal class ToggleSwitch:Control {
     bool isChecked=true;
-    public bool Checked{get=>isChecked;set{if(isChecked!=value){isChecked=value;Invalidate();CheckedChanged?.Invoke(this,EventArgs.Empty);}}}
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public bool Checked{get=>isChecked;set{if(isChecked!=value){isChecked=value;Invalidate();CheckedChanged?.Invoke(this,EventArgs.Empty);}}}
     public event EventHandler? CheckedChanged;
     public ToggleSwitch(){Size=new Size(54,30);Cursor=Cursors.Hand;DoubleBuffered=true;BackColor=Color.Transparent;}
     protected override void OnClick(EventArgs e){if(Enabled)Checked=!Checked;base.OnClick(e);}
@@ -225,7 +226,7 @@ internal sealed class WorkerForm:Form {
     string logFilter="همه"; bool showHistory;
     Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(bool autostart=false){
-        Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1260,880);MinimumSize=new Size(1060,740);
+        Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1280,900);MinimumSize=new Size(1140,800);AutoScaleMode=AutoScaleMode.Dpi;
         foreach(var f in new[]{origin,key,workspace}){f.RightToLeft=RightToLeft.No;f.TextAlign=HorizontalAlignment.Left;}adapter.RightToLeft=RightToLeft.No;
         Directory.CreateDirectory(data);recipient=LoadIdentity();EnsurePublicKey();workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(16,10,16,14),BackColor=Theme.Bg};
@@ -297,7 +298,7 @@ internal sealed class WorkerForm:Form {
         panel.Controls.Add(row);return panel;
     }
     Control FieldBox(string icon,TextBox box,Control? extra=null){
-        var shell=new RoundedPanel{Fill=Theme.FieldBgBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(38,7,12,7)};
+        var shell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(38,7,12,7)};
         box.Dock=DockStyle.Fill;shell.Controls.Add(box);
         var glyph=new Label{Text=icon,Font=new Font("Segoe UI",12f),ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Width=30,Dock=DockStyle.Left,TextAlign=ContentAlignment.MiddleCenter};
         shell.Controls.Add(glyph);
@@ -349,7 +350,7 @@ internal sealed class WorkerForm:Form {
         eye.Click+=(_,_)=>{key.UseSystemPasswordChar=!key.UseSystemPasswordChar;};
         form.Controls.Add(FieldBox("",key,eye),0,3);
         form.Controls.Add(Rtl("کلید Worker",Theme.Body,Theme.Dim),1,3);
-        var adapterShell=new RoundedPanel{Fill=Theme.FieldBgBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(8,6,8,6)};
+        var adapterShell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(8,6,8,6)};
         adapterShell.Controls.Add(adapter);form.Controls.Add(adapterShell,2,3);
         form.Controls.Add(Rtl("آداپتور شبکه",Theme.Body,Theme.Dim),3,3);
         var bottom=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3};
