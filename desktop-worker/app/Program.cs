@@ -145,7 +145,7 @@ internal static class SelfTest {
         try{
             shortcut=Setup.Install(root);
             var checkInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};checkInfo.ArgumentList.Add("--ci-indicator-selftest");using(var check=Process.Start(checkInfo)??throw new InvalidOperationException()){if(!check.WaitForExit(30000)||check.ExitCode!=0)throw new InvalidOperationException("Indicator selftest failed");}
-            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
+            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/desktop_input.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
                 if(!File.Exists(Path.Combine(root,f.Replace('/',Path.DirectorySeparatorChar))))throw new FileNotFoundException(f);
             var info=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};info.ArgumentList.Add("-c");info.ArgumentList.Add("import ssl,sqlite3; print('RUNTIME_OK')");
             using var p=Process.Start(info)??throw new InvalidOperationException();string output=p.StandardOutput.ReadToEnd();string err=p.StandardError.ReadToEnd();if(!p.WaitForExit(30000)||p.ExitCode!=0||!output.Contains("RUNTIME_OK"))throw new InvalidOperationException("Bundled Python failed: "+err);
@@ -235,7 +235,7 @@ internal sealed class WorkerForm:Form {
     readonly List<LogEntry> entries=new();
     internal static string FormatDuration(long seconds){if(seconds<0)seconds=0;long m=seconds/60,sec=seconds%60;return m>0?m+"m "+sec+"s":sec+"s";}
     string logFilter="همه"; bool showHistory;
-    Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh, jobRunning; long lastContactTick, lastMcpTick; string recipient="";
+    Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh; int activeJobCount; bool jobRunning=>activeJobCount>0; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(bool autostart=false){
         Text="Moory Desktop Worker";Theme.Apply(this);AutoScaleMode=AutoScaleMode.Dpi;
         var workArea=(Screen.PrimaryScreen?.WorkingArea)??new Rectangle(0,0,1366,720);
@@ -541,14 +541,14 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         entries.Add(e);if(entries.Count>1200)entries.RemoveAt(0);
         ShowEntry(e);
     }
-    void FinishJobRow(string title,bool ok,long? reportedSeconds){
+    void FinishJobRow(string title,bool ok,long? reportedSeconds,string? status=null){
         var e=entries.LastOrDefault(x=>x.Status=="در حال انجام"&&x.Title==title)
             ??entries.LastOrDefault(x=>x.Status=="در حال انجام");
         if(e==null){ // finish without a visible start (e.g. window reopened)
             e=new LogEntry{Time=DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),Title=title,StartedTick=Environment.TickCount64};
             entries.Add(e);ShowEntry(e);
         }
-        e.Status=ok?"انجام شد":"خطا";
+        e.Status=status??(ok?"انجام شد":"خطا");
         e.FinalSeconds=reportedSeconds??Math.Max(0,(Environment.TickCount64-e.StartedTick)/1000);
         if(e.Item!=null&&log.Items.Contains(e.Item)){e.Item.SubItems[1].Text=e.Status;e.Item.SubItems[2].Text=e.Message;e.Item.EnsureVisible();}
         else if(logFilter=="همه"||logFilter==e.Status)ShowEntry(e);
@@ -772,9 +772,10 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         else if(kind=="log"){
             string level=e.GetProperty("level").GetString()??"info";string msg=e.GetProperty("message").GetString()??"";
             string at=e.GetProperty("at").GetString()??"";
-            if(msg.StartsWith("شروع: ")){string title=msg.Substring(6);jobRunning=true;currentJob.Text="▶ "+title;currentJob.ForeColor=Theme.Accent;SetStatus("در حال انجام کار",Theme.Accent);StartJobRow(at,title);}
-            else if(msg.StartsWith("انجام شد: ")){var (title,sec)=SplitElapsed(msg.Substring(10));jobRunning=false;currentJob.Text="✓ "+title;currentJob.ForeColor=Theme.Accent;FinishJobRow(title,true,sec);}
-            else if(msg.StartsWith("ناموفق بود: ")){var (title,sec)=SplitElapsed(msg.Substring(12));jobRunning=false;currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;FinishJobRow(title,false,sec);}
+            if(msg.StartsWith("شروع: ")){string title=msg.Substring(6);activeJobCount++;currentJob.Text="▶ "+title;currentJob.ForeColor=Theme.Accent;SetStatus("در حال انجام کار",Theme.Accent);StartJobRow(at,title);}
+            else if(msg.StartsWith("انجام شد: ")){var (title,sec)=SplitElapsed(msg.Substring(10));activeJobCount=Math.Max(0,activeJobCount-1);if(activeJobCount==0)currentJob.Text="✓ "+title;currentJob.ForeColor=Theme.Accent;FinishJobRow(title,true,sec);}
+            else if(msg.StartsWith("ناموفق بود: ")){var (title,sec)=SplitElapsed(msg.Substring(12));activeJobCount=Math.Max(0,activeJobCount-1);if(activeJobCount==0)currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;FinishJobRow(title,false,sec);}
+            else if(msg.StartsWith("لغو شد: ")){var (title,sec)=SplitElapsed(msg.Substring(8));activeJobCount=Math.Max(0,activeJobCount-1);if(activeJobCount==0)currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;FinishJobRow(title,false,sec,"لغو شد");}
             else AddLog(at,level=="success"?"انجام شد":level=="error"?"خطا":"در حال انجام",msg);
         }
         else if(kind=="adapter_history"){history.BeginUpdate();history.Items.Clear();foreach(var row in e.GetProperty("rows").EnumerateArray()){var item=new ListViewItem(SizeText(row.GetProperty("received").GetInt64()));item.SubItems.Add(SizeText(row.GetProperty("sent").GetInt64()));item.SubItems.Add(row.GetProperty("day").GetString()??"");history.Items.Add(item);}history.EndUpdate();}

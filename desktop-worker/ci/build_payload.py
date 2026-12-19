@@ -47,7 +47,7 @@ def main():
    if not chunk:break
    out.write(chunk)
  if hashlib.sha256(nupkg.read_bytes()).hexdigest()!='56060654f7a552992cf27f64ac427001446f2c3f15b6acb41b1b8f38a75b5403':raise SystemExit('Python package hash mismatch')
- files=['lab-worker/desktop_agent.py','lab-worker/worker.py','lab-worker/worker_core.py','lab-worker/process_job.py','lab-worker/signed_exec.py','src/moory/lab_protocol.py','src/moory/__init__.py']
+ files=['lab-worker/desktop_agent.py','lab-worker/worker.py','lab-worker/worker_core.py','lab-worker/process_job.py','lab-worker/signed_exec.py','lab-worker/desktop_input.py','src/moory/lab_protocol.py','src/moory/__init__.py']
  with ZipFile(nupkg) as package,ZipFile(base/'app'/'payload.zip','w',ZIP_DEFLATED) as payload:
   for info in package.infolist():
    if not info.filename.startswith('tools/') or info.is_dir():continue

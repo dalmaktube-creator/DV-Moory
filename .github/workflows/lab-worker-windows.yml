@@ -27,7 +27,7 @@ jobs:
       - name: Test signed process execution on Windows
         run: |
           python -m pip install cryptography==45.0.5
-          python -m unittest discover -s desktop-worker/tests -p test_signed_exec.py -v
+          python -m unittest discover -s desktop-worker/tests -p 'test_*.py' -v
       - name: Build standalone installer (real key only on workflow_dispatch)
         env:
           # Public key only. Passed via env, never interpolated into the shell.
