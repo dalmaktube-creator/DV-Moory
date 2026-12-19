@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_STYLE = {"test_runtime_security.py", "test_static_security.py"}
-OUTSIDE_TESTS = {"desktop-worker/tests/test_signed_exec.py"}
+OUTSIDE_TESTS = {"desktop-worker/tests/test_signed_exec.py", "desktop-worker/tests/test_desktop_input.py"}
 # Production modules that happen to be named test_*.py; enumerated
 # explicitly so a new test file under src/ cannot hide behind a
 # blanket src/ exemption and silently never run.
