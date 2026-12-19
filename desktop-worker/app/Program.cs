@@ -244,6 +244,7 @@ internal sealed class WorkerForm:Form {
         stop.Enabled=false;
         ApplyResponsive();Resize+=(_,_)=>ApplyResponsive();
         LoadConfig();RefreshBanner();
+        Shown+=(_,_)=>ClampToWorkingArea();
         Shown+=async (_,_)=>{await LoadHistory();if(autostart&&key.Text.Length==64)await StartWorker();};
         adapter.DrawItem+=(_,e)=>{e.DrawBackground();using var bg=new SolidBrush(Theme.FieldBg);e.Graphics.FillRectangle(bg,e.Bounds);if(e.Index>=0)TextRenderer.DrawText(e.Graphics,adapter.Items[e.Index]?.ToString()??"",adapter.Font,new Rectangle(e.Bounds.X+8,e.Bounds.Y,e.Bounds.Width-16,e.Bounds.Height),Theme.Text,TextFormatFlags.Left|TextFormatFlags.VerticalCenter);};
         adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};
@@ -285,6 +286,13 @@ internal sealed class WorkerForm:Form {
         choose.Height=compact?28:36;
         pillsPanel?.PerformLayout();
         FitColumns();
+    }
+    // Never let the window extend past the working area of its screen
+    // (1366x768 VM console at 125% DPI included).
+    void ClampToWorkingArea(){
+        var wa=Screen.FromControl(this).WorkingArea;
+        if(Width>wa.Width||Height>wa.Height)Size=new Size(Math.Min(Width,wa.Width),Math.Min(Height,wa.Height));
+        Location=new Point(Math.Max(wa.Left,Math.Min(Left,wa.Right-Width)),Math.Max(wa.Top,Math.Min(Top,wa.Bottom-Height)));
     }
     void BrowseWorkspace(){using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;}
     void RefreshBanner(){
@@ -426,7 +434,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         logTab.Click+=(_,_)=>Select(false);histTab.Click+=(_,_)=>Select(true);
         tabs.Controls.Add(logTab);tabs.Controls.Add(histTab);bar.Controls.Add(tabs,1,0);
         grid.Controls.Add(bar,0,0);
-        log.Columns.Add("زمان",202);log.Columns.Add("وضعیت",142);log.Columns.Add("چه کاری انجام می‌شود؟",700);
+        log.Columns.Add("زمان",216);log.Columns.Add("وضعیت",142);log.Columns.Add("چه کاری انجام می‌شود؟",700);
         history.Columns.Add("دریافت",240);history.Columns.Add("ارسال",240);history.Columns.Add("روز",300);
         var images=new ImageList{ImageSize=new Size(1,36)};log.SmallImageList=images;history.SmallImageList=images;
         log.DrawSubItem+=DrawLogCell;history.DrawSubItem+=DrawHistoryCell;
@@ -440,7 +448,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; TableLayoutPanel? headPanel; TableLayoutPanel? trafficRow; Label? titleLabel; bool compactMode;
     Control BuildLogHead(){
         logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,BackColor=Color.Transparent,Margin=new Padding(0)};logHead.RowStyles.Add(new(SizeType.Percent,100));
-        logHead.ColumnStyles.Add(new(SizeType.Absolute,202));logHead.ColumnStyles.Add(new(SizeType.Absolute,142));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
+        logHead.ColumnStyles.Add(new(SizeType.Absolute,216));logHead.ColumnStyles.Add(new(SizeType.Absolute,142));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
         logHead.Controls.Add(new Label{Text="زمان",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);
         logHead.Controls.Add(new Label{Text="وضعیت",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter,RightToLeft=RightToLeft.Yes},1,0);
         logHead.Controls.Add(Rtl("چه کاری انجام می‌شود؟",Theme.Bold,Theme.Dim,ContentAlignment.MiddleLeft),2,0);
@@ -453,7 +461,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         FitColumns();
     }
     void FitColumns(){
-        if(log.Width>400)log.Columns[2].Width=Math.Max(220,log.Width-202-142-24);
+        if(log.Width>400)log.Columns[2].Width=Math.Max(220,log.Width-216-142-24);
         if(history.Width>400)history.Columns[2].Width=Math.Max(200,history.Width-240-240-24);
     }
     void DrawLogCell(object? sender,DrawListViewSubItemEventArgs e){
