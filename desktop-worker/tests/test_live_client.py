@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 _BASE = Path(__file__).resolve().parents[1] / "source"
 sys.path.insert(0, str(_BASE / "lab-worker"))
-sys.path.insert(0, str(_BASE))
+sys.path.insert(0, str(_BASE / "src"))
 import live_client  # noqa: E402
 from moory.lab_protocol import WSFrameDecoder, parse_binary_chunk, \
     parse_live_text  # noqa: E402
