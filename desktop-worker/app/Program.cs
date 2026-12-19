@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
@@ -16,7 +17,7 @@ internal static class Program {
         ApplicationConfiguration.Initialize();
         if(args.Length==1&&args[0]=="--ci-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){Environment.ExitCode=SelfTest.Run();return;}
         if(args.Length==1&&args[0]=="--ci-indicator-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){try{using var w=new WorkerForm();w.CiValidateIndicator();Environment.ExitCode=0;}catch(Exception e){try{File.AppendAllText(Path.Combine(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE_DIR")??Path.GetTempPath(),"selftest-error.txt"),e.ToString()+"\n");}catch{}Environment.ExitCode=1;}return;}
-        if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");var connected=new WorkerForm();connected.CiPreviewConnected();SelfTest.Capture(connected,"worker-connected.png");System.Threading.Thread.Sleep(6000);return;}
+        if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");var connected=new WorkerForm();connected.CiPreviewConnected();SelfTest.Capture(connected,"worker-connected.png");var small=new WorkerForm();small.CiPreviewConnected();small.ClientSize=new Size(1077,540);small.ApplyResponsiveForCapture();SelfTest.Capture(small,"worker-small.png");System.Threading.Thread.Sleep(6000);return;}
         if(args.Length==2&&args[0]=="--update"){Environment.ExitCode=Setup.Update(args[1]);return;}
         string exe = Environment.ProcessPath ?? "";
         if (Path.GetFileName(exe).Equals("MooryLabWorker.exe",StringComparison.OrdinalIgnoreCase))
@@ -62,7 +63,7 @@ internal class RoundedPanel:Panel {
 }
 internal class GradientButton:Button {
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color From{get;set;}=Theme.Green; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color To{get;set;}=Theme.GreenDark;
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public string Icon{get;set;}=""; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public int Radius{get;set;}=10; bool hover;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public string Icon{get;set;}=""; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public bool KeepColorWhenDisabled{get;set;} [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public int Radius{get;set;}=10; bool hover;
     public GradientButton(){FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;ForeColor=Color.White;Cursor=Cursors.Hand;DoubleBuffered=true;BackColor=Theme.Bg;}
     protected override void OnMouseEnter(EventArgs e){hover=true;Invalidate();base.OnMouseEnter(e);}
     protected override void OnMouseLeave(EventArgs e){hover=false;Invalidate();base.OnMouseLeave(e);}
@@ -70,10 +71,10 @@ internal class GradientButton:Button {
     protected override void OnPaint(PaintEventArgs e){
         var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
         var r=new Rectangle(0,0,Width-1,Height-1);using var path=Theme.Rounded(r,Radius);
-        Color a=Enabled?From:Color.FromArgb(51,65,85), b=Enabled?To:Color.FromArgb(38,50,68);
+        bool paintColor=Enabled||KeepColorWhenDisabled; Color a=paintColor?From:Color.FromArgb(51,65,85), b=paintColor?To:Color.FromArgb(38,50,68);
         if(hover&&Enabled){a=ControlPaint.Light(a,0.12f);b=ControlPaint.Light(b,0.12f);}
         using(var brush=new LinearGradientBrush(r,a,b,LinearGradientMode.Horizontal))g.FillPath(brush,path);
-        var textColor=Enabled?Color.White:Theme.Dim;
+        var textColor=paintColor?Color.White:Theme.Dim;
         TextRenderer.DrawText(g,Text,Font,r,textColor,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.RightToLeft);
         if(Icon.Length>0){var ir=new Rectangle(Width-52,0,40,Height);TextRenderer.DrawText(g,Icon,Font,ir,textColor,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);}
     }
@@ -214,7 +215,7 @@ internal sealed class WorkerForm:Form {
     readonly GradientButton start=new(){Text="شروع ارتباط",Icon="▶",From=Theme.Green,To=Theme.GreenDark,Font=new Font("Segoe UI",13f,FontStyle.Bold)},
         stop=new(){Text="توقف",Icon="❚❚",From=Theme.Gold,To=Theme.GoldDark,Font=new Font("Segoe UI",13f,FontStyle.Bold)},
         choose=new(){Text="انتخاب",From=Theme.Blue,To=Theme.BlueDark,BackColor=Theme.Surface,Font=Theme.Bold},
-        security=new(){Text="امنیت و دسترسی",Icon="⛨",From=Theme.Blue,To=Theme.BlueDark,Font=new Font("Segoe UI",13f,FontStyle.Bold)};
+        security=new(){Text="امنیت و دسترسی",Icon="⛨",From=Theme.Blue,To=Theme.BlueDark,KeepColorWhenDisabled=true,Font=new Font("Segoe UI",13f,FontStyle.Bold)};
     readonly ListView log=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
     readonly Label currentJob=new(){Text="کاری در حال اجرا نیست",Font=new Font("Segoe UI",12.5f,FontStyle.Bold),ForeColor=Theme.Accent,BackColor=Color.Transparent,TextAlign=ContentAlignment.MiddleCenter,Dock=DockStyle.Fill,AutoEllipsis=true,RightToLeft=RightToLeft.Yes};
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
@@ -226,10 +227,14 @@ internal sealed class WorkerForm:Form {
     string logFilter="همه"; bool showHistory;
     Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh, jobRunning; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(bool autostart=false){
-        Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1280,900);MinimumSize=new Size(1140,800);AutoScaleMode=AutoScaleMode.Dpi;
+        Text="Moory Desktop Worker";Theme.Apply(this);AutoScaleMode=AutoScaleMode.Dpi;
+        var workArea=(Screen.PrimaryScreen?.WorkingArea)??new Rectangle(0,0,1366,720);
+        double dpiScale=Math.Max(1.0,DeviceDpi/96.0);
+        ClientSize=FitClientSize(workArea,dpiScale);
+        MinimumSize=new Size(Math.Min(880,ClientSize.Width),Math.Min(520,ClientSize.Height));
         foreach(var f in new[]{origin,key,workspace}){f.RightToLeft=RightToLeft.No;f.TextAlign=HorizontalAlignment.Left;}adapter.RightToLeft=RightToLeft.No;
         Directory.CreateDirectory(data);recipient=LoadIdentity();EnsurePublicKey();workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
-        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(16,10,16,14),BackColor=Theme.Bg};
+        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(16,10,16,14),BackColor=Theme.Bg};layoutGrid=layout;
         layout.RowStyles.Add(new(SizeType.Absolute,84));layout.RowStyles.Add(new(SizeType.Absolute,74));
         layout.RowStyles.Add(new(SizeType.Absolute,344));layout.RowStyles.Add(new(SizeType.Percent,100));Controls.Add(layout);
         layout.Controls.Add(BuildHeader(),0,0);
@@ -237,6 +242,7 @@ internal sealed class WorkerForm:Form {
         layout.Controls.Add(BuildMiddle(),0,2);
         layout.Controls.Add(BuildLogPanel(),0,3);
         stop.Enabled=false;
+        ApplyResponsive();Resize+=(_,_)=>ApplyResponsive();
         LoadConfig();RefreshBanner();
         Shown+=async (_,_)=>{await LoadHistory();if(autostart&&key.Text.Length==64)await StartWorker();};
         adapter.DrawItem+=(_,e)=>{e.DrawBackground();using var bg=new SolidBrush(Theme.FieldBg);e.Graphics.FillRectangle(bg,e.Bounds);if(e.Index>=0)TextRenderer.DrawText(e.Graphics,adapter.Items[e.Index]?.ToString()??"",adapter.Font,new Rectangle(e.Bounds.X+8,e.Bounds.Y,e.Bounds.Width-16,e.Bounds.Height),Theme.Text,TextFormatFlags.Left|TextFormatFlags.VerticalCenter);};
@@ -246,6 +252,28 @@ internal sealed class WorkerForm:Form {
         start.Click+=async (_,_)=>await StartWorker();stop.Click+=async (_,_)=>await StopWorker();
         security.Click+=(_,_)=>{ShowSecurity();RefreshBanner();};
         FormClosing+=OnClosing;
+    }
+    // Largest client size that still fits the screen working area at the
+    // current DPI scale (1366x720 at 125% leaves about 1077x540 logical px).
+    internal static Size FitClientSize(Rectangle workArea,double dpiScale){
+        int w=Math.Min(1280,(int)(workArea.Width/dpiScale)-16);
+        int h=Math.Min(900,(int)(workArea.Height/dpiScale)-36);
+        return new Size(Math.Max(640,w),Math.Max(480,h));
+    }
+    // Compact rows on short/narrow screens so header pills, traffic,
+    // settings and the log all stay visible without clipping.
+    void ApplyResponsive(){
+        if(layoutGrid==null||formGrid==null)return;
+        bool compact=ClientSize.Height<700||ClientSize.Width<1150;
+        if(compact==compactMode&&layoutGrid.RowStyles[0].Height>0)return;
+        compactMode=compact;
+        layoutGrid.Padding=compact?new Padding(10,6,10,8):new Padding(16,10,16,14);
+        layoutGrid.RowStyles[0].Height=compact?58:84;
+        layoutGrid.RowStyles[1].Height=compact?52:74;
+        layoutGrid.RowStyles[2].Height=compact?256:344;
+        float[] rows=compact?new float[]{36,38,38,38,32}:new float[]{50,48,48,48,44};
+        for(int i=0;i<rows.Length;i++)formGrid.RowStyles[i].Height=rows[i];
+        FitColumns();
     }
     void BrowseWorkspace(){using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;}
     void RefreshBanner(){
@@ -329,7 +357,7 @@ internal sealed class WorkerForm:Form {
         middle.Controls.Add(actions,0,0);
         // Connection settings (right, wide).
         var panel=Theme.Panel(14);panel.Dock=DockStyle.Fill;
-        var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=4,RowCount=6};
+        var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=4,RowCount=6};formGrid=form;
         form.ColumnStyles.Add(new(SizeType.Percent,50));form.ColumnStyles.Add(new(SizeType.Absolute,118));
         form.ColumnStyles.Add(new(SizeType.Percent,50));form.ColumnStyles.Add(new(SizeType.Absolute,118));
         form.RowStyles.Add(new(SizeType.Absolute,50));form.RowStyles.Add(new(SizeType.Absolute,48));
@@ -387,7 +415,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         logTab.Click+=(_,_)=>Select(false);histTab.Click+=(_,_)=>Select(true);
         tabs.Controls.Add(logTab);tabs.Controls.Add(histTab);bar.Controls.Add(tabs,1,0);
         grid.Controls.Add(bar,0,0);
-        log.Columns.Add("زمان",180);log.Columns.Add("وضعیت",160);log.Columns.Add("چه کاری انجام می‌شود؟",700);
+        log.Columns.Add("زمان",202);log.Columns.Add("وضعیت",142);log.Columns.Add("چه کاری انجام می‌شود؟",700);
         history.Columns.Add("دریافت",240);history.Columns.Add("ارسال",240);history.Columns.Add("روز",300);
         var images=new ImageList{ImageSize=new Size(1,36)};log.SmallImageList=images;history.SmallImageList=images;
         log.DrawSubItem+=DrawLogCell;history.DrawSubItem+=DrawHistoryCell;
@@ -398,10 +426,10 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         grid.Controls.Add(host,0,2);
         panel.Controls.Add(grid);return panel;
     }
-    TableLayoutPanel? logHead;
+    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; bool compactMode;
     Control BuildLogHead(){
         logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,BackColor=Color.Transparent,Margin=new Padding(0)};logHead.RowStyles.Add(new(SizeType.Percent,100));
-        logHead.ColumnStyles.Add(new(SizeType.Absolute,180));logHead.ColumnStyles.Add(new(SizeType.Absolute,160));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
+        logHead.ColumnStyles.Add(new(SizeType.Absolute,202));logHead.ColumnStyles.Add(new(SizeType.Absolute,142));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
         logHead.Controls.Add(new Label{Text="زمان",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);
         logHead.Controls.Add(new Label{Text="وضعیت",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter,RightToLeft=RightToLeft.Yes},1,0);
         logHead.Controls.Add(Rtl("چه کاری انجام می‌شود؟",Theme.Bold,Theme.Dim,ContentAlignment.MiddleLeft),2,0);
@@ -414,7 +442,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         FitColumns();
     }
     void FitColumns(){
-        if(log.Width>400)log.Columns[2].Width=Math.Max(240,log.Width-180-160-24);
+        if(log.Width>400)log.Columns[2].Width=Math.Max(220,log.Width-202-142-24);
         if(history.Width>400)history.Columns[2].Width=Math.Max(200,history.Width-240-240-24);
     }
     void DrawLogCell(object? sender,DrawListViewSubItemEventArgs e){
@@ -443,8 +471,11 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         TextRenderer.DrawText(g,e.SubItem?.Text??"",Theme.LogFont,r,e.ColumnIndex==2?Theme.Text:Theme.Dim,
             TextFormatFlags.Right|TextFormatFlags.VerticalCenter|TextFormatFlags.RightToLeft);
     }
+    internal static string FormatLogTime(string time)
+        =>DateTimeOffset.TryParse(time,out var parsed)?parsed.ToString("yyyy-MM-dd HH:mm:ss",CultureInfo.InvariantCulture):time.Replace("T"," ");
     void AddLog(string time,string status,string message){
         if(status=="خروجی")return; // raw command output never fills the log
+        time=FormatLogTime(time);
         if(message.Length>180)message=message.Substring(0,180)+"…";
         entries.Add((time,status,message));if(entries.Count>1200)entries.RemoveAt(0);
         if(logFilter!="همه"&&status!=logFilter)return;
@@ -462,6 +493,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(d.ShowDialog(this)!=DialogResult.OK)return;
         try{File.WriteAllLines(d.FileName,entries.Select(e=>$"{e.Time} | {e.Status} | {e.Message}"),Encoding.UTF8);}catch{MessageBox.Show("ذخیرهٔ فعالیت‌ها ناموفق بود.");}
     }
+    internal void ApplyResponsiveForCapture(){if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1")ApplyResponsive();}
     internal void CiPreviewConnected(){if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")!="1")return;using var a=JsonDocument.Parse("{\"kind\":\"contact\"}");ApplyEvent(a.RootElement);using var b=JsonDocument.Parse("{\"kind\":\"mcp_status\",\"value\":\"available\"}");ApplyEvent(b.RootElement);
         using var t=JsonDocument.Parse("{\"kind\":\"adapter_traffic\",\"today_sent\":6039798,\"today_received\":811745689,\"session_sent\":73463,\"session_received\":266870}");ApplyEvent(t.RootElement);
         AddLog("2026-12-19 14:32:18","در حال انجام","شروع: بررسی وضعیت و مشخصات ماشین مجازی");
@@ -486,6 +518,14 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         using var jobDone=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:46:00\",\"level\":\"success\",\"message\":\"انجام شد: دانلود نصب‌کننده جدید داخل ماشین (60 ثانیه)\"}");ApplyEvent(jobDone.RootElement);
         if(jobRunning)throw new InvalidOperationException("job must clear after finish");
         if(!remember.Checked||!allowTests.Checked||!allowSignedExec)throw new InvalidOperationException("permissions must default on");
+        var fitted=FitClientSize(new Rectangle(0,0,1366,720),1.25);
+        if(fitted.Width>1093||fitted.Height>576)throw new InvalidOperationException("window must fit 1366x768 at 125% DPI");
+        if(MinimumSize.Width>880||MinimumSize.Height>520)throw new InvalidOperationException("minimum size too large for VM screen");
+        SetInputsEnabled(false);
+        if(security.Enabled||!security.KeepColorWhenDisabled)throw new InvalidOperationException("security button must stay blue while running");
+        SetInputsEnabled(true);
+        AddLog("2026-12-19T08:04:12+03:30","انجام شد","زمان خوانا");
+        if(entries[^1].Time!="2026-12-19 08:04:12")throw new InvalidOperationException("log time must be complete and readable");
     }
     void CheckContactFreshness(){
         // While a job runs the worker does not poll, so no fresh contact is

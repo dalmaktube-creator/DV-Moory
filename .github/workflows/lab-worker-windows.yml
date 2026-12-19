@@ -48,7 +48,7 @@ jobs:
           if (Test-Path $errFile) { Get-Content $errFile }
           if ($p.ExitCode -ne 0) { throw "Installer/GUI smoke test failed: $($p.ExitCode)" }
           Write-Host 'Installer, bundled Python, and GUI startup smoke test passed.'
-          foreach ($name in @('setup.png','worker.png','worker-connected.png')) {
+          foreach ($name in @('setup.png','worker.png','worker-connected.png','worker-small.png')) {
             $path = Join-Path $env:MOORY_CI_CAPTURE_DIR $name
             if (-not (Test-Path $path)) { throw "Capture not produced: $name" }
             $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
