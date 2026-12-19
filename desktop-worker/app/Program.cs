@@ -30,7 +30,7 @@ internal static class Program {
 }
 internal static class Theme {
     public static readonly Color Bg=Color.FromArgb(9,15,27), Surface=Color.FromArgb(15,24,40), Raised=Color.FromArgb(21,34,54),
-        Field=Color.FromArgb(17,28,45), Border=Color.FromArgb(36,55,80), Text=Color.FromArgb(233,241,250), Dim=Color.FromArgb(148,170,196),
+        FieldBg=Color.FromArgb(17,28,45), Border=Color.FromArgb(36,55,80), Text=Color.FromArgb(233,241,250), Dim=Color.FromArgb(148,170,196),
         Accent=Color.FromArgb(45,212,191), Green=Color.FromArgb(34,197,94), GreenDark=Color.FromArgb(13,148,102),
         Blue=Color.FromArgb(59,130,246), BlueDark=Color.FromArgb(29,92,216), Gold=Color.FromArgb(245,158,11), GoldDark=Color.FromArgb(202,116,4),
         Red=Color.FromArgb(248,113,113);
@@ -38,7 +38,7 @@ internal static class Theme {
         Bold=new("Segoe UI",10.5f,FontStyle.Bold), Big=new("Segoe UI",12f,FontStyle.Bold), LogFont=new("Segoe UI",12f);
     public static GradientButton Button(string text, Color color) => new() {Text=text, From=color, To=color, AutoSize=true, Padding=new Padding(18,8,18,8), Font=Bold, Margin=new Padding(6)};
     public static Label Label(string text, Font? font=null, Color? color=null) => new() {Text=text, AutoSize=true, Font=font??Body, ForeColor=color??Text, BackColor=Color.Transparent, Margin=new Padding(4)};
-    public static TextBox Field(bool secret=false) => new() {BorderStyle=BorderStyle.None, BackColor=Field, ForeColor=Text, Font=new Font("Segoe UI",11f), UseSystemPasswordChar=secret};
+    public static TextBox Field(bool secret=false) => new() {BorderStyle=BorderStyle.None, BackColor=FieldBg, ForeColor=Text, Font=new Font("Segoe UI",11f), UseSystemPasswordChar=secret};
     public static RoundedPanel Panel(int pad=16) => new() {Fill=Surface, Stroke=Border, Padding=new Padding(pad), Margin=new Padding(6)};
     // Window frame stays LTR so the minimize/maximize/close buttons sit on the
     // right like the approved design; Persian content is laid out RTL manually.
@@ -203,7 +203,7 @@ internal static class Setup {
 }
 internal sealed class WorkerForm:Form {
     readonly TextBox origin=Theme.Field(), key=Theme.Field(true), workspace=Theme.Field();
-    readonly ComboBox adapter=new(){DropDownStyle=ComboBoxStyle.DropDownList,BackColor=Theme.Field,ForeColor=Theme.Text,Font=new Font("Segoe UI",11f),Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat};
+    readonly ComboBox adapter=new(){DropDownStyle=ComboBoxStyle.DropDownList,BackColor=Theme.FieldBg,ForeColor=Theme.Text,Font=new Font("Segoe UI",11f),Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat};
     readonly System.Windows.Forms.Timer networkTimer=new(){Interval=3000}, connectionTimer=new(){Interval=2000};
     readonly System.Threading.SemaphoreSlim stdinGate=new(1,1);
     // Permissions default ON (owner decision); saved choices still win.
@@ -297,7 +297,7 @@ internal sealed class WorkerForm:Form {
         panel.Controls.Add(row);return panel;
     }
     Control FieldBox(string icon,TextBox box,Control? extra=null){
-        var shell=new RoundedPanel{Fill=Theme.Field,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(38,7,12,7)};
+        var shell=new RoundedPanel{Fill=Theme.FieldBgBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(38,7,12,7)};
         box.Dock=DockStyle.Fill;shell.Controls.Add(box);
         var glyph=new Label{Text=icon,Font=new Font("Segoe UI",12f),ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Width=30,Dock=DockStyle.Left,TextAlign=ContentAlignment.MiddleCenter};
         shell.Controls.Add(glyph);
@@ -349,7 +349,7 @@ internal sealed class WorkerForm:Form {
         eye.Click+=(_,_)=>{key.UseSystemPasswordChar=!key.UseSystemPasswordChar;};
         form.Controls.Add(FieldBox("",key,eye),0,3);
         form.Controls.Add(Rtl("کلید Worker",Theme.Body,Theme.Dim),1,3);
-        var adapterShell=new RoundedPanel{Fill=Theme.Field,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(8,6,8,6)};
+        var adapterShell=new RoundedPanel{Fill=Theme.FieldBgBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(8,6,8,6)};
         adapterShell.Controls.Add(adapter);form.Controls.Add(adapterShell,2,3);
         form.Controls.Add(Rtl("آداپتور شبکه",Theme.Body,Theme.Dim),3,3);
         var bottom=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3};
