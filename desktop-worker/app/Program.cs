@@ -63,7 +63,7 @@ internal class RoundedPanel:Panel {
 internal class GradientButton:Button {
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color From{get;set;}=Theme.Green; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public Color To{get;set;}=Theme.GreenDark;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public string Icon{get;set;}=""; [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public int Radius{get;set;}=10; bool hover;
-    public GradientButton(){FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;ForeColor=Color.White;Cursor=Cursors.Hand;DoubleBuffered=true;BackColor=Color.Transparent;}
+    public GradientButton(){FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;ForeColor=Color.White;Cursor=Cursors.Hand;DoubleBuffered=true;BackColor=Theme.Bg;}
     protected override void OnMouseEnter(EventArgs e){hover=true;Invalidate();base.OnMouseEnter(e);}
     protected override void OnMouseLeave(EventArgs e){hover=false;Invalidate();base.OnMouseLeave(e);}
     protected override void OnEnabledChanged(EventArgs e){Invalidate();base.OnEnabledChanged(e);}
@@ -82,7 +82,7 @@ internal class ToggleSwitch:Control {
     bool isChecked=true;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)] public bool Checked{get=>isChecked;set{if(isChecked!=value){isChecked=value;Invalidate();CheckedChanged?.Invoke(this,EventArgs.Empty);}}}
     public event EventHandler? CheckedChanged;
-    public ToggleSwitch(){Size=new Size(54,30);Cursor=Cursors.Hand;DoubleBuffered=true;BackColor=Color.Transparent;}
+    public ToggleSwitch(){Size=new Size(54,30);Cursor=Cursors.Hand;DoubleBuffered=true;BackColor=Theme.Raised;}
     protected override void OnClick(EventArgs e){if(Enabled)Checked=!Checked;base.OnClick(e);}
     protected override void OnEnabledChanged(EventArgs e){Invalidate();base.OnEnabledChanged(e);}
     protected override void OnPaint(PaintEventArgs e){
@@ -213,7 +213,7 @@ internal sealed class WorkerForm:Form {
         sessionFlow=Theme.Label("↓ —    ↑ —",Theme.Big), updated=Theme.Label("آخرین به‌روزرسانی: —",Theme.Small,Theme.Dim);
     readonly GradientButton start=new(){Text="شروع ارتباط",Icon="▶",From=Theme.Green,To=Theme.GreenDark,Font=new Font("Segoe UI",13f,FontStyle.Bold)},
         stop=new(){Text="توقف",Icon="❚❚",From=Theme.Gold,To=Theme.GoldDark,Font=new Font("Segoe UI",13f,FontStyle.Bold)},
-        choose=new(){Text="انتخاب",From=Theme.Blue,To=Theme.BlueDark,Font=Theme.Bold},
+        choose=new(){Text="انتخاب",From=Theme.Blue,To=Theme.BlueDark,BackColor=Theme.Surface,Font=Theme.Bold},
         security=new(){Text="امنیت و دسترسی",Icon="⛨",From=Theme.Blue,To=Theme.BlueDark,Font=new Font("Segoe UI",13f,FontStyle.Bold)};
     readonly ListView log=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
     readonly Label currentJob=new(){Text="کاری در حال اجرا نیست",Font=new Font("Segoe UI",12.5f,FontStyle.Bold),ForeColor=Theme.Accent,BackColor=Color.Transparent,TextAlign=ContentAlignment.MiddleCenter,Dock=DockStyle.Fill};
@@ -285,7 +285,7 @@ internal sealed class WorkerForm:Form {
         row.ColumnStyles.Add(new(SizeType.Percent,30));row.ColumnStyles.Add(new(SizeType.Percent,17));
         row.ColumnStyles.Add(new(SizeType.Percent,20));row.ColumnStyles.Add(new(SizeType.Percent,17));row.ColumnStyles.Add(new(SizeType.Percent,16));
         var upd=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.LeftToRight,WrapContents=false};
-        var refresh=new GradientButton{Text="↻",From=Theme.Raised,To=Theme.Raised,Font=Theme.Bold,Width=36,Height=34,Margin=new Padding(2,8,6,0)};
+        var refresh=new GradientButton{Text="↻",From=Theme.Raised,To=Theme.Raised,BackColor=Theme.Surface,Font=Theme.Bold,Width=36,Height=34,Margin=new Padding(2,8,6,0)};
         refresh.Click+=async (_,_)=>{if(agent!=null)await SampleAdapter();else await LoadHistory();};
         updated.Margin=new Padding(0,14,0,0);upd.Controls.Add(updated);upd.Controls.Add(refresh);row.Controls.Add(upd,0,0);
         row.Controls.Add(Cluster("نشست",sessionFlow),1,0);
@@ -374,7 +374,7 @@ internal sealed class WorkerForm:Form {
         var bar=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};
         bar.ColumnStyles.Add(new(SizeType.Percent,100));bar.ColumnStyles.Add(new(SizeType.AutoSize));
         var tools=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Margin=new Padding(0,4,0,0)};
-        GradientButton Tool(string glyph,string tip){var b=new GradientButton{Text=glyph,From=Theme.Raised,To=Theme.Raised,Font=Theme.Bold,Width=42,Height=36,Margin=new Padding(3,0,3,0)};new ToolTip().SetToolTip(b,tip);return b;}
+        GradientButton Tool(string glyph,string tip){var b=new GradientButton{Text=glyph,From=Theme.Raised,To=Theme.Raised,BackColor=Theme.Surface,Font=Theme.Bold,Width=42,Height=36,Margin=new Padding(3,0,3,0)};new ToolTip().SetToolTip(b,tip);return b;}
         var clear=Tool("🗑","پاک‌کردن فعالیت‌ها");clear.Click+=(_,_)=>{entries.Clear();log.Items.Clear();};
         var export=Tool("↓","ذخیرهٔ فعالیت‌ها");export.Click+=(_,_)=>ExportLog();
         var filter=Tool("▼","پالایهٔ وضعیت");filter.Click+=(_,_)=>CycleFilter();
@@ -382,8 +382,8 @@ internal sealed class WorkerForm:Form {
         tools.Controls.Add(new Label{Text="···",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=true,Margin=new Padding(8,8,0,0)});
         bar.Controls.Add(tools,0,0);
         var tabs=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.RightToLeft,WrapContents=false,Margin=new Padding(0,4,0,0)};
-        var logTab=new GradientButton{Text="فعالیت و کارها",From=Theme.Raised,To=Theme.Raised,Font=Theme.Bold,Width=150,Height=38,Radius=18,Margin=new Padding(3,0,3,0)};
-        var histTab=new GradientButton{Text="ترافیک",From=Theme.Surface,To=Theme.Surface,Font=Theme.Bold,Width=100,Height=38,Radius=18,Margin=new Padding(3,0,3,0)};
+        var logTab=new GradientButton{Text="فعالیت و کارها",From=Theme.Raised,To=Theme.Raised,BackColor=Theme.Surface,Font=Theme.Bold,Width=150,Height=38,Radius=18,Margin=new Padding(3,0,3,0)};
+        var histTab=new GradientButton{Text="ترافیک",From=Theme.Surface,To=Theme.Surface,BackColor=Theme.Surface,Font=Theme.Bold,Width=100,Height=38,Radius=18,Margin=new Padding(3,0,3,0)};
         void Select(bool hist){
             showHistory=hist;log.Visible=!hist;history.Visible=hist;
             logTab.From=logTab.To=hist?Theme.Surface:Theme.Raised;histTab.From=histTab.To=hist?Theme.Raised:Theme.Surface;
