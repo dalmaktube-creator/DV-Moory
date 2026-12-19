@@ -16,15 +16,16 @@ internal static class Program {
         if(args.Length==1&&args[0]=="--ci-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){Environment.ExitCode=SelfTest.Run();return;}
         if(args.Length==1&&args[0]=="--ci-indicator-selftest"&&Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")=="1"){try{using var w=new WorkerForm();w.CiValidateIndicator();Environment.ExitCode=0;}catch{Environment.ExitCode=1;}return;}
         if(args.Length==1&&args[0]=="--ci-capture"&&Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1"){SelfTest.Capture(new WorkerForm(),"worker.png");var connected=new WorkerForm();connected.CiPreviewConnected();SelfTest.Capture(connected,"worker-connected.png");System.Threading.Thread.Sleep(6000);return;}
+        if(args.Length==2&&args[0]=="--update"){Environment.ExitCode=Setup.Update(args[1]);return;}
         string exe = Environment.ProcessPath ?? "";
         if (Path.GetFileName(exe).Equals("MooryLabWorker.exe",StringComparison.OrdinalIgnoreCase))
-            RunSingleWorker();
+            RunSingleWorker(args.Contains("--autostart"));
         else Application.Run(new InstallForm());
     }
-    static void RunSingleWorker(){
+    static void RunSingleWorker(bool autostart=false){
         using var gate=new System.Threading.Mutex(true,@"Local\MooryLabWorker-Window",out bool first);
         if(!first){MessageBox.Show("پنجرهٔ ورکر از قبل باز است.");return;}
-        try{Application.Run(new WorkerForm());}finally{gate.ReleaseMutex();}
+        try{Application.Run(new WorkerForm(autostart));}finally{gate.ReleaseMutex();}
     }
 }
 internal static class Theme {
@@ -84,6 +85,27 @@ internal static class SelfTest {
     }
 }
 internal static class Setup {
+    public static int Update(string dest){
+        try{
+            dest=Path.GetFullPath(dest);string parent=Directory.GetParent(dest)?.FullName??throw new InvalidOperationException();
+            string stage=Path.Combine(parent,".moory-update-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(stage);
+            try{
+                using Stream input=Assembly.GetExecutingAssembly().GetManifestResourceStream("Moory.Payload")??throw new InvalidOperationException();
+                using var zip=new ZipArchive(input,ZipArchiveMode.Read);
+                foreach(var entry in zip.Entries){
+                    if(entry.FullName.EndsWith('/'))continue;
+                    string output=Path.GetFullPath(Path.Combine(stage,entry.FullName.Replace('/',Path.DirectorySeparatorChar)));
+                    if(!output.StartsWith(stage+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException();
+                    Directory.CreateDirectory(Path.GetDirectoryName(output)!);using var read=entry.Open();using var write=new FileStream(output,FileMode.CreateNew);read.CopyTo(write);
+                }
+                File.Copy(Environment.ProcessPath!,Path.Combine(stage,"MooryLabWorker.exe"),false);
+                string backup=dest+"-backup-"+DateTime.Now.ToString("yyyyMMddHHmmss");
+                if(Directory.Exists(dest))Directory.Move(dest,backup);
+                try{Directory.Move(stage,dest);}catch{if(Directory.Exists(backup)&&!Directory.Exists(dest))Directory.Move(backup,dest);throw;}
+            }catch{if(Directory.Exists(stage))Directory.Delete(stage,true);throw;}
+            return 0;
+        }catch{return 1;}
+    }
     public static bool Install(string dest){
         var parent=Directory.GetParent(dest)?.FullName??throw new InvalidOperationException();Directory.CreateDirectory(parent);
         string stage=Path.Combine(parent,".moory-install-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(stage);
@@ -124,7 +146,7 @@ internal sealed class WorkerForm:Form {
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.Nonclickable,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.Body};
     readonly string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MooryLabWorker");
     Process? agent; bool closing, allowSignedExec, contactFresh, mcpFresh; long lastContactTick, lastMcpTick; string recipient="";
-    public WorkerForm(){
+    public WorkerForm(bool autostart=false){
         Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1110,860);MinimumSize=new Size(1000,780);
         foreach(var f in new[]{origin,key,workspace}){f.RightToLeft=RightToLeft.No;f.TextAlign=HorizontalAlignment.Left;}adapter.RightToLeft=RightToLeft.No;log.RightToLeft=RightToLeft.Yes;Directory.CreateDirectory(data); recipient=LoadIdentity(); EnsurePublicKey(); workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Padding=new Padding(14),BackColor=Theme.Bg};
@@ -149,7 +171,7 @@ internal sealed class WorkerForm:Form {
         var tabs=new TabControl{Dock=DockStyle.Fill,Font=Theme.Body};var logTab=new TabPage("فعالیت و کارها") {BackColor=Theme.Surface};var histTab=new TabPage("ترافیک") {BackColor=Theme.Surface};
         log.HeaderStyle=ColumnHeaderStyle.None;log.Columns.Add("زمان",120);log.Columns.Add("وضعیت",110);log.Columns.Add("چه کاری انجام می‌شود؟",760);var logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,BackColor=Theme.Raised};logHead.ColumnStyles.Add(new(SizeType.Absolute,120));logHead.ColumnStyles.Add(new(SizeType.Absolute,110));logHead.ColumnStyles.Add(new(SizeType.Percent,100));foreach(var h in new[]{"زمان","وضعیت","چه کاری انجام می‌شود؟"}){var hl=Theme.Label(h,Theme.Bold,Theme.Dim);hl.Dock=DockStyle.Fill;hl.TextAlign=ContentAlignment.MiddleRight;logHead.Controls.Add(hl);}history.Columns.Add("روز",220);history.Columns.Add("ارسال",200);history.Columns.Add("دریافت",200);logTab.Controls.Add(log);layout.Controls.Add(logHead,0,3);histTab.Controls.Add(history);tabs.TabPages.Add(histTab);tabs.TabPages.Add(logTab);tabs.SelectedTab=logTab;layout.Controls.Add(tabs,0,4);
         stop.Enabled=false;
-        LoadConfig();Shown+=async (_,_)=>await LoadHistory();adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();
+        LoadConfig();Shown+=async (_,_)=>{await LoadHistory();if(autostart&&key.Text.Length==64)await StartWorker();};adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();
         choose.Click+=(_,_)=>{using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;};
         start.Click+=async (_,_)=>await StartWorker();stop.Click+=async (_,_)=>await StopWorker();security.Click+=(_,_)=>ShowSecurity();
         FormClosing+=OnClosing;
