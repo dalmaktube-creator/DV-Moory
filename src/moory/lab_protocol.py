@@ -15,7 +15,7 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-MAX_MESSAGE_BYTES = 131072
+MAX_MESSAGE_BYTES = 262144
 MAX_CLOCK_SKEW_SECONDS = 60
 _ID = re.compile(r"[a-f0-9]{32}\Z")
 _HEX_MAC = re.compile(r"[a-f0-9]{64}\Z")

@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 from .lab_protocol import decode_job, ProtocolError
 
-MAX_RESULT = 131072
+MAX_RESULT = 262144
 MAX_JOBS = 1000
 LEASE_SECONDS = 960  # Exceeds the 900 s signed-exec v2 timeout (and 120 s tests) plus result transfer/cleanup.
 CONTROL_LEASE_SECONDS = 60  # Emergency control must finish fast or be retried by a fresh claim.

@@ -9,7 +9,7 @@ validate_actions(actions) -> list[dict]
     (no Windows calls), never mutates the input, and never echoes typed
     text back in error messages.
 
-perform(actions, screenshot=True, region=None, max_width=1280) -> dict
+perform(actions, screenshot=True, region=None, max_width=1600) -> dict
     Validate, then execute the actions on the interactive Windows desktop
     via SendInput, then optionally capture a JPEG screenshot.
     Returns {"ok": True, "actions_performed": int,
@@ -18,10 +18,10 @@ perform(actions, screenshot=True, region=None, max_width=1280) -> dict
     where screenshot is {"format": "jpeg", "mime": "image/jpeg",
     "encoding": "base64", "data": <base64 str>, "width", "height",
     "bytes": <jpeg byte count>, "region": {...}, "scale": float}.
-    The base64 payload is kept at or below ~90_000 characters by lowering
+    The base64 payload is kept at or below ~170_000 characters by lowering
     JPEG quality and, if needed, shrinking the image.
 
-capture_screenshot(region=None, max_width=1280) -> dict
+capture_screenshot(region=None, max_width=1600) -> dict
     Screenshot only, same dict shape as perform()'s "screenshot" value.
 
 Actions (list of dicts, exact key sets; unknown/missing keys are rejected)
@@ -98,9 +98,9 @@ MAX_SCROLL_NOTCHES = 100
 MAX_KEYS_PER_COMBO = 6
 _COORD_MIN, _COORD_MAX = -65_536, 65_535
 
-SCREENSHOT_MAX_B64 = 90_000  # characters of base64, "about 90 KB"
+SCREENSHOT_MAX_B64 = 170_000  # characters of base64; text stays readable
 _JPEG_MAX_BYTES = SCREENSHOT_MAX_B64 * 3 // 4
-_JPEG_QUALITIES = (80, 65, 50, 38, 26, 16)
+_JPEG_QUALITIES = (88, 80, 72, 64, 54, 44, 34, 24, 16)
 _MIN_SCREENSHOT_WIDTH = 240
 
 _BUTTONS = ("left", "right", "middle")
@@ -798,7 +798,7 @@ def _save_jpeg(gdiplus, ole32, kernel32, image, clsid, quality: int) -> bytes:
 
 def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
                           max_width: int) -> tuple[bytes, int, int]:
-    """Encode HBITMAP as JPEG with base64 length <= ~90k chars.
+    """Encode HBITMAP as JPEG with base64 length <= ~170k chars.
 
     Lowers quality first, then shrinks width in steps, until it fits.
     Returns (jpeg_bytes, width, height).
@@ -858,7 +858,7 @@ def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
             if target_w <= _MIN_SCREENSHOT_WIDTH:
                 raise DesktopInputError(
                     "screenshot could not be compressed under the size budget")
-            target_w = max(_MIN_SCREENSHOT_WIDTH, int(target_w * 0.7))
+            target_w = max(_MIN_SCREENSHOT_WIDTH, int(target_w * 0.85))
     finally:
         if image:
             gdiplus.GdipDisposeImage(image)
@@ -910,7 +910,7 @@ def _capture(win, region: dict, max_width: int) -> dict:
     }
 
 
-def capture_screenshot(region=None, max_width: int = 1280) -> dict:
+def capture_screenshot(region=None, max_width: int = 1600) -> dict:
     """Capture the full virtual screen or ``region`` as budgeted JPEG."""
     region = _validate_region(region)
     max_width = _validate_max_width(max_width)
@@ -996,7 +996,7 @@ def _action_points(action: dict) -> list[tuple[int, int]]:
 
 
 def perform(actions, screenshot: bool = True, region=None,
-            max_width: int = 1280) -> dict:
+            max_width: int = 1600) -> dict:
     """Execute ``actions`` on the Windows desktop, then screenshot.
 
     All coordinates and the region are bounds-checked against the virtual
