@@ -284,8 +284,8 @@ internal sealed class WorkerForm:Form {
         responsiveTier=tier;
         layoutGrid.Padding=tier==0?new Padding(16,10,16,14):tier==1?new Padding(12,8,12,10):new Padding(10,6,10,8);
         layoutGrid.RowStyles[0].Height=tier==0?84:tier==1?64:54;
-        layoutGrid.RowStyles[1].Height=tier==0?74:tier==1?66:56;
-        layoutGrid.RowStyles[2].Height=tier==0?344:tier==1?282:230;
+        layoutGrid.RowStyles[1].Height=tier==0?74:tier==1?66:62;
+        layoutGrid.RowStyles[2].Height=tier==0?344:tier==1?282:222;
         if(trafficRow!=null){float[] cols=tier==0?new float[]{23,22,23,15,17}:new float[]{26,21,22,14,17};for(int i=0;i<cols.Length;i++)trafficRow.ColumnStyles[i].Width=cols[i];}
         updated.Font=tier==2?new Font("Segoe UI",8f):tier==1?new Font("Segoe UI",8.5f):Theme.Small;
         float[] rows=tier==0?new float[]{50,48,48,48,44}:tier==1?new float[]{42,40,40,40,32}:new float[]{34,32,32,32,24};
@@ -293,10 +293,15 @@ internal sealed class WorkerForm:Form {
         if(trafficPanel!=null)trafficPanel.Padding=new Padding(tier==0?8:4);
         if(settingsPanel!=null)settingsPanel.Padding=new Padding(tier==0?14:tier==1?10:6);
         if(logPanel!=null)logPanel.Padding=new Padding(tier==0?10:6);
-        if(logGrid!=null){logGrid.RowStyles[0].Height=tier==0?46:tier==1?40:34;logGrid.RowStyles[1].Height=tier==0?34:tier==1?28:24;}
+        if(logGrid!=null){logGrid.RowStyles[0].Height=tier==0?46:tier==1?42:42;logGrid.RowStyles[1].Height=tier==0?34:tier==1?28:24;}
         if(titleLabel!=null)titleLabel.Font=tier==0?Theme.Title:tier==1?new Font("Segoe UI",16.5f,FontStyle.Bold):new Font("Segoe UI",15f,FontStyle.Bold);
         if(subtitleLabel!=null)subtitleLabel.Visible=tier<2;
         if(settingsSubtitle!=null)settingsSubtitle.Visible=tier<2;
+        if(titlesGrid!=null){titlesGrid.RowStyles[0].Height=tier==2?100:58;titlesGrid.RowStyles[1].Height=tier==2?0:42;}
+        if(titleLabel!=null)titleLabel.TextAlign=tier==2?ContentAlignment.MiddleLeft:ContentAlignment.BottomLeft;
+        if(headTextsGrid!=null){headTextsGrid.RowStyles[0].Height=tier==2?100:58;headTextsGrid.RowStyles[1].Height=tier==2?0:42;}
+        if(trafficTitleLabel!=null){trafficTitleLabel.Font=tier==2?new Font("Segoe UI",11f,FontStyle.Bold):new Font("Segoe UI",13f,FontStyle.Bold);trafficTitleLabel.Margin=new Padding(2,tier==2?14:12,2,0);}
+        if(trafficRow!=null)foreach(Control c in trafficRow.Controls)if(c is TableLayoutPanel box&&box.Controls.Count>0&&box.Controls[0] is Label cap)cap.Font=tier==2?new Font("Segoe UI",8.5f):Theme.Small;
         if(autoLabelField!=null)autoLabelField.Font=tier==2?new Font("Segoe UI",8.5f):Theme.Small;
         var trafficFont=tier==0?Theme.Big:tier==1?new Font("Segoe UI",10.5f,FontStyle.Bold):new Font("Segoe UI",9.5f,FontStyle.Bold);
         todayTotal.Font=todayFlow.Font=sessionFlow.Font=trafficFont;
@@ -331,7 +336,7 @@ internal sealed class WorkerForm:Form {
         var logo=new RoundedPanel{Fill=Theme.GreenDark,Stroke=Theme.Green,Radius=14,Width=54,Height=54,Margin=new Padding(0,8,8,8),Dock=DockStyle.Fill};
         logo.Controls.Add(new Label{Text="M",Font=new Font("Segoe UI",23f,FontStyle.Bold|FontStyle.Italic),ForeColor=Color.White,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
         left.Controls.Add(logo,0,0);
-        var titles=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
+        var titles=titlesGrid=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         titles.RowStyles.Add(new(SizeType.Percent,58));titles.RowStyles.Add(new(SizeType.Percent,42));
         titleLabel=new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft};titles.Controls.Add(titleLabel,0,0);
         subtitleLabel=new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.TopLeft};titles.Controls.Add(subtitleLabel,0,1);
@@ -366,7 +371,7 @@ internal sealed class WorkerForm:Form {
         row.Controls.Add(Cluster("مجموع امروز",todayTotal),3,0);
         var title=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.RightToLeft,WrapContents=false};
         title.Controls.Add(new Label{Text="▥",Font=new Font("Segoe UI",15f,FontStyle.Bold),ForeColor=Theme.Accent,BackColor=Color.Transparent,AutoSize=true,Margin=new Padding(6,12,2,0)});
-        title.Controls.Add(new Label{Text="ترافیک امروز",Font=new Font("Segoe UI",13f,FontStyle.Bold),ForeColor=Theme.Text,BackColor=Color.Transparent,AutoSize=true,Margin=new Padding(2,12,2,0),RightToLeft=RightToLeft.Yes});
+        trafficTitleLabel=new Label{Text="ترافیک امروز",Font=new Font("Segoe UI",13f,FontStyle.Bold),ForeColor=Theme.Text,BackColor=Color.Transparent,AutoSize=true,Margin=new Padding(2,12,2,0),RightToLeft=RightToLeft.Yes};title.Controls.Add(trafficTitleLabel);
         row.Controls.Add(title,4,0);
         panel.Controls.Add(row);return panel;
     }
@@ -407,7 +412,7 @@ internal sealed class WorkerForm:Form {
         form.RowStyles.Add(new(SizeType.Absolute,50));form.RowStyles.Add(new(SizeType.Absolute,48));
         form.RowStyles.Add(new(SizeType.Absolute,48));form.RowStyles.Add(new(SizeType.Absolute,48));
         form.RowStyles.Add(new(SizeType.Absolute,44));form.RowStyles.Add(new(SizeType.Percent,100));
-        var headTexts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=new Padding(0)};
+        var headTexts=headTextsGrid=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=new Padding(0)};
         headTexts.RowStyles.Add(new(SizeType.Percent,58));headTexts.RowStyles.Add(new(SizeType.Percent,42));
         headTexts.Controls.Add(Rtl("تنظیمات اتصال",new Font("Segoe UI",13.5f,FontStyle.Bold),Theme.Text,ContentAlignment.BottomLeft),0,0);
         settingsSubtitle=Rtl("پیکربندی سرور و فضای کاری",Theme.Small,Theme.Dim,ContentAlignment.TopLeft);headTexts.Controls.Add(settingsSubtitle,0,1);
@@ -470,7 +475,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         grid.Controls.Add(host,0,2);
         panel.Controls.Add(grid);return panel;
     }
-    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; TableLayoutPanel? headPanel; TableLayoutPanel? trafficRow; Label? titleLabel; Label? subtitleLabel; Label? settingsSubtitle; Label? autoLabelField; int responsiveTier=-1;
+    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; TableLayoutPanel? headPanel; TableLayoutPanel? trafficRow; Label? titleLabel; Label? subtitleLabel; Label? settingsSubtitle; Label? autoLabelField; TableLayoutPanel? titlesGrid; TableLayoutPanel? headTextsGrid; Label? trafficTitleLabel; int responsiveTier=-1;
     Control BuildLogHead(){
         logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,BackColor=Color.Transparent,Margin=new Padding(0)};logHead.RowStyles.Add(new(SizeType.Percent,100));
         logHead.ColumnStyles.Add(new(SizeType.Absolute,216));logHead.ColumnStyles.Add(new(SizeType.Absolute,142));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
