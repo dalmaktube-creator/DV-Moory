@@ -145,7 +145,7 @@ internal static class SelfTest {
         try{
             shortcut=Setup.Install(root);
             var checkInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};checkInfo.ArgumentList.Add("--ci-indicator-selftest");using(var check=Process.Start(checkInfo)??throw new InvalidOperationException()){if(!check.WaitForExit(30000)||check.ExitCode!=0)throw new InvalidOperationException("Indicator selftest failed");}
-            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/desktop_input.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
+            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/desktop_input.py","lab-worker/desktop_fast.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
                 if(!File.Exists(Path.Combine(root,f.Replace('/',Path.DirectorySeparatorChar))))throw new FileNotFoundException(f);
             var info=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};info.ArgumentList.Add("-c");info.ArgumentList.Add("import ssl,sqlite3; print('RUNTIME_OK')");
             using var p=Process.Start(info)??throw new InvalidOperationException();string output=p.StandardOutput.ReadToEnd();string err=p.StandardError.ReadToEnd();if(!p.WaitForExit(30000)||p.ExitCode!=0||!output.Contains("RUNTIME_OK"))throw new InvalidOperationException("Bundled Python failed: "+err);

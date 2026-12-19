@@ -119,8 +119,12 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
     title=job.get('title') if isinstance(job.get('title'),str) and job['title'].strip() else defaults.get(action,'انجام کار نامشخص داخل ماشین مجازی')
     if action in ('exec_signed','desktop_signed'):
         try:
-            signed_title=json.loads(job.get('payload','')).get('title')
+            payload_obj=json.loads(job.get('payload',''))
+            signed_title=payload_obj.get('title')
             if isinstance(signed_title,str) and signed_title.strip():title=signed_title.strip()
+            else:
+                fast_titles={'list_windows':'خواندن فهرست پنجره‌های باز ماشین مجازی','window_state':'خواندن وضعیت و ساختار یک پنجره ماشین مجازی','element_action':'انجام عمل روی یک المان پنجره ماشین مجازی','run_steps':'اجرای دسته حرکت روی دسکتاپ ماشین مجازی'}
+                if payload_obj.get('kind') in fast_titles:title=fast_titles[payload_obj['kind']]
         except (ValueError,AttributeError):pass
     if action not in defaults:action='unknown'
     identity=hashlib.sha256(json.dumps(job,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
@@ -152,10 +156,14 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
                                     with active_lock:event=active_jobs.get(target)
                                     if event is not None:event.set()
                                     return {'cancel_target':target,'active':event is not None}
-                                if obj['kind']!='desktop':raise ValueError('invalid control kind')
-                                import desktop_input
                                 interactive_until=time.monotonic()+120
-                                return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'])
+                                if obj['kind']=='desktop':
+                                    import desktop_input
+                                    return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'])
+                                if obj['kind'] in ('list_windows','window_state','element_action','run_steps'):
+                                    import desktop_fast
+                                    return desktop_fast.handle(obj)
+                                raise ValueError('invalid control kind')
                             output=signed_exec.execute_control(db,job,exec_config['public'],exec_config['recipient'],handler)
                     finally:db.close()
                 else:

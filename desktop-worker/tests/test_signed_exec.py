@@ -128,6 +128,26 @@ class SignedExecution(unittest.TestCase):
   self.assertTrue(out['ok'])
   bad=self.control('desktop',timeout=31)
   with self.assertRaises(signed_exec.SignedExecError):signed_exec.validate(bad['payload'],bad['signature'],self.public,self.recipient)
+
+ def fast(self,kind,**override):
+  now=int(time.time());data={'version':3,'id':uuid.uuid4().hex,'recipient':self.recipient,'issued':now,'expires':now+300,'timeout':55,'kind':kind}
+  defaults={'list_windows':{'limit':50},'window_state':{'hwnd':None,'max_elements':250,'max_depth':12,'screenshot':True,'max_width':1600},'element_action':{'token':'s00000001:2','action':'type','text':'سلام','screenshot':False,'max_width':1600},'run_steps':{'steps':[{'type':'wait','ms':0}],'observe':'both','hwnd':None,'max_elements':250,'max_depth':12,'max_width':1600,'delay_ms':0}}
+  data.update(defaults[kind]);data.update(override);job=self.signed(data);job['action']='desktop_signed';return job
+ def test_fast_desktop_kinds_validate_and_redact_receipt(self):
+  for kind in ('list_windows','window_state','element_action','run_steps'):
+   job=self.fast(kind)
+   obj=signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
+   self.assertEqual(obj['kind'],kind)
+  handler=Mock(return_value={'ok':True,'screenshot':{'data':'SECRET_IMAGE'}})
+  out=signed_exec.execute_control(self.db,self.fast('element_action'),self.public,self.recipient,handler)
+  self.assertTrue(out['ok']);handler.assert_called_once()
+  stored=self.db.execute('SELECT result FROM signed_receipts').fetchone()[0]
+  self.assertNotIn('SECRET_IMAGE',stored);self.assertNotIn('سلام',stored)
+ def test_fast_desktop_validation_caps(self):
+  bad=[self.fast('list_windows',limit=101),self.fast('window_state',max_elements=501),self.fast('window_state',hwnd=-1),self.fast('element_action',token='bad'),self.fast('element_action',action='click',text='x'),self.fast('element_action',text='x'*2001),self.fast('run_steps',steps=[]),self.fast('run_steps',steps=[{'type':'wait','ms':0}]*65),self.fast('run_steps',observe='everything'),self.fast('run_steps',delay_ms=2001),self.fast('run_steps',timeout=56)]
+  for job in bad:
+   with self.assertRaises(signed_exec.SignedExecError):
+    signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
  def test_cancel_event_kills_process(self):
   import threading
   event=threading.Event();threading.Timer(0.3,event.set).start()

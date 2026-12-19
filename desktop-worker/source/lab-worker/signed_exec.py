@@ -53,11 +53,15 @@ def validate(payload,signature,public,recipient,now=None):
     if not isinstance(obj,dict) or type(obj.get('version')) is not int or obj['version'] not in (1,2,3):raise SignedExecError('invalid fields')
     if obj['version']==3:
         kind=obj.get('kind')
-        if kind not in ('exec','desktop','cancel'):raise SignedExecError('invalid fields')
+        if kind not in ('exec','desktop','cancel','list_windows','window_state','element_action','run_steps'):raise SignedExecError('invalid fields')
         fields={'version','id','recipient','issued','expires','timeout','kind'}
         if kind=='exec':fields|={'argv','cwd','stdin','env'}
         elif kind=='desktop':fields|={'actions','screenshot','region','max_width'}
-        else:fields|={'target_job_id'}
+        elif kind=='cancel':fields|={'target_job_id'}
+        elif kind=='list_windows':fields|={'limit'}
+        elif kind=='window_state':fields|={'hwnd','max_elements','max_depth','screenshot','max_width'}
+        elif kind=='element_action':fields|={'token','action','text','screenshot','max_width'}
+        else:fields|={'steps','observe','hwnd','max_elements','max_depth','max_width','delay_ms'}
     else:
         kind='exec'
         fields={'version','id','recipient','issued','expires','argv','cwd','timeout'}
@@ -70,7 +74,7 @@ def validate(payload,signature,public,recipient,now=None):
     if not isinstance(obj['id'],str) or not _ID.fullmatch(obj['id']):raise SignedExecError('invalid request id')
     if not isinstance(recipient,str) or not _ID.fullmatch(recipient) or obj['recipient']!=recipient:raise SignedExecError('incorrect recipient')
     now=int(time.time()) if now is None else now
-    max_timeout=180 if obj['version']==1 else 30 if kind in ('desktop','cancel') else 900
+    max_timeout=180 if obj['version']==1 else 30 if kind in ('desktop','cancel') else 55 if kind in ('list_windows','window_state','element_action','run_steps') else 900
     if any(type(obj[k]) is not int for k in ('issued','expires','timeout')) or not 1<=obj['timeout']<=max_timeout:raise SignedExecError('invalid time')
     if obj['issued']>now+60 or obj['expires']<now or obj['expires']<=obj['issued'] or obj['expires']-obj['issued']>1800:raise SignedExecError('expired request')
     if kind=='exec':
@@ -86,7 +90,31 @@ def validate(payload,signature,public,recipient,now=None):
         if type(obj['screenshot']) is not bool:raise SignedExecError('invalid desktop screenshot')
         if obj['region'] is not None and (not isinstance(obj['region'],dict) or set(obj['region'])!={'x','y','width','height'} or any(type(obj['region'][k]) is not int for k in obj['region'])):raise SignedExecError('invalid desktop region')
         if type(obj['max_width']) is not int or not 320<=obj['max_width']<=1920:raise SignedExecError('invalid desktop width')
-    elif not isinstance(obj['target_job_id'],str) or not _ID.fullmatch(obj['target_job_id']):raise SignedExecError('invalid cancel target')
+    elif kind=='cancel':
+        if not isinstance(obj['target_job_id'],str) or not _ID.fullmatch(obj['target_job_id']):raise SignedExecError('invalid cancel target')
+    elif kind in ('list_windows','window_state','element_action','run_steps'):
+        # Shape and caps only; deep validation (step contents, token
+        # liveness, typed-text rules) happens in desktop_fast before
+        # anything runs, and its errors never echo typed text.
+        def _int(name,lo,hi):
+            if type(obj[name]) is not int or not lo<=obj[name]<=hi:raise SignedExecError('invalid fast desktop field')
+        def _hwnd():
+            if obj['hwnd'] is not None and (type(obj['hwnd']) is not int or not 0<obj['hwnd']<2**63):raise SignedExecError('invalid fast desktop hwnd')
+        if kind=='list_windows':_int('limit',1,100)
+        elif kind=='window_state':
+            _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',320,1920)
+            if type(obj['screenshot']) is not bool:raise SignedExecError('invalid fast desktop screenshot')
+        elif kind=='element_action':
+            if not isinstance(obj['token'],str) or not re.fullmatch(r's[0-9a-f]{8}:[0-9]{1,4}',obj['token']):raise SignedExecError('invalid element token')
+            if obj['action'] not in ('click','type','focus'):raise SignedExecError('invalid element action')
+            if not isinstance(obj['text'],str) or len(obj['text'])>2000:raise SignedExecError('invalid element text')
+            if obj['action']!='type' and obj['text']:raise SignedExecError('invalid element text')
+            _int('max_width',320,1920)
+            if type(obj['screenshot']) is not bool:raise SignedExecError('invalid fast desktop screenshot')
+        else:
+            if not isinstance(obj['steps'],list) or not 1<=len(obj['steps'])<=64:raise SignedExecError('invalid run_steps steps')
+            if obj['observe'] not in ('none','screenshot','window_state','both'):raise SignedExecError('invalid run_steps observe')
+            _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',320,1920);_int('delay_ms',0,2000)
     return obj
 
 def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None,cancel_event=None):
@@ -219,7 +247,7 @@ def execute_control(db:sqlite3.Connection, job:dict, public:dict, recipient:str,
     an explicit not-rerun error instead of the original image/result.
     """
     obj=validate(job['payload'],job['signature'],public,recipient,now)
-    if obj.get('kind') not in ('desktop','cancel'):raise SignedExecError('not a control request')
+    if obj.get('kind') not in ('desktop','cancel','list_windows','window_state','element_action','run_steps'):raise SignedExecError('not a control request')
     digest=hashlib.sha256(job['payload'].encode('utf-8')).hexdigest()
     db.execute('CREATE TABLE IF NOT EXISTS signed_receipts(id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, result TEXT, expires INTEGER NOT NULL)');db.commit()
     row=db.execute('SELECT digest,state,result FROM signed_receipts WHERE id=?',(obj['id'],)).fetchone()
