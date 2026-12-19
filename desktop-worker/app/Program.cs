@@ -103,7 +103,7 @@ internal class StatusPill:RoundedPanel {
         Controls.Add(Dot);Controls.Add(Caption);
         Caption.TextChanged+=(_,_)=>Fit();Fit();
     }
-    void Fit(){Width=Caption.Right+16;}
+    void Fit(){Width=Caption.Right+30;}
     public void Tint(Color color){
         Dot.ForeColor=color;Caption.ForeColor=color;
         Fill=color==Theme.Accent?Color.FromArgb(7,54,44):color==Theme.Red?Color.FromArgb(66,18,24):color==Theme.Gold?Color.FromArgb(66,45,8):Theme.Raised;
@@ -348,7 +348,7 @@ internal sealed class WorkerForm:Form {
     Control ToggleRow(ToggleSwitch toggle,string title,string subtitle){
         var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(8,2,8,2)};row.RowStyles.Add(new(SizeType.Percent,100));
         row.ColumnStyles.Add(new(SizeType.Percent,100));row.ColumnStyles.Add(new(SizeType.Absolute,64));
-        var texts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
+        var texts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=new Padding(0)};
         texts.RowStyles.Add(new(SizeType.Percent,55));texts.RowStyles.Add(new(SizeType.Percent,45));
         texts.Controls.Add(Rtl(title,Theme.Bold,Theme.Text,ContentAlignment.BottomLeft),0,0);
         texts.Controls.Add(Rtl(subtitle,Theme.Small,Theme.Dim,ContentAlignment.TopLeft),0,1);
@@ -374,7 +374,7 @@ internal sealed class WorkerForm:Form {
         form.RowStyles.Add(new(SizeType.Absolute,50));form.RowStyles.Add(new(SizeType.Absolute,48));
         form.RowStyles.Add(new(SizeType.Absolute,48));form.RowStyles.Add(new(SizeType.Absolute,48));
         form.RowStyles.Add(new(SizeType.Absolute,44));form.RowStyles.Add(new(SizeType.Percent,100));
-        var headTexts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
+        var headTexts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=new Padding(0)};
         headTexts.RowStyles.Add(new(SizeType.Percent,58));headTexts.RowStyles.Add(new(SizeType.Percent,42));
         headTexts.Controls.Add(Rtl("تنظیمات اتصال",new Font("Segoe UI",13.5f,FontStyle.Bold),Theme.Text,ContentAlignment.BottomLeft),0,0);
         headTexts.Controls.Add(Rtl("پیکربندی سرور و فضای کاری",Theme.Small,Theme.Dim,ContentAlignment.TopLeft),0,1);
@@ -391,8 +391,8 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         form.Controls.Add(Rtl("آداپتور شبکه",Theme.Body,Theme.Dim),3,3);
         choose.Width=110;choose.Height=36;choose.Anchor=AnchorStyles.Left;choose.Margin=new Padding(4,2,4,2);
         form.Controls.Add(choose,1,4);
-        var strip=new RoundedPanel{Fill=Theme.Raised,Stroke=Theme.Border,Radius=11,Dock=DockStyle.Fill,Margin=new Padding(2,4,2,2)};
-        var stripRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};stripRow.RowStyles.Add(new(SizeType.Percent,100));
+        var strip=new RoundedPanel{Fill=Theme.Raised,Stroke=Theme.Border,Radius=11,Dock=DockStyle.Fill,Margin=new Padding(2,2,2,0)};
+        var stripRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(0)};stripRow.RowStyles.Add(new(SizeType.Percent,100));
         stripRow.ColumnStyles.Add(new(SizeType.Percent,50));stripRow.ColumnStyles.Add(new(SizeType.Percent,50));
         stripRow.Controls.Add(ToggleRow(remember,"یادآوری امن کلید در حساب ویندوز","ذخیرهٔ امن با رمزنگاری ویندوز"),0,0);
         stripRow.Controls.Add(ToggleRow(allowTests,"اجازهٔ اجرای تست پروژه (اختیاری)","اجرای تست در محیط ایزوله"),1,0);
