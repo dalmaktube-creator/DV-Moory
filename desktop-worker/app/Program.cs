@@ -224,7 +224,7 @@ internal sealed class WorkerForm:Form {
     readonly string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MooryLabWorker");
     readonly List<(string Time,string Status,string Message)> entries=new();
     string logFilter="همه"; bool showHistory;
-    Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh; long lastContactTick, lastMcpTick; string recipient="";
+    Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh, jobRunning; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(bool autostart=false){
         Text="Moory Desktop Worker";Theme.Apply(this);ClientSize=new Size(1280,900);MinimumSize=new Size(1140,800);AutoScaleMode=AutoScaleMode.Dpi;
         foreach(var f in new[]{origin,key,workspace}){f.RightToLeft=RightToLeft.No;f.TextAlign=HorizontalAlignment.Left;}adapter.RightToLeft=RightToLeft.No;
@@ -444,6 +444,8 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
             TextFormatFlags.Right|TextFormatFlags.VerticalCenter|TextFormatFlags.RightToLeft);
     }
     void AddLog(string time,string status,string message){
+        if(status=="خروجی")return; // raw command output never fills the log
+        if(message.Length>180)message=message.Substring(0,180)+"…";
         entries.Add((time,status,message));if(entries.Count>1200)entries.RemoveAt(0);
         if(logFilter!="همه"&&status!=logFilter)return;
         var item=new ListViewItem(time);item.SubItems.Add(status);item.SubItems.Add(message);
@@ -475,13 +477,24 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         using var err=JsonDocument.Parse("{\"kind\":\"status\",\"value\":\"retrying\"}");ApplyEvent(err.RootElement);if(connectionCard.Text!="VM: قطع"||connectionDot.ForeColor!=Theme.Red)throw new InvalidOperationException("failed indicator");
         using var ok=JsonDocument.Parse("{\"kind\":\"mcp_status\",\"value\":\"available\"}");ApplyEvent(ok.RootElement);if(mcpCard.Text!="MCP: در دسترس"||mcpDot.ForeColor!=Theme.Accent)throw new InvalidOperationException("MCP indicator");
         lastMcpTick=Environment.TickCount64-31000;CheckContactFreshness();if(mcpCard.Text!="MCP: نامشخص"||mcpDot.ForeColor!=Theme.Gold)throw new InvalidOperationException("MCP stale indicator");
+        int before=entries.Count;
+        using var raw=JsonDocument.Parse("{\"kind\":\"process_output\",\"message\":\"1234567890 repeated download progress\"}");ApplyEvent(raw.RootElement);
+        if(entries.Count!=before)throw new InvalidOperationException("raw output must not enter log");
+        using var jobStart=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:45:00\",\"level\":\"info\",\"message\":\"شروع: دانلود نصب‌کننده جدید داخل ماشین\"}");ApplyEvent(jobStart.RootElement);
+        lastContactTick=Environment.TickCount64-60000;CheckContactFreshness();
+        if(connectionCard.Text!="VM: در حال انجام کار"||connectionDot.ForeColor!=Theme.Accent)throw new InvalidOperationException("running job indicator");
+        using var jobDone=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:46:00\",\"level\":\"success\",\"message\":\"انجام شد: دانلود نصب‌کننده جدید داخل ماشین (60 ثانیه)\"}");ApplyEvent(jobDone.RootElement);
+        if(jobRunning)throw new InvalidOperationException("job must clear after finish");
         if(!remember.Checked||!allowTests.Checked||!allowSignedExec)throw new InvalidOperationException("permissions must default on");
     }
     void CheckContactFreshness(){
-        if(contactFresh && Environment.TickCount64-lastContactTick>20000){contactFresh=false;SetStatus("نامشخص",Theme.Gold);}
+        // While a job runs the worker does not poll, so no fresh contact is
+        // expected; that is "working", not an unknown/disconnected state.
+        if(jobRunning)SetStatus("در حال انجام کار",Theme.Accent);
+        else if(contactFresh && Environment.TickCount64-lastContactTick>20000){contactFresh=false;SetStatus("نامشخص",Theme.Gold);}
         if(mcpFresh && Environment.TickCount64-lastMcpTick>30000){mcpFresh=false;SetMcpStatus("نامشخص",Theme.Gold);}
     }
-    void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;SetStatus("متصل",Theme.Accent);}
+    void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;SetStatus(jobRunning?"در حال انجام کار":"متصل",Theme.Accent);}
     void SetMcpStatus(string text,Color color){mcpCard.Text="MCP: "+text;mcpPill.Tint(color);}
     sealed class AdapterChoice{public required NetworkInterface Interface; public override string ToString(){int index=0;try{index=Interface.GetIPProperties().GetIPv4Properties()?.Index??0;}catch{}return index>0?Interface.Name+"  ("+index+")":Interface.Name;}}
     string AdapterId=>(adapter.SelectedItem as AdapterChoice)?.Interface.Id??"";
@@ -572,12 +585,12 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
             updated.Text="آخرین به‌روزرسانی: همین حالا";
         }
         else if(kind=="adapter_error"){AddLog(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),"خطا","ثبت ترافیک آداپتور متوقف شد؛ تنظیمات شبکه را بررسی کنید.");}
-        else if(kind=="process_output"){string text=(e.GetProperty("message").GetString()??"").Replace("\r"," ").Replace("\n","  ");AddLog(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),"خروجی",text);}
+        else if(kind=="process_output"){} // ignore raw command output by design
         else if(kind=="log"){
             string level=e.GetProperty("level").GetString()??"info";string msg=e.GetProperty("message").GetString()??"";
-            if(msg.StartsWith("شروع: ")){currentJob.Text="▶ "+msg.Substring(6);currentJob.ForeColor=Theme.Accent;}
-            else if(msg.StartsWith("انجام شد: ")){currentJob.Text="✓ "+msg.Substring(10);currentJob.ForeColor=Theme.Accent;}
-            else if(msg.StartsWith("ناموفق بود: ")){currentJob.Text="✕ "+msg.Substring(12);currentJob.ForeColor=Theme.Red;}
+            if(msg.StartsWith("شروع: ")){jobRunning=true;currentJob.Text="▶ "+msg.Substring(6);currentJob.ForeColor=Theme.Accent;SetStatus("در حال انجام کار",Theme.Accent);}
+            else if(msg.StartsWith("انجام شد: ")){jobRunning=false;currentJob.Text="✓ "+msg.Substring(10);currentJob.ForeColor=Theme.Accent;}
+            else if(msg.StartsWith("ناموفق بود: ")){jobRunning=false;currentJob.Text="✕ "+msg.Substring(12);currentJob.ForeColor=Theme.Red;}
             AddLog(e.GetProperty("at").GetString()??"",level=="success"?"انجام شد":level=="error"?"خطا":"در حال انجام",msg);
         }
         else if(kind=="adapter_history"){history.BeginUpdate();history.Items.Clear();foreach(var row in e.GetProperty("rows").EnumerateArray()){var item=new ListViewItem(SizeText(row.GetProperty("received").GetInt64()));item.SubItems.Add(SizeText(row.GetProperty("sent").GetInt64()));item.SubItems.Add(row.GetProperty("day").GetString()??"");history.Items.Add(item);}history.EndUpdate();}

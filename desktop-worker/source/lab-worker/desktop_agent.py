@@ -103,6 +103,7 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
     if action not in ('device_info','list_files','read_text','write_text','run_tests','exec_signed'): action='unknown'
     identity=hashlib.sha256(json.dumps(job,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
     cached=stats.pending_results.get(job['id'])
+    started=time.monotonic()
     if cached:
         if cached[0]!=identity:raise ValueError('job identity mismatch')
         output=cached[1];succeeded=output.get('ok') is True
@@ -114,7 +115,10 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
             if action=='exec_signed':
                 if not exec_config or not exec_config.get('enabled'): raise WorkerError('signed execution disabled')
                 if set(job) not in ({'id','action','payload','signature'},{'id','action','payload','signature','title'}): raise WorkerError('invalid execution job')
-                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t,stdin='',env=None:signed_exec.run_process(a,c,t,on_output=lambda text:emit('process_output',message=text),stdin=stdin,env=env))
+                # Raw command output is captured for the result only and is
+                # never streamed to the UI log; the log shows the Persian
+                # title plus start/finish/error and a short summary.
+                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t,stdin='',env=None:signed_exec.run_process(a,c,t,stdin=stdin,env=env))
             else:
                 result=execute(root,job,allow_tests=allow_tests)
                 if action=='device_info' and exec_config:
@@ -127,7 +131,8 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
         stats.pending_results[job['id']]=(identity,output)
     send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
     del stats.pending_results[job['id']]
-    stats.event('success' if succeeded else 'error',('انجام شد: ' if succeeded else 'ناموفق بود: ')+title)
+    elapsed=max(0,round(time.monotonic()-started))
+    stats.event('success' if succeeded else 'error',('انجام شد: ' if succeeded else 'ناموفق بود: ')+title+f' ({elapsed} ثانیه)')
     return True
 
 def listen():
