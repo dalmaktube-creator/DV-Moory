@@ -736,7 +736,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
                 for(int i=0;i<50&&agent!=null;i++)await Task.Delay(200);
                 if(agent!=null){try{agent.Kill(true);}catch{}for(int i=0;i<25&&agent!=null;i++)await Task.Delay(200);}
             }
-            await Task.Delay(2000);
+            await Task.Delay(5000);
             if(!manualStop&&!closing&&autoRestart.Checked&&agent==null)await StartWorker();
         }catch{}finally{restarting=false;}
     }
