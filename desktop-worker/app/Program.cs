@@ -206,7 +206,7 @@ internal static class Setup {
 internal sealed class WorkerForm:Form {
     readonly TextBox origin=Theme.Field(), key=Theme.Field(true), workspace=Theme.Field();
     readonly ComboBox adapter=new(){DropDownStyle=ComboBoxStyle.DropDownList,BackColor=Theme.FieldBg,ForeColor=Theme.Text,Font=new Font("Segoe UI",11f),Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat,DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=30};
-    readonly System.Windows.Forms.Timer networkTimer=new(){Interval=3000}, connectionTimer=new(){Interval=2000};
+    readonly System.Windows.Forms.Timer networkTimer=new(){Interval=3000}, connectionTimer=new(){Interval=2000}, logTimer=new(){Interval=250};
     readonly System.Threading.SemaphoreSlim stdinGate=new(1,1);
     // Permissions default ON (owner decision); saved choices still win.
     readonly ToggleSwitch remember=new(){Checked=true}, allowTests=new(){Checked=true};
@@ -223,7 +223,13 @@ internal sealed class WorkerForm:Form {
     Label connectionCard=>vmPill.Caption; Label connectionDot=>vmPill.Dot;
     Label mcpCard=>mcpPill.Caption; Label mcpDot=>mcpPill.Dot;
     readonly string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MooryLabWorker");
-    readonly List<(string Time,string Status,string Message)> entries=new();
+    // One row per job: the row is created when the job starts, its timer
+    // ticks live beside the fixed Persian title, and the same row flips to
+    // انجام شد / خطا with the timer frozen at the final duration.
+    sealed class LogEntry{public string Time="";public string Status="";public string Title="";public long StartedTick;public long? FinalSeconds;public ListViewItem? Item;
+        public string Message=>FinalSeconds is long f?Title+" ("+FormatDuration(f)+")":Status=="در حال انجام"&&StartedTick>0?Title+" ("+FormatDuration((Environment.TickCount64-StartedTick)/1000)+")":Title;}
+    readonly List<LogEntry> entries=new();
+    internal static string FormatDuration(long seconds){if(seconds<0)seconds=0;long m=seconds/60,sec=seconds%60;return m>0?m+"m "+sec+"s":sec+"s";}
     string logFilter="همه"; bool showHistory;
     Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh, jobRunning; long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(bool autostart=false){
@@ -248,7 +254,7 @@ internal sealed class WorkerForm:Form {
         Shown+=async (_,_)=>{await LoadHistory();if(autostart&&key.Text.Length==64)await StartWorker();};
         adapter.DrawItem+=(_,e)=>{e.DrawBackground();using var bg=new SolidBrush(Theme.FieldBg);e.Graphics.FillRectangle(bg,e.Bounds);if(e.Index>=0)TextRenderer.DrawText(e.Graphics,adapter.Items[e.Index]?.ToString()??"",adapter.Font,new Rectangle(e.Bounds.X+8,e.Bounds.Y,e.Bounds.Width-16,e.Bounds.Height),Theme.Text,TextFormatFlags.Left|TextFormatFlags.VerticalCenter);};
         adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};
-        networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();
+        networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();logTimer.Tick+=(_,_)=>TickLogTimers();logTimer.Start();
         choose.Click+=(_,_)=>BrowseWorkspace();
         start.Click+=async (_,_)=>await StartWorker();stop.Click+=async (_,_)=>await StopWorker();
         security.Click+=(_,_)=>{ShowSecurity();RefreshBanner();};
@@ -492,19 +498,57 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     }
     internal static string FormatLogTime(string time)
         =>DateTimeOffset.TryParse(time,out var parsed)?parsed.ToString("yyyy-MM-dd HH:mm:ss",CultureInfo.InvariantCulture):time.Replace("T"," ");
+    ListViewItem MakeItem(LogEntry e){var item=new ListViewItem(e.Time);item.SubItems.Add(e.Status);item.SubItems.Add(e.Message);e.Item=item;return item;}
+    void ShowEntry(LogEntry e){
+        if(logFilter!="همه"&&e.Status!=logFilter)return;
+        log.Items.Add(MakeItem(e));if(log.Items.Count>1200)log.Items.RemoveAt(0);e.Item?.EnsureVisible();
+    }
     void AddLog(string time,string status,string message){
         if(status=="خروجی")return; // raw command output never fills the log
-        time=FormatLogTime(time);
         if(message.Length>180)message=message.Substring(0,180)+"…";
-        entries.Add((time,status,message));if(entries.Count>1200)entries.RemoveAt(0);
-        if(logFilter!="همه"&&status!=logFilter)return;
-        var item=new ListViewItem(time);item.SubItems.Add(status);item.SubItems.Add(message);
-        log.Items.Add(item);if(log.Items.Count>1200)log.Items.RemoveAt(0);item.EnsureVisible();
+        var e=new LogEntry{Time=FormatLogTime(time),Status=status,Title=message};
+        entries.Add(e);if(entries.Count>1200)entries.RemoveAt(0);
+        ShowEntry(e);
+    }
+    // Job rows: created once at start; finish updates the same row.
+    void StartJobRow(string time,string title){
+        if(title.Length>180)title=title.Substring(0,180)+"…";
+        var e=new LogEntry{Time=FormatLogTime(time),Status="در حال انجام",Title=title,StartedTick=Environment.TickCount64};
+        entries.Add(e);if(entries.Count>1200)entries.RemoveAt(0);
+        ShowEntry(e);
+    }
+    void FinishJobRow(string title,bool ok,long? reportedSeconds){
+        var e=entries.LastOrDefault(x=>x.Status=="در حال انجام"&&x.Title==title)
+            ??entries.LastOrDefault(x=>x.Status=="در حال انجام");
+        if(e==null){ // finish without a visible start (e.g. window reopened)
+            e=new LogEntry{Time=DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),Title=title,StartedTick=Environment.TickCount64};
+            entries.Add(e);ShowEntry(e);
+        }
+        e.Status=ok?"انجام شد":"خطا";
+        e.FinalSeconds=reportedSeconds??Math.Max(0,(Environment.TickCount64-e.StartedTick)/1000);
+        if(e.Item!=null&&log.Items.Contains(e.Item)){e.Item.SubItems[1].Text=e.Status;e.Item.SubItems[2].Text=e.Message;e.Item.EnsureVisible();}
+        else if(logFilter=="همه"||logFilter==e.Status)ShowEntry(e);
+    }
+    void TickLogTimers(){
+        var running=entries.LastOrDefault(x=>x.Status=="در حال انجام"&&x.FinalSeconds==null&&x.StartedTick>0);
+        if(jobRunning&&running!=null)currentJob.Text="▶ "+running.Message;
+        foreach(var e in entries)
+            if(e.Status=="در حال انجام"&&e.FinalSeconds==null&&e.Item!=null&&log.Items.Contains(e.Item))
+                e.Item.SubItems[2].Text=e.Message;
+    }
+    static (string Title,long? Seconds) SplitElapsed(string text){
+        // Agent appends " (N ثانیه)" to the finished title; the row timer
+        // shows the duration itself, so strip it from the fixed title.
+        int i=text.LastIndexOf(" (",StringComparison.Ordinal);
+        if(i>0&&text.EndsWith(" ثانیه)",StringComparison.Ordinal)
+            &&long.TryParse(text.Substring(i+2,text.Length-i-2-" ثانیه)".Length),out long sec))
+            return (text.Substring(0,i),sec);
+        return (text,null);
     }
     void CycleFilter(){
         logFilter=logFilter switch{"همه"=>"خطا","خطا"=>"انجام شد",_=>"همه"};
         log.BeginUpdate();log.Items.Clear();
-        foreach(var (t,s,m) in entries)if(logFilter=="همه"||s==logFilter){var item=new ListViewItem(t);item.SubItems.Add(s);item.SubItems.Add(m);log.Items.Add(item);}
+        foreach(var e in entries){e.Item=null;if(logFilter=="همه"||e.Status==logFilter)log.Items.Add(MakeItem(e));}
         log.EndUpdate();if(log.Items.Count>0)log.Items[^1].EnsureVisible();
     }
     void ExportLog(){
@@ -515,8 +559,9 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     internal void ApplyResponsiveForCapture(){if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")=="1")ApplyResponsive();}
     internal void CiPreviewConnected(){if(Environment.GetEnvironmentVariable("MOORY_CI_CAPTURE")!="1")return;using var a=JsonDocument.Parse("{\"kind\":\"contact\"}");ApplyEvent(a.RootElement);using var b=JsonDocument.Parse("{\"kind\":\"mcp_status\",\"value\":\"available\"}");ApplyEvent(b.RootElement);
         using var t=JsonDocument.Parse("{\"kind\":\"adapter_traffic\",\"today_sent\":6039798,\"today_received\":811745689,\"session_sent\":73463,\"session_received\":266870}");ApplyEvent(t.RootElement);
-        AddLog("2026-12-19 14:32:18","در حال انجام","شروع: بررسی وضعیت و مشخصات ماشین مجازی");
-        AddLog("2026-12-19 14:32:10","انجام شد","انجام شد: بررسی وضعیت و مشخصات ماشین مجازی");
+        StartJobRow("2026-12-19 14:32:10","بررسی وضعیت و مشخصات ماشین مجازی");
+        FinishJobRow("بررسی وضعیت و مشخصات ماشین مجازی",true,8);
+        StartJobRow("2026-12-19 14:32:18","گرفتن اسکرین‌شات زنده از برنامه");
         AddLog("2026-12-19 14:31:52","خطا","اتصال یا کار ناموفق: تلاش مجدد (URLError)");
         AddLog("2026-12-19 14:31:12","در حال انجام","اتصال به درگاه برقرار شد");
         start.Enabled=false;stop.Enabled=true;origin.Text="https://lab.pooyangostaremari…";workspace.Text=@"C:\Users\LabUser\AppData\Local\MooryLabWorker\Workspace";key.Text=new string('•',24);
@@ -536,6 +581,15 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(connectionCard.Text!="VM: در حال انجام کار"||connectionDot.ForeColor!=Theme.Accent)throw new InvalidOperationException("running job indicator");
         using var jobDone=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:46:00\",\"level\":\"success\",\"message\":\"انجام شد: دانلود نصب‌کننده جدید داخل ماشین (60 ثانیه)\"}");ApplyEvent(jobDone.RootElement);
         if(jobRunning)throw new InvalidOperationException("job must clear after finish");
+        var jobRows=entries.Where(x=>x.Title=="دانلود نصب‌کننده جدید داخل ماشین").ToList();
+        if(jobRows.Count!=1)throw new InvalidOperationException("one row per job, got "+jobRows.Count);
+        if(jobRows[0].Status!="انجام شد"||jobRows[0].FinalSeconds!=60||jobRows[0].Message!="دانلود نصب‌کننده جدید داخل ماشین (1m 0s)")
+            throw new InvalidOperationException("job row must flip to done with frozen timer: "+jobRows[0].Status+" / "+jobRows[0].Message);
+        if(FormatDuration(5)!="5s"||FormatDuration(130)!="2m 10s")throw new InvalidOperationException("duration format");
+        using var failStart=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:47:00\",\"level\":\"info\",\"message\":\"شروع: کار ناموفق آزمایشی\"}");ApplyEvent(failStart.RootElement);
+        using var failDone=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:47:03\",\"level\":\"error\",\"message\":\"ناموفق بود: کار ناموفق آزمایشی (3 ثانیه)\"}");ApplyEvent(failDone.RootElement);
+        var failRows=entries.Where(x=>x.Title=="کار ناموفق آزمایشی").ToList();
+        if(failRows.Count!=1||failRows[0].Status!="خطا"||failRows[0].FinalSeconds!=3)throw new InvalidOperationException("failed job must stay one row with خطا");
         if(!remember.Checked||!allowTests.Checked||!allowSignedExec)throw new InvalidOperationException("permissions must default on");
         var fitted=FitClientSize(new Rectangle(0,0,1366,720),1.25);
         if(fitted.Width>1093||fitted.Height>576)throw new InvalidOperationException("window must fit 1366x768 at 125% DPI");
@@ -647,10 +701,11 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         else if(kind=="process_output"){} // ignore raw command output by design
         else if(kind=="log"){
             string level=e.GetProperty("level").GetString()??"info";string msg=e.GetProperty("message").GetString()??"";
-            if(msg.StartsWith("شروع: ")){jobRunning=true;currentJob.Text="▶ "+msg.Substring(6);currentJob.ForeColor=Theme.Accent;SetStatus("در حال انجام کار",Theme.Accent);}
-            else if(msg.StartsWith("انجام شد: ")){jobRunning=false;currentJob.Text="✓ "+msg.Substring(10);currentJob.ForeColor=Theme.Accent;}
-            else if(msg.StartsWith("ناموفق بود: ")){jobRunning=false;currentJob.Text="✕ "+msg.Substring(12);currentJob.ForeColor=Theme.Red;}
-            AddLog(e.GetProperty("at").GetString()??"",level=="success"?"انجام شد":level=="error"?"خطا":"در حال انجام",msg);
+            string at=e.GetProperty("at").GetString()??"";
+            if(msg.StartsWith("شروع: ")){string title=msg.Substring(6);jobRunning=true;currentJob.Text="▶ "+title;currentJob.ForeColor=Theme.Accent;SetStatus("در حال انجام کار",Theme.Accent);StartJobRow(at,title);}
+            else if(msg.StartsWith("انجام شد: ")){var (title,sec)=SplitElapsed(msg.Substring(10));jobRunning=false;currentJob.Text="✓ "+title;currentJob.ForeColor=Theme.Accent;FinishJobRow(title,true,sec);}
+            else if(msg.StartsWith("ناموفق بود: ")){var (title,sec)=SplitElapsed(msg.Substring(12));jobRunning=false;currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;FinishJobRow(title,false,sec);}
+            else AddLog(at,level=="success"?"انجام شد":level=="error"?"خطا":"در حال انجام",msg);
         }
         else if(kind=="adapter_history"){history.BeginUpdate();history.Items.Clear();foreach(var row in e.GetProperty("rows").EnumerateArray()){var item=new ListViewItem(SizeText(row.GetProperty("received").GetInt64()));item.SubItems.Add(SizeText(row.GetProperty("sent").GetInt64()));item.SubItems.Add(row.GetProperty("day").GetString()??"");history.Items.Add(item);}history.EndUpdate();}
         else if(kind=="fatal"){SetStatus("خطا",Theme.Red);MessageBox.Show(e.GetProperty("message").GetString()??"خطای ورکر");}
