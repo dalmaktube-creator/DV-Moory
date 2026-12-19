@@ -21,7 +21,7 @@ class QueueTests(unittest.TestCase):
         self.assertIsNone(self.q.claim(now=101))
         with self.assertRaises(ProtocolError): self.q.complete(self.jobid, 'wrong', {}, now=102)
         self.q.complete(self.jobid, lease['lease_id'], {'ready': True}, now=102)
-        self.assertEqual(self.q.get(self.jobid), {'state': 'done', 'result': {'ready': True}})
+        self.assertEqual(self.q.get(self.jobid, now=103), {'state': 'done', 'result': {'ready': True}})
         with self.assertRaises(ProtocolError): self.q.complete(self.jobid, lease['lease_id'], {}, now=102)
 
     def test_expired_lease_is_reassigned(self):
