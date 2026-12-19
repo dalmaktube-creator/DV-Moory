@@ -61,7 +61,7 @@ def decode_job(raw: bytes) -> dict[str, Any]:
         if not isinstance(expected, str) or not (expected == "new" or _HEX_MAC.fullmatch(expected)):
             raise ProtocolError("invalid expected hash")
     if action == "exec_signed":
-        if not isinstance(job["payload"], str) or len(job["payload"].encode("utf-8")) > 16000:
+        if not isinstance(job["payload"], str) or len(job["payload"].encode("utf-8")) > 100000:
             raise ProtocolError("invalid execution payload")
         if not isinstance(job["signature"], str) or not re.fullmatch(r"[a-f0-9]{768}", job["signature"]):
             raise ProtocolError("invalid execution signature")

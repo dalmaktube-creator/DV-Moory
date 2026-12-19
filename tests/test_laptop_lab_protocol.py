@@ -21,7 +21,9 @@ class LaptopLabProtocolTests(unittest.TestCase):
     def test_signed_execution_transport_is_strictly_shaped(self):
         job={'id':'b'*32,'action':'exec_signed','payload':'{}','signature':'a'*768}
         self.assertEqual(decode_job(json.dumps(job).encode()),job)
-        for key,value in [('signature','xyz'),('payload','x'*16001),('signature','0'*766)]:
+        job['payload']='x'*100000
+        self.assertEqual(decode_job(json.dumps(job).encode()),job)
+        for key,value in [('signature','xyz'),('payload','x'*100001),('signature','0'*766)]:
             invalid=dict(job);invalid[key]=value
             with self.assertRaises(ProtocolError):decode_job(json.dumps(invalid).encode())
         invalid=dict(job);invalid['extra']=1

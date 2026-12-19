@@ -4,6 +4,12 @@ on:
     branches: [main, feat/signed-lab-execution, feat/signed-lab-release, feat/worker-connection-status, feat/worker-mcp-reachability]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      controller_public_key_json:
+        description: 'Real controller PUBLIC key JSON (algorithm/n/e only; never a private key)'
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -22,7 +28,11 @@ jobs:
         run: |
           python -m pip install cryptography==45.0.5
           python -m unittest discover -s desktop-worker/tests -p test_signed_exec.py -v
-      - name: Build test-only standalone installer
+      - name: Build standalone installer (real key only on workflow_dispatch)
+        env:
+          # Public key only. Passed via env, never interpolated into the shell.
+          # Empty on push/pull_request, which keeps the fake CI-only key.
+          MOORY_CONTROLLER_PUBLIC_KEY_JSON: ${{ github.event_name == 'workflow_dispatch' && inputs.controller_public_key_json || '' }}
         run: |
           python desktop-worker/ci/build_payload.py
           dotnet publish desktop-worker/app/MooryWorker.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o desktop-worker/publish
@@ -51,3 +61,11 @@ jobs:
           name: lab-worker-test-captures
           path: ${{ runner.temp }}/moory-captures/*.png
           retention-days: 1
+      - name: Upload real installer (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: moory-lab-worker-installer
+          path: desktop-worker/publish/MooryLabWorkerSetup.exe
+          retention-days: 1
+          if-no-files-found: error

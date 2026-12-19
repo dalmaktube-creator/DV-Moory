@@ -107,7 +107,7 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None):
             if action=='exec_signed':
                 if not exec_config or not exec_config.get('enabled'): raise WorkerError('signed execution disabled')
                 if set(job)!={'id','action','payload','signature'}: raise WorkerError('invalid execution job')
-                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t:signed_exec.run_process(a,c,t,on_output=lambda text:emit('process_output',message=text)))
+                output=signed_exec.execute(stats.db,job,exec_config['public'],exec_config['recipient'],runner=lambda a,c,t,stdin='',env=None:signed_exec.run_process(a,c,t,on_output=lambda text:emit('process_output',message=text),stdin=stdin,env=env))
             else:
                 result=execute(root,job,allow_tests=allow_tests)
                 if action=='device_info' and exec_config:

@@ -12,7 +12,13 @@ from process_job import WindowsJob, kill_tree
 from moory.lab_protocol import _unique_pairs
 
 DOMAIN=b'moory-lab-exec-v1\n'
+MAX_PAYLOAD_BYTES=100000
+MAX_OUTPUT_BYTES=100000
+MAX_STDIN_CHARS=60000
+MAX_ENV_ITEMS=32
+MAX_ENV_VALUE_CHARS=4000
 _ID=re.compile(r'[a-f0-9]{32}\Z')
+_ENV_NAME=re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 DER_SHA256=bytes.fromhex('3031300d060960864801650304020105000420')
 class SignedExecError(ValueError): pass
 
@@ -29,25 +35,70 @@ def verify_signature(payload:str, signature:str, public:dict)->None:
         if padding<8 or not hmac.compare_digest(em,expected): raise ValueError()
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError):raise SignedExecError('invalid signature') from None
 
+def _validate_env(env):
+    if not isinstance(env,dict) or len(env)>MAX_ENV_ITEMS:raise SignedExecError('invalid env')
+    seen=set()
+    for name,value in env.items():
+        # Windows environment names are case-insensitive; reject ambiguous pairs.
+        if not isinstance(name,str) or not _ENV_NAME.fullmatch(name) or name.casefold() in seen:raise SignedExecError('invalid env')
+        if not isinstance(value,str) or len(value)>MAX_ENV_VALUE_CHARS or '\x00' in value:raise SignedExecError('invalid env')
+        seen.add(name.casefold())
+    return env
+
 def validate(payload,signature,public,recipient,now=None):
-    if not isinstance(payload,str) or len(payload.encode('utf-8'))>16000:raise SignedExecError('invalid payload')
+    if not isinstance(payload,str) or len(payload.encode('utf-8'))>MAX_PAYLOAD_BYTES:raise SignedExecError('invalid payload')
     verify_signature(payload,signature,public)
     try: obj=json.loads(payload,object_pairs_hook=_unique_pairs)
     except (ValueError,RecursionError):raise SignedExecError('invalid payload') from None
-    if not isinstance(obj,dict) or set(obj)!={'version','id','recipient','issued','expires','argv','cwd','timeout'}:raise SignedExecError('invalid fields')
-    if obj['version']!=1 or not isinstance(obj['id'],str) or not _ID.fullmatch(obj['id']):raise SignedExecError('invalid request id')
+    if not isinstance(obj,dict) or type(obj.get('version')) is not int or obj['version'] not in (1,2):raise SignedExecError('invalid fields')
+    fields={'version','id','recipient','issued','expires','argv','cwd','timeout'}
+    if obj['version']==2:fields|={'stdin','env'}
+    if set(obj)!=fields:raise SignedExecError('invalid fields')
+    if not isinstance(obj['id'],str) or not _ID.fullmatch(obj['id']):raise SignedExecError('invalid request id')
     if not isinstance(recipient,str) or not _ID.fullmatch(recipient) or obj['recipient']!=recipient:raise SignedExecError('incorrect recipient')
     now=int(time.time()) if now is None else now
-    if any(type(obj[k]) is not int for k in ('issued','expires','timeout')) or not 1<=obj['timeout']<=180:raise SignedExecError('invalid time')
+    max_timeout=180 if obj['version']==1 else 900
+    if any(type(obj[k]) is not int for k in ('issued','expires','timeout')) or not 1<=obj['timeout']<=max_timeout:raise SignedExecError('invalid time')
     if obj['issued']>now+60 or obj['expires']<now or obj['expires']<=obj['issued'] or obj['expires']-obj['issued']>1800:raise SignedExecError('expired request')
     if not isinstance(obj['argv'],list) or not 1<=len(obj['argv'])<=64 or any(not isinstance(a,str) or not a or '\x00' in a or len(a)>4000 for a in obj['argv']):raise SignedExecError('invalid argv')
     if not isinstance(obj['cwd'],str) or not obj['cwd'] or '\x00' in obj['cwd'] or len(obj['cwd'])>2000 or not Path(obj['cwd']).is_absolute():raise SignedExecError('invalid cwd')
+    if obj['version']==1:
+        obj['stdin']='';obj['env']={}
+    else:
+        if not isinstance(obj['stdin'],str) or len(obj['stdin'])>MAX_STDIN_CHARS:raise SignedExecError('invalid stdin')
+        _validate_env(obj['env'])
     return obj
 
-def run_process(argv,cwd,timeout,on_output=None):
+def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None):
+    if not isinstance(stdin,str) or len(stdin)>MAX_STDIN_CHARS:raise SignedExecError('invalid stdin')
+    env={} if env is None else _validate_env(env)
     # A waiting bootstrap is assigned to a Windows job BEFORE starting the target.
     # Job-close kills descendants. This is defense-in-depth, not an OS sandbox.
-    bootstrap="import json,subprocess,sys; a=json.loads(sys.stdin.readline()); r=subprocess.run(a,stdin=subprocess.DEVNULL); sys.exit(r.returncode)"
+    # Protocol: one JSON header line {argv, env}, then the raw stdin bytes for
+    # the target. The header is data, never shell text, so nothing is injected.
+    # The bootstrap forwards stdin on a daemon thread; the parent writes on its
+    # own thread while draining output, so a full pipe cannot deadlock either side.
+    bootstrap=(
+        "import json,os,subprocess,sys,threading\n"
+        "h=json.loads(sys.stdin.buffer.readline())\n"
+        "e=dict(os.environ)\n"
+        "for k in list(e):\n"
+        " if k.upper() in [x.upper() for x in h['env']]:del e[k]\n"
+        "e.update(h['env'])\n"
+        "r=subprocess.Popen(h['argv'],stdin=subprocess.PIPE,env=e)\n"
+        "def feed():\n"
+        " try:\n"
+        "  while True:\n"
+        "   d=sys.stdin.buffer.read1(65536)\n"
+        "   if not d:break\n"
+        "   r.stdin.write(d);r.stdin.flush()\n"
+        " except (BrokenPipeError,OSError,ValueError):pass\n"
+        " finally:\n"
+        "  try:r.stdin.close()\n"
+        "  except (BrokenPipeError,OSError,ValueError):pass\n"
+        "threading.Thread(target=feed,daemon=True).start()\n"
+        "sys.exit(r.wait())\n"
+    )
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0) if os.name=='nt' else 0
     job=WindowsJob(max_processes=32,max_memory=8*1024*1024*1024) if os.name=='nt' else None
     p=None; reader=None; buf=bytearray();truncated=False
@@ -57,7 +108,7 @@ def run_process(argv,cwd,timeout,on_output=None):
         while True:
             data=os.read(p.stdout.fileno(),4096)
             if not data:break
-            left=max(0,16000-len(buf));part=data[:left];buf.extend(part)
+            left=max(0,MAX_OUTPUT_BYTES-len(buf));part=data[:left];buf.extend(part)
             if len(data)>left:truncated=True
             if part and on_output:
                 text=decoder.decode(part)
@@ -69,14 +120,28 @@ def run_process(argv,cwd,timeout,on_output=None):
         p=subprocess.Popen([sys.executable,'-I','-u','-c',bootstrap],cwd=cwd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=flags,start_new_session=os.name!='nt')
         if job:job.assign(p)
         reader=threading.Thread(target=consume,daemon=True);reader.start()
-        p.stdin.write((json.dumps(argv,ensure_ascii=True)+'\n').encode('ascii'));p.stdin.close()
+        header=(json.dumps({'argv':argv,'env':env},ensure_ascii=True,separators=(',',':'))+'\n').encode('ascii')
+        data=header+stdin.encode('utf-8')
+        def write_stdin():
+            try:
+                view=memoryview(data)
+                while view:
+                    written=p.stdin.write(view[:65536])
+                    if not written:break
+                    view=view[written:]
+                p.stdin.flush()
+            except (BrokenPipeError,OSError,ValueError):pass
+            finally:
+                try:p.stdin.close()
+                except (BrokenPipeError,OSError,ValueError):pass
+        writer=threading.Thread(target=write_stdin,daemon=True);writer.start()
         timed_out=False
         try: code=p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out=True;kill_tree(p,job);p.wait(timeout=10);code=p.returncode;job=None
         finally:
             if job or os.name!='nt':kill_tree(p,job);job=None
-        reader.join(timeout=3)
+        reader.join(timeout=3);writer.join(timeout=3)
         if not reader.is_alive():p.stdout.close()
         return {'exit_code':code,'timed_out':timed_out,'output':buf.decode('utf-8','replace'),'truncated':truncated or reader.is_alive()}
     except Exception:
@@ -101,9 +166,16 @@ def execute(db:sqlite3.Connection, job:dict, public:dict, recipient:str, *, now=
     db.execute('INSERT INTO signed_receipts VALUES(?,?,?,?,?)',(obj['id'],digest,'running',None,obj['expires']));db.commit()
     try:
         if not Path(obj['cwd']).is_dir():raise OSError('invalid working directory')
-        result={'ok':True,'data':runner(obj['argv'],obj['cwd'],obj['timeout'])}
+        result={'ok':True,'data':runner(obj['argv'],obj['cwd'],obj['timeout'],stdin=obj['stdin'],env=obj['env'])}
     except Exception:
         result={'ok':False,'error':'Process could not complete; inspect VM locally if needed.'}
+    # Output may hold 100000 bytes, but JSON escaping (quotes, controls) can
+    # expand it past the 131072-byte result transport. Trim only then, so a
+    # result is always deliverable instead of retrying forever.
+    data=result.get('data') if isinstance(result,dict) else None
+    if isinstance(data,dict) and isinstance(data.get('output'),str):
+        while len(json.dumps(result,ensure_ascii=False,separators=(',',':')).encode('utf-8'))>120000 and data['output']:
+            data['output']=data['output'][:max(0,len(data['output'])-4096)];data['truncated']=True
     encoded=json.dumps(result,ensure_ascii=False,separators=(',',':'))
     db.execute('UPDATE signed_receipts SET state=?,result=? WHERE id=?',('done',encoded,obj['id']));db.commit()
     return result

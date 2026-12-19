@@ -17,10 +17,14 @@ class SignedExecution(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.db=sqlite3.connect(Path(self.tmp.name)/'receipts.sqlite');self.recipient=uuid.uuid4().hex
  def tearDown(self):self.db.close();self.tmp.cleanup()
- def request(self,**override):
-  now=int(time.time());data={'version':1,'id':uuid.uuid4().hex,'recipient':self.recipient,'issued':now,'expires':now+300,'argv':[sys.executable,'-c','print(42)'],'cwd':self.tmp.name,'timeout':10};data.update(override)
+ def signed(self,data):
   payload=json.dumps(data,ensure_ascii=False,separators=(',',':'));sig=self.key.sign(signed_exec.DOMAIN+payload.encode(),padding.PKCS1v15(),hashes.SHA256()).hex()
   return {'id':uuid.uuid4().hex,'action':'exec_signed','payload':payload,'signature':sig}
+ def request(self,**override):
+  now=int(time.time());data={'version':1,'id':uuid.uuid4().hex,'recipient':self.recipient,'issued':now,'expires':now+300,'argv':[sys.executable,'-c','print(42)'],'cwd':self.tmp.name,'timeout':10};data.update(override)
+  if data['version']==2:
+   data.setdefault('stdin','');data.setdefault('env',{})
+  return self.signed(data)
  def test_real_process_and_durable_no_repeat(self):
   job=self.request();a=signed_exec.execute(self.db,job,self.public,self.recipient);self.assertTrue(a['ok']);self.assertEqual(a['data']['exit_code'],0);self.assertIn('42',a['data']['output'])
   self.db.close();self.db=sqlite3.connect(Path(self.tmp.name)/'receipts.sqlite');mock=Mock(side_effect=AssertionError('must not reexecute'))
@@ -48,13 +52,45 @@ class SignedExecution(unittest.TestCase):
  def test_timeout_and_output_bound(self):
   a=signed_exec.execute(self.db,self.request(argv=[sys.executable,'-c','import time; time.sleep(5)'],timeout=1),self.public,self.recipient)
   self.assertTrue(a['ok']);self.assertTrue(a['data']['timed_out'])
-  a=signed_exec.execute(self.db,self.request(argv=[sys.executable,'-c','print("x"*30000)']),self.public,self.recipient)
-  self.assertTrue(a['data']['truncated']);self.assertLessEqual(len(a['data']['output'].encode()),16000)
+  a=signed_exec.execute(self.db,self.request(argv=[sys.executable,'-c','print("x"*150000)']),self.public,self.recipient)
+  self.assertTrue(a['data']['truncated']);self.assertEqual(len(a['data']['output'].encode()),100000)
  def test_output_is_streamed_before_process_finishes(self):
   observed=[]
   result=signed_exec.run_process([sys.executable,'-u','-c','import time; print("LIVE",flush=True); time.sleep(1.5)'],self.tmp.name,5,on_output=lambda text:observed.append((time.monotonic(),text)))
   finished=time.monotonic()
   self.assertEqual(result['exit_code'],0);self.assertTrue(any('LIVE' in t for _,t in observed));self.assertGreater(finished-observed[0][0],0.5)
+ def test_v2_stdin_and_env_reach_process(self):
+  script='import os,sys;data=sys.stdin.read();print(os.environ["MOORY_TEST_VALUE"]);print(repr(data))'
+  stdin='{"argv":["not","a","header"]}\nline2 "quoted" \u0633\u0644\u0627\u0645\n'
+  job=self.request(version=2,argv=[sys.executable,'-c',script],stdin=stdin,env={'MOORY_TEST_VALUE':'v2-env-value'})
+  a=signed_exec.execute(self.db,job,self.public,self.recipient)
+  self.assertTrue(a['ok'],a);self.assertEqual(a['data']['exit_code'],0)
+  self.assertIn('v2-env-value',a['data']['output']);self.assertIn(repr(stdin),a['data']['output'])
+ def test_v2_large_stdin_and_output_do_not_deadlock(self):
+  script='import sys;data=sys.stdin.read();sys.stdout.write(str(len(data))+":"+"x"*50000)'
+  a=signed_exec.execute(self.db,self.request(version=2,argv=[sys.executable,'-c',script],stdin='y'*60000,timeout=30),self.public,self.recipient)
+  self.assertTrue(a['ok'],a);self.assertTrue(a['data']['output'].startswith('60000:'));self.assertFalse(a['data']['truncated'])
+ def test_v2_timeout_bounds(self):
+  job=self.request(version=2,timeout=900,expires=int(time.time())+1500)
+  self.assertEqual(signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)['timeout'],900)
+  for override in ({'version':2,'timeout':901},{'version':1,'timeout':181},{'version':3}):
+   with self.assertRaises(signed_exec.SignedExecError):signed_exec.validate(*[self.request(**override)[k] for k in ('payload','signature')],self.public,self.recipient)
+ def test_v2_field_validation(self):
+  bad=[{'version':2,'extra':1},{'version':1,'stdin':'x'},{'version':2,'stdin':'x'*60001},{'version':2,'stdin':123},
+       {'version':2,'env':{'K%d'%i:'v' for i in range(33)}},{'version':2,'env':{'1BAD':'v'}},
+       {'version':2,'env':{'BAD-NAME':'v'}},{'version':2,'env':{'OK':'v'*4001}},
+       {'version':2,'env':{'OK':123}},{'version':2,'env':{'Path':'a','PATH':'b'}},{'version':2,'env':[]}]
+  for override in bad:
+   job=self.request(**override)
+   with self.subTest(override=str(override)[:60]),self.assertRaises(signed_exec.SignedExecError):
+    signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
+  for missing in ('stdin','env'):
+   data=json.loads(self.request(version=2)['payload']);del data[missing];job=self.signed(data)
+   with self.assertRaises(signed_exec.SignedExecError):signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
+ def test_escaped_output_result_stays_deliverable(self):
+  a=signed_exec.execute(self.db,self.request(argv=[sys.executable,'-c','print(chr(34)*100000)']),self.public,self.recipient)
+  self.assertTrue(a['ok'],a);self.assertTrue(a['data']['truncated'])
+  self.assertLessEqual(len(json.dumps(a,ensure_ascii=False,separators=(',',':')).encode()),120000)
  def test_protocol_validates_signature_length_and_fields(self):
   job=self.request();self.assertEqual(decode_job(json.dumps(job).encode())['action'],'exec_signed')
   job['signature']='123'

@@ -14,7 +14,7 @@ from .lab_protocol import decode_job, ProtocolError
 
 MAX_RESULT = 131072
 MAX_JOBS = 1000
-LEASE_SECONDS = 240  # Exceeds the 120 s test timeout plus result transfer/cleanup.
+LEASE_SECONDS = 960  # Exceeds the 900 s signed-exec v2 timeout (and 120 s tests) plus result transfer/cleanup.
 
 class LabQueue:
     def __init__(self, path: Path):
