@@ -268,11 +268,20 @@ internal sealed class WorkerForm:Form {
         if(compact==compactMode&&layoutGrid.RowStyles[0].Height>0)return;
         compactMode=compact;
         layoutGrid.Padding=compact?new Padding(10,6,10,8):new Padding(16,10,16,14);
-        layoutGrid.RowStyles[0].Height=compact?58:84;
-        layoutGrid.RowStyles[1].Height=compact?52:74;
-        layoutGrid.RowStyles[2].Height=compact?256:344;
-        float[] rows=compact?new float[]{36,38,38,38,32}:new float[]{50,48,48,48,44};
+        layoutGrid.RowStyles[0].Height=compact?64:84;
+        layoutGrid.RowStyles[1].Height=compact?56:74;
+        layoutGrid.RowStyles[2].Height=compact?252:344;
+        float[] rows=compact?new float[]{42,38,38,38,30}:new float[]{50,48,48,48,44};
         for(int i=0;i<rows.Length;i++)formGrid.RowStyles[i].Height=rows[i];
+        if(trafficPanel!=null)trafficPanel.Padding=new Padding(compact?4:8);
+        if(settingsPanel!=null)settingsPanel.Padding=new Padding(compact?8:14);
+        if(logPanel!=null)logPanel.Padding=new Padding(compact?6:10);
+        if(logGrid!=null){logGrid.RowStyles[0].Height=compact?40:46;logGrid.RowStyles[1].Height=compact?28:34;}
+        if(titleLabel!=null)titleLabel.Font=compact?new Font("Segoe UI",16.5f,FontStyle.Bold):Theme.Title;
+        var trafficFont=compact?new Font("Segoe UI",10.5f,FontStyle.Bold):Theme.Big;
+        todayTotal.Font=todayFlow.Font=sessionFlow.Font=trafficFont;
+        choose.Height=compact?28:36;
+        pillsPanel?.PerformLayout();
         FitColumns();
     }
     void BrowseWorkspace(){using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;}
@@ -293,12 +302,12 @@ internal sealed class WorkerForm:Form {
         left.Controls.Add(logo,0,0);
         var titles=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         titles.RowStyles.Add(new(SizeType.Percent,58));titles.RowStyles.Add(new(SizeType.Percent,42));
-        titles.Controls.Add(new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft},0,0);
+        titleLabel=new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft};titles.Controls.Add(titleLabel,0,0);
         titles.Controls.Add(new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Dock=DockStyle.Fill,TextAlign=ContentAlignment.TopLeft},0,1);
         left.Controls.Add(titles,1,0);head.Controls.Add(left,0,0);
         // Connection status: right side, above today's traffic (owner correction).
-        var pills=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Anchor=AnchorStyles.Right|AnchorStyles.Top,Margin=new Padding(0,14,0,0)};
-        pills.Controls.Add(vmPill);pills.Controls.Add(mcpPill);head.Controls.Add(pills,1,0);
+        var pills=new FlowLayoutPanel{AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Anchor=AnchorStyles.Right|AnchorStyles.Top,Margin=new Padding(0,14,0,0)};
+        pills.Controls.Add(vmPill);pills.Controls.Add(mcpPill);pillsPanel=pills;head.Controls.Add(pills,1,0);
         return head;
     }
     Control Cluster(string caption,Label value){
@@ -309,7 +318,7 @@ internal sealed class WorkerForm:Form {
         return box;
     }
     Control BuildTraffic(){
-        var panel=Theme.Panel(8);panel.Dock=DockStyle.Fill;
+        var panel=Theme.Panel(8);panel.Dock=DockStyle.Fill;trafficPanel=panel;
         var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5,RowCount=1};row.RowStyles.Add(new(SizeType.Percent,100));
         row.ColumnStyles.Add(new(SizeType.Percent,23));row.ColumnStyles.Add(new(SizeType.Percent,22));
         row.ColumnStyles.Add(new(SizeType.Percent,23));row.ColumnStyles.Add(new(SizeType.Percent,15));row.ColumnStyles.Add(new(SizeType.Percent,17));
@@ -327,7 +336,7 @@ internal sealed class WorkerForm:Form {
         panel.Controls.Add(row);return panel;
     }
     Control FieldBox(string icon,TextBox box,Action? iconClick=null){
-        var shell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(38,7,12,7)};
+        var shell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,3,4,3),Padding=new Padding(38,3,12,3)};
         box.Dock=DockStyle.Fill;shell.Controls.Add(box);
         var glyph=new Label{Text=icon,Font=new Font("Segoe UI",12f),ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Width=30,Dock=DockStyle.Left,TextAlign=ContentAlignment.MiddleCenter,Cursor=iconClick==null?Cursors.Default:Cursors.Hand};
         if(iconClick!=null)glyph.Click+=(_,_)=>iconClick();
@@ -356,7 +365,7 @@ internal sealed class WorkerForm:Form {
         foreach(var (btn,row) in new[]{(start,1),(stop,2),(security,3)}){btn.Dock=DockStyle.Fill;btn.Margin=new Padding(2,6,2,6);actions.Controls.Add(btn,0,row);}
         middle.Controls.Add(actions,0,0);
         // Connection settings (right, wide).
-        var panel=Theme.Panel(14);panel.Dock=DockStyle.Fill;
+        var panel=Theme.Panel(14);panel.Dock=DockStyle.Fill;settingsPanel=panel;
         var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=4,RowCount=6};formGrid=form;
         form.ColumnStyles.Add(new(SizeType.Percent,50));form.ColumnStyles.Add(new(SizeType.Absolute,118));
         form.ColumnStyles.Add(new(SizeType.Percent,50));form.ColumnStyles.Add(new(SizeType.Absolute,118));
@@ -375,7 +384,7 @@ form.Controls.Add(FieldBox("▣",workspace,BrowseWorkspace),0,2);form.SetColumnS
         form.Controls.Add(Rtl("پوشهٔ کار",Theme.Body,Theme.Dim),3,2);
 form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSystemPasswordChar),0,3);
         form.Controls.Add(Rtl("کلید Worker",Theme.Body,Theme.Dim),1,3);
-        var adapterShell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(8,6,8,6)};
+        var adapterShell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,3,4,3),Padding=new Padding(8,3,8,3)};
         adapterShell.Controls.Add(adapter);form.Controls.Add(adapterShell,2,3);
         form.Controls.Add(Rtl("آداپتور شبکه",Theme.Body,Theme.Dim),3,3);
         choose.Width=110;choose.Height=36;choose.Anchor=AnchorStyles.Left;choose.Margin=new Padding(4,2,4,2);
@@ -391,8 +400,8 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         return middle;
     }
     Control BuildLogPanel(){
-        var panel=Theme.Panel(10);panel.Dock=DockStyle.Fill;
-        var grid=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3};
+        var panel=Theme.Panel(10);panel.Dock=DockStyle.Fill;logPanel=panel;
+        var grid=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3};logGrid=grid;
         grid.RowStyles.Add(new(SizeType.Absolute,46));grid.RowStyles.Add(new(SizeType.Absolute,34));grid.RowStyles.Add(new(SizeType.Percent,100));
         var bar=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};bar.RowStyles.Add(new(SizeType.Percent,100));
         bar.ColumnStyles.Add(new(SizeType.Percent,100));bar.ColumnStyles.Add(new(SizeType.AutoSize));
@@ -426,7 +435,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         grid.Controls.Add(host,0,2);
         panel.Controls.Add(grid);return panel;
     }
-    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; bool compactMode;
+    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; Label? titleLabel; bool compactMode;
     Control BuildLogHead(){
         logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,BackColor=Color.Transparent,Margin=new Padding(0)};logHead.RowStyles.Add(new(SizeType.Percent,100));
         logHead.ColumnStyles.Add(new(SizeType.Absolute,202));logHead.ColumnStyles.Add(new(SizeType.Absolute,142));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -535,7 +544,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(mcpFresh && Environment.TickCount64-lastMcpTick>30000){mcpFresh=false;SetMcpStatus("نامشخص",Theme.Gold);}
     }
     void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;SetStatus(jobRunning?"در حال انجام کار":"متصل",Theme.Accent);}
-    void SetMcpStatus(string text,Color color){mcpCard.Text="MCP: "+text;mcpPill.Tint(color);}
+    void SetMcpStatus(string text,Color color){mcpCard.Text="MCP: "+text;mcpPill.Tint(color);pillsPanel?.PerformLayout();}
     sealed class AdapterChoice{public required NetworkInterface Interface; public override string ToString(){int index=0;try{index=Interface.GetIPProperties().GetIPv4Properties()?.Index??0;}catch{}return index>0?Interface.Name+"  ("+index+")":Interface.Name;}}
     string AdapterId=>(adapter.SelectedItem as AdapterChoice)?.Interface.Id??"";
     void RefreshAdapters(){
@@ -637,6 +646,6 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         else if(kind=="fatal"){SetStatus("خطا",Theme.Red);MessageBox.Show(e.GetProperty("message").GetString()??"خطای ورکر");}
     }
     static string SizeText(long n){double d=n;string[] u={"B","KiB","MiB","GiB","TiB"};int i=0;while(d>=1024&&i<u.Length-1){d/=1024;i++;}return i==0?d.ToString("0")+" "+u[i]:d.ToString("0.00")+" "+u[i];}
-    void SetStatus(string text,Color color){connectionCard.Text="VM: "+text;vmPill.Tint(color);}
+    void SetStatus(string text,Color color){connectionCard.Text="VM: "+text;vmPill.Tint(color);pillsPanel?.PerformLayout();}
     void OnClosing(object? sender,FormClosingEventArgs e){if(agent is not null){if(MessageBox.Show("با بستن پنجره، ورکر و کار فعال آن متوقف می‌شود. ادامه می‌دهید؟","توقف ورکر",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes){e.Cancel=true;return;}closing=true;try{agent.Kill(true);}catch{}}}
 }
