@@ -268,15 +268,17 @@ internal sealed class WorkerForm:Form {
         if(compact==compactMode&&layoutGrid.RowStyles[0].Height>0)return;
         compactMode=compact;
         layoutGrid.Padding=compact?new Padding(10,6,10,8):new Padding(16,10,16,14);
-        layoutGrid.RowStyles[0].Height=compact?64:84;
-        layoutGrid.RowStyles[1].Height=compact?56:74;
-        layoutGrid.RowStyles[2].Height=compact?252:344;
+        layoutGrid.RowStyles[0].Height=compact?60:84;
+        layoutGrid.RowStyles[1].Height=compact?68:74;
+        layoutGrid.RowStyles[2].Height=compact?260:344;
+        if(trafficRow!=null){float[] cols=compact?new float[]{26,21,22,14,17}:new float[]{23,22,23,15,17};for(int i=0;i<cols.Length;i++)trafficRow.ColumnStyles[i].Width=cols[i];}
+        updated.Font=compact?new Font("Segoe UI",8.5f):Theme.Small;
         float[] rows=compact?new float[]{42,38,38,38,30}:new float[]{50,48,48,48,44};
         for(int i=0;i<rows.Length;i++)formGrid.RowStyles[i].Height=rows[i];
         if(trafficPanel!=null)trafficPanel.Padding=new Padding(compact?4:8);
         if(settingsPanel!=null)settingsPanel.Padding=new Padding(compact?8:14);
         if(logPanel!=null)logPanel.Padding=new Padding(compact?6:10);
-        if(logGrid!=null){logGrid.RowStyles[0].Height=compact?40:46;logGrid.RowStyles[1].Height=compact?28:34;}
+        if(logGrid!=null){logGrid.RowStyles[0].Height=compact?38:46;logGrid.RowStyles[1].Height=compact?26:34;}
         if(titleLabel!=null)titleLabel.Font=compact?new Font("Segoe UI",16.5f,FontStyle.Bold):Theme.Title;
         var trafficFont=compact?new Font("Segoe UI",10.5f,FontStyle.Bold):Theme.Big;
         todayTotal.Font=todayFlow.Font=sessionFlow.Font=trafficFont;
@@ -291,9 +293,9 @@ internal sealed class WorkerForm:Form {
         currentJob.ForeColor=Theme.Accent;
     }
     static Label Rtl(string text,Font? font=null,Color? color=null,ContentAlignment align=ContentAlignment.MiddleRight)
-        =>new(){Text=text,Font=font??Theme.Body,ForeColor=color??Theme.Text,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=align,RightToLeft=RightToLeft.Yes};
+        =>new(){Text=text,Font=font??Theme.Body,ForeColor=color??Theme.Text,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=align,RightToLeft=RightToLeft.Yes,Margin=new Padding(0)};
     Control BuildHeader(){
-        var head=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(2,0,2,0)};head.RowStyles.Add(new(SizeType.Percent,100));
+        var head=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(2,0,2,0)};headPanel=head;head.RowStyles.Add(new(SizeType.Percent,100));
         head.ColumnStyles.Add(new(SizeType.Percent,100));head.ColumnStyles.Add(new(SizeType.AutoSize));
         var left=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};left.RowStyles.Add(new(SizeType.Percent,100));
         left.ColumnStyles.Add(new(SizeType.Absolute,62));left.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -319,7 +321,7 @@ internal sealed class WorkerForm:Form {
     }
     Control BuildTraffic(){
         var panel=Theme.Panel(8);panel.Dock=DockStyle.Fill;trafficPanel=panel;
-        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5,RowCount=1};row.RowStyles.Add(new(SizeType.Percent,100));
+        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5,RowCount=1};trafficRow=row;row.RowStyles.Add(new(SizeType.Percent,100));
         row.ColumnStyles.Add(new(SizeType.Percent,23));row.ColumnStyles.Add(new(SizeType.Percent,22));
         row.ColumnStyles.Add(new(SizeType.Percent,23));row.ColumnStyles.Add(new(SizeType.Percent,15));row.ColumnStyles.Add(new(SizeType.Percent,17));
         var upd=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.LeftToRight,WrapContents=false};
@@ -344,7 +346,7 @@ internal sealed class WorkerForm:Form {
         return shell;
     }
     Control ToggleRow(ToggleSwitch toggle,string title,string subtitle){
-        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(8,4,8,4)};row.RowStyles.Add(new(SizeType.Percent,100));
+        var row=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(8,2,8,2)};row.RowStyles.Add(new(SizeType.Percent,100));
         row.ColumnStyles.Add(new(SizeType.Percent,100));row.ColumnStyles.Add(new(SizeType.Absolute,64));
         var texts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         texts.RowStyles.Add(new(SizeType.Percent,55));texts.RowStyles.Add(new(SizeType.Percent,45));
@@ -435,7 +437,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         grid.Controls.Add(host,0,2);
         panel.Controls.Add(grid);return panel;
     }
-    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; Label? titleLabel; bool compactMode;
+    TableLayoutPanel? logHead; TableLayoutPanel? layoutGrid; TableLayoutPanel? formGrid; TableLayoutPanel? logGrid; Panel? trafficPanel; Panel? settingsPanel; Panel? logPanel; FlowLayoutPanel? pillsPanel; TableLayoutPanel? headPanel; TableLayoutPanel? trafficRow; Label? titleLabel; bool compactMode;
     Control BuildLogHead(){
         logHead=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,BackColor=Color.Transparent,Margin=new Padding(0)};logHead.RowStyles.Add(new(SizeType.Percent,100));
         logHead.ColumnStyles.Add(new(SizeType.Absolute,202));logHead.ColumnStyles.Add(new(SizeType.Absolute,142));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -544,7 +546,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(mcpFresh && Environment.TickCount64-lastMcpTick>30000){mcpFresh=false;SetMcpStatus("نامشخص",Theme.Gold);}
     }
     void ContactSucceeded(){lastContactTick=Environment.TickCount64;contactFresh=true;SetStatus(jobRunning?"در حال انجام کار":"متصل",Theme.Accent);}
-    void SetMcpStatus(string text,Color color){mcpCard.Text="MCP: "+text;mcpPill.Tint(color);pillsPanel?.PerformLayout();}
+    void SetMcpStatus(string text,Color color){mcpCard.Text="MCP: "+text;mcpPill.Tint(color);headPanel?.PerformLayout();pillsPanel?.PerformLayout();}
     sealed class AdapterChoice{public required NetworkInterface Interface; public override string ToString(){int index=0;try{index=Interface.GetIPProperties().GetIPv4Properties()?.Index??0;}catch{}return index>0?Interface.Name+"  ("+index+")":Interface.Name;}}
     string AdapterId=>(adapter.SelectedItem as AdapterChoice)?.Interface.Id??"";
     void RefreshAdapters(){
@@ -646,6 +648,6 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         else if(kind=="fatal"){SetStatus("خطا",Theme.Red);MessageBox.Show(e.GetProperty("message").GetString()??"خطای ورکر");}
     }
     static string SizeText(long n){double d=n;string[] u={"B","KiB","MiB","GiB","TiB"};int i=0;while(d>=1024&&i<u.Length-1){d/=1024;i++;}return i==0?d.ToString("0")+" "+u[i]:d.ToString("0.00")+" "+u[i];}
-    void SetStatus(string text,Color color){connectionCard.Text="VM: "+text;vmPill.Tint(color);pillsPanel?.PerformLayout();}
+    void SetStatus(string text,Color color){connectionCard.Text="VM: "+text;vmPill.Tint(color);headPanel?.PerformLayout();pillsPanel?.PerformLayout();}
     void OnClosing(object? sender,FormClosingEventArgs e){if(agent is not null){if(MessageBox.Show("با بستن پنجره، ورکر و کار فعال آن متوقف می‌شود. ادامه می‌دهید؟","توقف ورکر",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes){e.Cancel=true;return;}closing=true;try{agent.Kill(true);}catch{}}}
 }
