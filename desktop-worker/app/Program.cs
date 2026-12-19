@@ -230,12 +230,12 @@ internal sealed class WorkerForm:Form {
     // One row per job: the row is created when the job starts, its timer
     // ticks live beside the fixed Persian title, and the same row flips to
     // انجام شد / خطا with the timer frozen at the final duration.
-    sealed class LogEntry{public string Time="";public string Status="";public string Title="";public long StartedTick;public long? FinalSeconds;public ListViewItem? Item;
+    sealed class LogEntry{public string Time="";public string Status="";public string Title="";public long StartedTick;public long? FinalSeconds;public bool Live;public ListViewItem? Item;
         public string Message=>FinalSeconds is long f?Title+" ("+FormatDuration(f)+")":Status=="در حال انجام"&&StartedTick>0?Title+" ("+FormatDuration((Environment.TickCount64-StartedTick)/1000)+")":Title;}
     readonly List<LogEntry> entries=new();
     internal static string FormatDuration(long seconds){if(seconds<0)seconds=0;long m=seconds/60,sec=seconds%60;return m>0?m+"m "+sec+"s":sec+"s";}
     string logFilter="همه"; bool showHistory;
-    Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh; int activeJobCount; bool jobRunning=>activeJobCount>0; long lastContactTick, lastMcpTick; string recipient="";
+    Process? agent; bool closing, allowSignedExec=true, contactFresh, mcpFresh; bool jobRunning=>entries.Any(e=>e.Live&&e.Status=="در حال انجام"); long lastContactTick, lastMcpTick; string recipient="";
     public WorkerForm(bool autostart=false){
         Text="Moory Desktop Worker";Theme.Apply(this);AutoScaleMode=AutoScaleMode.Dpi;
         var workArea=(Screen.PrimaryScreen?.WorkingArea)??new Rectangle(0,0,1366,720);
@@ -322,7 +322,7 @@ internal sealed class WorkerForm:Form {
     }
     void BrowseWorkspace(){using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;}
     void RefreshBanner(){
-        if(currentJob.Text.StartsWith("▶")||currentJob.Text.StartsWith("✕"))return;
+        if(jobRunning||currentJob.Text.StartsWith("✕"))return;
         currentJob.Text=allowSignedExec?"✓ اجرای امضاشده فعال است":"کاری در حال اجرا نیست";
         currentJob.ForeColor=Theme.Accent;
     }
@@ -535,29 +535,46 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         ShowEntry(e);
     }
     // Job rows: created once at start; finish updates the same row.
-    void StartJobRow(string time,string title){
+    void StartJobRow(string time,string title,bool live=true){
         if(title.Length>180)title=title.Substring(0,180)+"…";
-        var e=new LogEntry{Time=FormatLogTime(time),Status="در حال انجام",Title=title,StartedTick=Environment.TickCount64};
+        var e=new LogEntry{Time=FormatLogTime(time),Status="در حال انجام",Title=title,Live=live,StartedTick=live?Environment.TickCount64:0};
         entries.Add(e);if(entries.Count>1200)entries.RemoveAt(0);
         ShowEntry(e);
     }
-    void FinishJobRow(string title,bool ok,long? reportedSeconds,string? status=null){
-        var e=entries.LastOrDefault(x=>x.Status=="در حال انجام"&&x.Title==title)
-            ??entries.LastOrDefault(x=>x.Status=="در حال انجام");
-        if(e==null){ // finish without a visible start (e.g. window reopened)
-            e=new LogEntry{Time=DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),Title=title,StartedTick=Environment.TickCount64};
+    bool FinishJobRow(string title,bool ok,long? reportedSeconds,string? status=null,bool live=true){
+        var running=entries.Where(x=>x.Status=="در حال انجام"&&x.Live==live).ToList();
+        var e=running.LastOrDefault(x=>x.Title==title)??(running.Count==1?running[0]:null);
+        if(e==null){
+            if(live)return false; // duplicate/resent finish: never close another job
+            e=new LogEntry{Time=DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),Title=title};
             entries.Add(e);ShowEntry(e);
         }
         e.Status=status??(ok?"انجام شد":"خطا");
-        e.FinalSeconds=reportedSeconds??Math.Max(0,(Environment.TickCount64-e.StartedTick)/1000);
+        e.FinalSeconds=reportedSeconds??(e.StartedTick>0?Math.Max(0,(Environment.TickCount64-e.StartedTick)/1000):null);
         if(e.Item!=null&&log.Items.Contains(e.Item)){e.Item.SubItems[1].Text=e.Status;e.Item.SubItems[2].Text=e.Message;e.Item.EnsureVisible();}
         else if(logFilter=="همه"||logFilter==e.Status)ShowEntry(e);
+        return true;
+    }
+    void RefreshLogItems(){
+        log.BeginUpdate();log.Items.Clear();
+        foreach(var e in entries){e.Item=null;if(logFilter=="همه"||e.Status==logFilter)log.Items.Add(MakeItem(e));}
+        log.EndUpdate();if(log.Items.Count>0)log.Items[^1].EnsureVisible();
+    }
+    // A start with no finish (worker killed for update, stop, crash) must
+    // never keep the banner timer running: close it as unfinished.
+    void CloseRunningRows(bool live){
+        foreach(var e in entries.Where(x=>x.Live==live&&x.Status=="در حال انجام")){
+            e.Status="ناتمام";e.FinalSeconds=null;
+            if(e.Item!=null&&log.Items.Contains(e.Item)){e.Item.SubItems[1].Text=e.Status;e.Item.SubItems[2].Text=e.Message;}
+        }
+        if(!jobRunning&&currentJob.Text.StartsWith("▶"))RefreshBanner();
     }
     void TickLogTimers(){
-        var running=entries.LastOrDefault(x=>x.Status=="در حال انجام"&&x.FinalSeconds==null&&x.StartedTick>0);
-        if(jobRunning&&running!=null)currentJob.Text="▶ "+running.Message;
+        var running=entries.LastOrDefault(x=>x.Live&&x.Status=="در حال انجام"&&x.FinalSeconds==null&&x.StartedTick>0);
+        if(running!=null)currentJob.Text="▶ "+running.Message;
+        else if(currentJob.Text.StartsWith("▶"))RefreshBanner(); // self-heal a stale banner
         foreach(var e in entries)
-            if(e.Status=="در حال انجام"&&e.FinalSeconds==null&&e.Item!=null&&log.Items.Contains(e.Item))
+            if(e.Live&&e.Status=="در حال انجام"&&e.FinalSeconds==null&&e.Item!=null&&log.Items.Contains(e.Item))
                 e.Item.SubItems[2].Text=e.Message;
     }
     static (string Title,long? Seconds) SplitElapsed(string text){
@@ -614,6 +631,22 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         using var failDone=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:47:03\",\"level\":\"error\",\"message\":\"ناموفق بود: کار ناموفق آزمایشی (3 ثانیه)\"}");ApplyEvent(failDone.RootElement);
         var failRows=entries.Where(x=>x.Title=="کار ناموفق آزمایشی").ToList();
         if(failRows.Count!=1||failRows[0].Status!="خطا"||failRows[0].FinalSeconds!=3)throw new InvalidOperationException("failed job must stay one row with خطا");
+        // Orphan start replayed from history (worker killed mid-job) must
+        // not become a live job or restart the banner timer on reopen.
+        using var histBegin=JsonDocument.Parse("{\"kind\":\"history_begin\"}");ApplyEvent(histBegin.RootElement);
+        using var histStart=JsonDocument.Parse("{\"kind\":\"log\",\"history\":true,\"at\":\"2026-12-19 17:48:00\",\"level\":\"info\",\"message\":\"شروع: کار یتیم تاریخچه\"}");ApplyEvent(histStart.RootElement);
+        if(jobRunning||currentJob.Text.StartsWith("▶"))throw new InvalidOperationException("history start must not be live");
+        using var histEnd=JsonDocument.Parse("{\"kind\":\"history_end\"}");ApplyEvent(histEnd.RootElement);
+        var orphan=entries.LastOrDefault(x=>x.Title=="کار یتیم تاریخچه");
+        if(orphan==null||orphan.Status!="ناتمام"||orphan.FinalSeconds!=null)throw new InvalidOperationException("orphan history job must close as unfinished");
+        // Live job interrupted by stop/exit: banner and timer must clear.
+        using var liveStart=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:49:00\",\"level\":\"info\",\"message\":\"شروع: کار زنده قطع‌شده\"}");ApplyEvent(liveStart.RootElement);
+        if(!jobRunning||!currentJob.Text.StartsWith("▶"))throw new InvalidOperationException("live job must show in banner");
+        CloseRunningRows(true);TickLogTimers();
+        if(jobRunning||currentJob.Text.StartsWith("▶"))throw new InvalidOperationException("interrupted live job must clear banner");
+        // Duplicate finish (result resend) must not close another job.
+        using var dupDone=JsonDocument.Parse("{\"kind\":\"log\",\"at\":\"2026-12-19 17:49:05\",\"level\":\"success\",\"message\":\"انجام شد: کار زنده قطع‌شده (5 ثانیه)\"}");ApplyEvent(dupDone.RootElement);
+        if(entries.Last(x=>x.Title=="کار زنده قطع‌شده").Status!="ناتمام")throw new InvalidOperationException("duplicate finish must be ignored");
         if(!remember.Checked||!allowTests.Checked||!allowSignedExec)throw new InvalidOperationException("permissions must default on");
         if(!autoRestart.Checked)throw new InvalidOperationException("auto-restart must default on");
         if(!ShouldAutoRestart(true,true,false,1000,21000,0,false,false,false))throw new InvalidOperationException("auto-restart after 20s unhealthy");
@@ -719,7 +752,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     }
     async Task ReadOutput(Process p){try{while(await p.StandardOutput.ReadLineAsync() is string line){if(line.Length>250000)continue;try{using var doc=JsonDocument.Parse(line);ApplyEvent(doc.RootElement);}catch(JsonException){}}}catch(ObjectDisposedException){}catch(IOException){}}
     async Task ReadErrors(Process p){try{while(await p.StandardError.ReadLineAsync() is string _){} }catch(ObjectDisposedException){}catch(IOException){}}
-    async Task ObserveExit(Process p){try{await p.WaitForExitAsync();}catch{} if(agent==p){agent=null;if(!closing){start.Enabled=true;stop.Enabled=false;SetInputsEnabled(true);networkTimer.Stop();if(!restarting)connectionTimer.Stop();contactFresh=false;mcpFresh=false;vmHealthy=false;mcpHealthy=false;SetStatus("متوقف",Theme.Dim);SetMcpStatus("متوقف",Theme.Dim);if(remember.Checked)LoadSavedKey();
+    async Task ObserveExit(Process p){try{await p.WaitForExitAsync();}catch{} if(agent==p){agent=null;CloseRunningRows(true);if(!closing){start.Enabled=true;stop.Enabled=false;SetInputsEnabled(true);networkTimer.Stop();if(!restarting)connectionTimer.Stop();contactFresh=false;mcpFresh=false;vmHealthy=false;mcpHealthy=false;SetStatus("متوقف",Theme.Dim);SetMcpStatus("متوقف",Theme.Dim);if(remember.Checked)LoadSavedKey();
         // Unexpected exit while auto-restart is on: same guarded restart.
         if(autoRestart.Checked&&!manualStop&&!restarting&&restartAttempts<10&&restartKey.Length==64)_=RestartWorker();
         else if(autoRestart.Checked&&!manualStop&&!restarting&&restartAttempts>=10)_=GiveUpAutoRestart();}}p.Dispose();}
@@ -769,13 +802,16 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         }
         else if(kind=="adapter_error"){AddLog(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),"خطا","ثبت ترافیک آداپتور متوقف شد؛ تنظیمات شبکه را بررسی کنید.");}
         else if(kind=="process_output"){} // ignore raw command output by design
+        else if(kind=="history_begin"){entries.RemoveAll(x=>!(x.Live&&x.Status=="در حال انجام"));RefreshLogItems();}
+        else if(kind=="history_end"){CloseRunningRows(false);}
         else if(kind=="log"){
             string level=e.GetProperty("level").GetString()??"info";string msg=e.GetProperty("message").GetString()??"";
             string at=e.GetProperty("at").GetString()??"";
-            if(msg.StartsWith("شروع: ")){string title=msg.Substring(6);activeJobCount++;currentJob.Text="▶ "+title;currentJob.ForeColor=Theme.Accent;SetStatus("در حال انجام کار",Theme.Accent);StartJobRow(at,title);}
-            else if(msg.StartsWith("انجام شد: ")){var (title,sec)=SplitElapsed(msg.Substring(10));activeJobCount=Math.Max(0,activeJobCount-1);if(activeJobCount==0)currentJob.Text="✓ "+title;currentJob.ForeColor=Theme.Accent;FinishJobRow(title,true,sec);}
-            else if(msg.StartsWith("ناموفق بود: ")){var (title,sec)=SplitElapsed(msg.Substring(12));activeJobCount=Math.Max(0,activeJobCount-1);if(activeJobCount==0)currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;FinishJobRow(title,false,sec);}
-            else if(msg.StartsWith("لغو شد: ")){var (title,sec)=SplitElapsed(msg.Substring(8));activeJobCount=Math.Max(0,activeJobCount-1);if(activeJobCount==0)currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;FinishJobRow(title,false,sec,"لغو شد");}
+            bool history=e.TryGetProperty("history",out var hv)&&hv.ValueKind==JsonValueKind.True;
+            if(msg.StartsWith("شروع: ")){string title=msg.Substring(6);StartJobRow(at,title,live:!history);if(!history){currentJob.Text="▶ "+title;currentJob.ForeColor=Theme.Accent;SetStatus("در حال انجام کار",Theme.Accent);}}
+            else if(msg.StartsWith("انجام شد: ")){var (title,sec)=SplitElapsed(msg.Substring(10));if(FinishJobRow(title,true,sec,live:!history)&&!history&&!jobRunning){currentJob.Text="✓ "+title;currentJob.ForeColor=Theme.Accent;}}
+            else if(msg.StartsWith("ناموفق بود: ")){var (title,sec)=SplitElapsed(msg.Substring(12));if(FinishJobRow(title,false,sec,live:!history)&&!history&&!jobRunning){currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;}}
+            else if(msg.StartsWith("لغو شد: ")){var (title,sec)=SplitElapsed(msg.Substring(8));if(FinishJobRow(title,false,sec,"لغو شد",live:!history)&&!history&&!jobRunning){currentJob.Text="✕ "+title;currentJob.ForeColor=Theme.Red;}}
             else AddLog(at,level=="success"?"انجام شد":level=="error"?"خطا":"در حال انجام",msg);
         }
         else if(kind=="adapter_history"){history.BeginUpdate();history.Items.Clear();foreach(var row in e.GetProperty("rows").EnumerateArray()){var item=new ListViewItem(SizeText(row.GetProperty("received").GetInt64()));item.SubItems.Add(SizeText(row.GetProperty("sent").GetInt64()));item.SubItems.Add(row.GetProperty("day").GetString()??"");history.Items.Add(item);}history.EndUpdate();}

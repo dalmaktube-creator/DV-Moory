@@ -56,7 +56,9 @@ class Stats:
     def _snapshot(self):
         day=dt.date.today().isoformat();row=self.db.execute('SELECT sent,received FROM traffic WHERE day=?',(day,)).fetchone() or (0,0)
         emit('traffic',session_sent=self.sent,session_received=self.received,today_sent=row[0],today_received=row[1])
-        for at,level,message in reversed(self.db.execute('SELECT at,level,message FROM events ORDER BY id DESC LIMIT 200').fetchall()): emit('log',at=at,level=level,message=message)
+        emit('history_begin')
+        for at,level,message in reversed(self.db.execute('SELECT at,level,message FROM events ORDER BY id DESC LIMIT 200').fetchall()): emit('log',at=at,level=level,message=message,history=True)
+        emit('history_end')
         rows=self.db.execute('SELECT day,sent,received FROM traffic ORDER BY day DESC LIMIT 30').fetchall()
         emit('history',rows=[{'day':d,'sent':s,'received':r} for d,s,r in rows])
     def adapter_snapshot(self,adapter):
@@ -170,17 +172,25 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
             if action!='desktop_signed':
                 with pending_lock:stats.pending_results[job['id']]=(identity,output)
         cancelled=cancel_event.is_set()
+        delivery_error=None
         try:
             send(origin,key,'/lab/v1/result',{'id':job['id'],'lease_id':lease,'result':output},stats)
-        except HTTPError:
-            if not cancelled:raise
+        except HTTPError as e:
+            if not cancelled:delivery_error=e
             # Server already recorded the cancellation; do not retry forever.
-        with pending_lock:stats.pending_results.pop(job['id'],None)
+        except Exception as e:
+            if not cancelled:delivery_error=e
+        if delivery_error is None:
+            with pending_lock:stats.pending_results.pop(job['id'],None)
         elapsed=max(0,round(time.monotonic()-started))
+        # Always close the GUI job row, even if result delivery failed and
+        # will be resent later; otherwise the banner timer runs forever.
         if cancelled:
             stats.event('error','لغو شد: '+title+f' ({elapsed} ثانیه)')
         else:
-            stats.event('success' if succeeded else 'error',('انجام شد: ' if succeeded else 'ناموفق بود: ')+title+f' ({elapsed} ثانیه)')
+            done=succeeded and delivery_error is None
+            stats.event('success' if done else 'error',('انجام شد: ' if done else 'ناموفق بود: ')+title+f' ({elapsed} ثانیه)')
+        if delivery_error is not None:raise delivery_error
         return True
     finally:
         with active_lock:
