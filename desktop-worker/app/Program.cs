@@ -204,7 +204,7 @@ internal static class Setup {
 }
 internal sealed class WorkerForm:Form {
     readonly TextBox origin=Theme.Field(), key=Theme.Field(true), workspace=Theme.Field();
-    readonly ComboBox adapter=new(){DropDownStyle=ComboBoxStyle.DropDownList,BackColor=Theme.FieldBg,ForeColor=Theme.Text,Font=new Font("Segoe UI",11f),Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat};
+    readonly ComboBox adapter=new(){DropDownStyle=ComboBoxStyle.DropDownList,BackColor=Theme.FieldBg,ForeColor=Theme.Text,Font=new Font("Segoe UI",11f),Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat,DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=30};
     readonly System.Windows.Forms.Timer networkTimer=new(){Interval=3000}, connectionTimer=new(){Interval=2000};
     readonly System.Threading.SemaphoreSlim stdinGate=new(1,1);
     // Permissions default ON (owner decision); saved choices still win.
@@ -216,7 +216,7 @@ internal sealed class WorkerForm:Form {
         choose=new(){Text="انتخاب",From=Theme.Blue,To=Theme.BlueDark,BackColor=Theme.Surface,Font=Theme.Bold},
         security=new(){Text="امنیت و دسترسی",Icon="⛨",From=Theme.Blue,To=Theme.BlueDark,Font=new Font("Segoe UI",13f,FontStyle.Bold)};
     readonly ListView log=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
-    readonly Label currentJob=new(){Text="کاری در حال اجرا نیست",Font=new Font("Segoe UI",12.5f,FontStyle.Bold),ForeColor=Theme.Accent,BackColor=Color.Transparent,TextAlign=ContentAlignment.MiddleCenter,Dock=DockStyle.Fill};
+    readonly Label currentJob=new(){Text="کاری در حال اجرا نیست",Font=new Font("Segoe UI",12.5f,FontStyle.Bold),ForeColor=Theme.Accent,BackColor=Color.Transparent,TextAlign=ContentAlignment.MiddleCenter,Dock=DockStyle.Fill,AutoEllipsis=true,RightToLeft=RightToLeft.Yes};
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
     readonly StatusPill vmPill=new("VM: متوقف"), mcpPill=new("MCP: متوقف");
     Label connectionCard=>vmPill.Caption; Label connectionDot=>vmPill.Dot;
@@ -230,8 +230,8 @@ internal sealed class WorkerForm:Form {
         foreach(var f in new[]{origin,key,workspace}){f.RightToLeft=RightToLeft.No;f.TextAlign=HorizontalAlignment.Left;}adapter.RightToLeft=RightToLeft.No;
         Directory.CreateDirectory(data);recipient=LoadIdentity();EnsurePublicKey();workspace.Text=Path.Combine(data,"Workspace");RefreshAdapters();
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(16,10,16,14),BackColor=Theme.Bg};
-        layout.RowStyles.Add(new(SizeType.Absolute,76));layout.RowStyles.Add(new(SizeType.Absolute,72));
-        layout.RowStyles.Add(new(SizeType.Absolute,316));layout.RowStyles.Add(new(SizeType.Percent,100));Controls.Add(layout);
+        layout.RowStyles.Add(new(SizeType.Absolute,84));layout.RowStyles.Add(new(SizeType.Absolute,74));
+        layout.RowStyles.Add(new(SizeType.Absolute,344));layout.RowStyles.Add(new(SizeType.Percent,100));Controls.Add(layout);
         layout.Controls.Add(BuildHeader(),0,0);
         layout.Controls.Add(BuildTraffic(),0,1);
         layout.Controls.Add(BuildMiddle(),0,2);
@@ -239,6 +239,7 @@ internal sealed class WorkerForm:Form {
         stop.Enabled=false;
         LoadConfig();RefreshBanner();
         Shown+=async (_,_)=>{await LoadHistory();if(autostart&&key.Text.Length==64)await StartWorker();};
+        adapter.DrawItem+=(_,e)=>{e.DrawBackground();using var bg=new SolidBrush(Theme.FieldBg);e.Graphics.FillRectangle(bg,e.Bounds);if(e.Index>=0)TextRenderer.DrawText(e.Graphics,adapter.Items[e.Index]?.ToString()??"",adapter.Font,new Rectangle(e.Bounds.X+8,e.Bounds.Y,e.Bounds.Width-16,e.Bounds.Height),Theme.Text,TextFormatFlags.Left|TextFormatFlags.VerticalCenter);};
         adapter.SelectedIndexChanged+=async (_,_)=>{if(agent==null)await LoadHistory();};
         networkTimer.Tick+=async (_,_)=>await SampleAdapter();connectionTimer.Tick+=(_,_)=>CheckContactFreshness();
         choose.Click+=(_,_)=>BrowseWorkspace();
@@ -249,7 +250,7 @@ internal sealed class WorkerForm:Form {
     void BrowseWorkspace(){using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;}
     void RefreshBanner(){
         if(currentJob.Text.StartsWith("▶")||currentJob.Text.StartsWith("✕"))return;
-        currentJob.Text=allowSignedExec?"✓ اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است":"کاری در حال اجرا نیست";
+        currentJob.Text=allowSignedExec?"✓ اجرای امضاشده فعال است":"کاری در حال اجرا نیست";
         currentJob.ForeColor=Theme.Accent;
     }
     static Label Rtl(string text,Font? font=null,Color? color=null,ContentAlignment align=ContentAlignment.MiddleRight)
@@ -260,12 +261,12 @@ internal sealed class WorkerForm:Form {
         var left=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};
         left.ColumnStyles.Add(new(SizeType.Absolute,62));left.ColumnStyles.Add(new(SizeType.Percent,100));
         var logo=new RoundedPanel{Fill=Theme.GreenDark,Stroke=Theme.Green,Radius=14,Width=54,Height=54,Margin=new Padding(0,8,8,8),Dock=DockStyle.Fill};
-        logo.Controls.Add(new Label{Text="M",Font=new Font("Segoe UI",26f,FontStyle.Bold|FontStyle.Italic),ForeColor=Color.White,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
+        logo.Controls.Add(new Label{Text="M",Font=new Font("Segoe UI",23f,FontStyle.Bold|FontStyle.Italic),ForeColor=Color.White,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
         left.Controls.Add(logo,0,0);
         var titles=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         titles.RowStyles.Add(new(SizeType.Percent,58));titles.RowStyles.Add(new(SizeType.Percent,42));
-        titles.Controls.Add(new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft},0,0);
-        titles.Controls.Add(new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.TopLeft,RightToLeft=RightToLeft.Yes},0,1);
+        titles.Controls.Add(new Label{Text="Moory Desktop Worker",Font=Theme.Title,ForeColor=Theme.Text,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);
+        titles.Controls.Add(new Label{Text="نسخهٔ دسکتاپ  •  مدیریت اتصال و اجرای کارها",Font=Theme.Small,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,RightToLeft=RightToLeft.Yes},0,1);
         left.Controls.Add(titles,1,0);head.Controls.Add(left,0,0);
         // Connection status: right side, above today's traffic (owner correction).
         var pills=new FlowLayoutPanel{AutoSize=true,FlowDirection=FlowDirection.LeftToRight,WrapContents=false,Anchor=AnchorStyles.Right|AnchorStyles.Top,Margin=new Padding(0,14,0,0)};
@@ -275,8 +276,8 @@ internal sealed class WorkerForm:Form {
     Control Cluster(string caption,Label value){
         var box=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=new Padding(10,2,10,2)};
         box.RowStyles.Add(new(SizeType.Percent,42));box.RowStyles.Add(new(SizeType.Percent,58));
-        box.Controls.Add(Rtl(caption,Theme.Small,Theme.Dim,ContentAlignment.BottomCenter),0,0);
-        value.Dock=DockStyle.Fill;value.TextAlign=ContentAlignment.TopCenter;value.Margin=new Padding(0);box.Controls.Add(value,0,1);
+        box.Controls.Add(Rtl(caption,Theme.Small,Theme.Dim,ContentAlignment.MiddleCenter),0,0);
+        value.AutoSize=false;value.Dock=DockStyle.Fill;value.TextAlign=ContentAlignment.TopCenter;value.Margin=new Padding(0);box.Controls.Add(value,0,1);
         return box;
     }
     Control BuildTraffic(){
@@ -297,12 +298,12 @@ internal sealed class WorkerForm:Form {
         row.Controls.Add(title,4,0);
         panel.Controls.Add(row);return panel;
     }
-    Control FieldBox(string icon,TextBox box,Control? extra=null){
+    Control FieldBox(string icon,TextBox box,Action? iconClick=null){
         var shell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(38,7,12,7)};
         box.Dock=DockStyle.Fill;shell.Controls.Add(box);
-        var glyph=new Label{Text=icon,Font=new Font("Segoe UI",12f),ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Width=30,Dock=DockStyle.Left,TextAlign=ContentAlignment.MiddleCenter};
+        var glyph=new Label{Text=icon,Font=new Font("Segoe UI",12f),ForeColor=Theme.Dim,BackColor=Color.Transparent,AutoSize=false,Width=30,Dock=DockStyle.Left,TextAlign=ContentAlignment.MiddleCenter,Cursor=iconClick==null?Cursors.Default:Cursors.Hand};
+        if(iconClick!=null)glyph.Click+=(_,_)=>iconClick();
         shell.Controls.Add(glyph);
-        if(extra!=null){extra.Dock=DockStyle.Right;shell.Controls.Add(extra);}
         return shell;
     }
     Control ToggleRow(ToggleSwitch toggle,string title,string subtitle){
@@ -310,10 +311,10 @@ internal sealed class WorkerForm:Form {
         row.ColumnStyles.Add(new(SizeType.Percent,100));row.ColumnStyles.Add(new(SizeType.Absolute,64));
         var texts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         texts.RowStyles.Add(new(SizeType.Percent,55));texts.RowStyles.Add(new(SizeType.Percent,45));
-        texts.Controls.Add(Rtl(title,Theme.Bold,Theme.Text,ContentAlignment.BottomRight),0,0);
-        texts.Controls.Add(Rtl(subtitle,Theme.Small,Theme.Dim,ContentAlignment.TopRight),0,1);
+        texts.Controls.Add(Rtl(title,Theme.Bold,Theme.Text,ContentAlignment.BottomLeft),0,0);
+        texts.Controls.Add(Rtl(subtitle,Theme.Small,Theme.Dim,ContentAlignment.TopLeft),0,1);
         row.Controls.Add(texts,0,0);
-        toggle.Anchor=AnchorStyles.Right|AnchorStyles.None;toggle.Margin=new Padding(6,10,4,0);row.Controls.Add(toggle,1,0);
+        toggle.Anchor=AnchorStyles.Right;toggle.Margin=new Padding(6,0,4,0);row.Controls.Add(toggle,1,0);
         return row;
     }
     Control BuildMiddle(){
@@ -328,42 +329,36 @@ internal sealed class WorkerForm:Form {
         middle.Controls.Add(actions,0,0);
         // Connection settings (right, wide).
         var panel=Theme.Panel(14);panel.Dock=DockStyle.Fill;
-        var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=4,RowCount=5};
-        form.ColumnStyles.Add(new(SizeType.Percent,31));form.ColumnStyles.Add(new(SizeType.Absolute,118));
-        form.ColumnStyles.Add(new(SizeType.Percent,69));form.ColumnStyles.Add(new(SizeType.Absolute,118));
-        form.RowStyles.Add(new(SizeType.Absolute,52));form.RowStyles.Add(new(SizeType.Absolute,50));
-        form.RowStyles.Add(new(SizeType.Absolute,50));form.RowStyles.Add(new(SizeType.Absolute,50));
-        form.RowStyles.Add(new(SizeType.Percent,100));
+        var form=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=4,RowCount=6};
+        form.ColumnStyles.Add(new(SizeType.Percent,50));form.ColumnStyles.Add(new(SizeType.Absolute,118));
+        form.ColumnStyles.Add(new(SizeType.Percent,50));form.ColumnStyles.Add(new(SizeType.Absolute,118));
+        form.RowStyles.Add(new(SizeType.Absolute,50));form.RowStyles.Add(new(SizeType.Absolute,48));
+        form.RowStyles.Add(new(SizeType.Absolute,48));form.RowStyles.Add(new(SizeType.Absolute,48));
+        form.RowStyles.Add(new(SizeType.Absolute,44));form.RowStyles.Add(new(SizeType.Percent,100));
         var headTexts=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
         headTexts.RowStyles.Add(new(SizeType.Percent,58));headTexts.RowStyles.Add(new(SizeType.Percent,42));
-        headTexts.Controls.Add(Rtl("تنظیمات اتصال",new Font("Segoe UI",13.5f,FontStyle.Bold),Theme.Text,ContentAlignment.BottomRight),0,0);
-        headTexts.Controls.Add(Rtl("پیکربندی سرور و فضای کاری",Theme.Small,Theme.Dim,ContentAlignment.TopRight),0,1);
+        headTexts.Controls.Add(Rtl("تنظیمات اتصال",new Font("Segoe UI",13.5f,FontStyle.Bold),Theme.Text,ContentAlignment.BottomLeft),0,0);
+        headTexts.Controls.Add(Rtl("پیکربندی سرور و فضای کاری",Theme.Small,Theme.Dim,ContentAlignment.TopLeft),0,1);
         form.Controls.Add(headTexts,0,0);form.SetColumnSpan(headTexts,3);
         form.Controls.Add(new Label{Text="⚙",Font=new Font("Segoe UI",17f),ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleRight},3,0);
         form.Controls.Add(FieldBox("◎",origin),0,1);form.SetColumnSpan(form.GetControlFromPosition(0,1)!,3);
         form.Controls.Add(Rtl("آدرس سرور",Theme.Body,Theme.Dim),3,1);
-        var folderGlyph=new Label{Text="▣",Font=new Font("Segoe UI",12f),ForeColor=Theme.Dim,BackColor=Color.Transparent,Width=30,TextAlign=ContentAlignment.MiddleCenter,Cursor=Cursors.Hand};
-        folderGlyph.Click+=(_,_)=>BrowseWorkspace();
-        form.Controls.Add(FieldBox("",workspace,folderGlyph),0,2);form.SetColumnSpan(form.GetControlFromPosition(0,2)!,3);
+form.Controls.Add(FieldBox("▣",workspace,BrowseWorkspace),0,2);form.SetColumnSpan(form.GetControlFromPosition(0,2)!,3);
         form.Controls.Add(Rtl("پوشهٔ کار",Theme.Body,Theme.Dim),3,2);
-        var eye=new Label{Text="◉",Font=new Font("Segoe UI",12f),ForeColor=Theme.Dim,BackColor=Color.Transparent,Width=30,TextAlign=ContentAlignment.MiddleCenter,Cursor=Cursors.Hand};
-        eye.Click+=(_,_)=>{key.UseSystemPasswordChar=!key.UseSystemPasswordChar;};
-        form.Controls.Add(FieldBox("",key,eye),0,3);
+form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSystemPasswordChar),0,3);
         form.Controls.Add(Rtl("کلید Worker",Theme.Body,Theme.Dim),1,3);
         var adapterShell=new RoundedPanel{Fill=Theme.FieldBg,Stroke=Theme.Border,Radius=9,Dock=DockStyle.Fill,Margin=new Padding(4,5,4,5),Padding=new Padding(8,6,8,6)};
         adapterShell.Controls.Add(adapter);form.Controls.Add(adapterShell,2,3);
         form.Controls.Add(Rtl("آداپتور شبکه",Theme.Body,Theme.Dim),3,3);
-        var bottom=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3};
-        bottom.ColumnStyles.Add(new(SizeType.Percent,42));bottom.ColumnStyles.Add(new(SizeType.Percent,29));bottom.ColumnStyles.Add(new(SizeType.Percent,29));
-        var strip=new RoundedPanel{Fill=Theme.Raised,Stroke=Theme.Border,Radius=11,Dock=DockStyle.Fill,Margin=new Padding(2,8,2,2)};
+        choose.Width=110;choose.Height=36;choose.Anchor=AnchorStyles.Left;choose.Margin=new Padding(4,2,4,2);
+        form.Controls.Add(choose,1,4);
+        var strip=new RoundedPanel{Fill=Theme.Raised,Stroke=Theme.Border,Radius=11,Dock=DockStyle.Fill,Margin=new Padding(2,4,2,2)};
         var stripRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2};
         stripRow.ColumnStyles.Add(new(SizeType.Percent,50));stripRow.ColumnStyles.Add(new(SizeType.Percent,50));
         stripRow.Controls.Add(ToggleRow(remember,"یادآوری امن کلید در حساب ویندوز","ذخیرهٔ امن با رمزنگاری ویندوز"),0,0);
         stripRow.Controls.Add(ToggleRow(allowTests,"اجازهٔ اجرای تست پروژه (اختیاری)","اجرای تست در محیط ایزوله"),1,0);
-        strip.Controls.Add(stripRow);bottom.Controls.Add(strip,0,0);bottom.SetColumnSpan(strip,2);
-        choose.Width=110;choose.Height=38;choose.Anchor=AnchorStyles.Right|AnchorStyles.Top;choose.Margin=new Padding(4,10,10,0);
-        bottom.Controls.Add(choose,2,0);
-        form.Controls.Add(bottom,0,4);form.SetColumnSpan(bottom,4);
+        strip.Controls.Add(stripRow);
+        form.Controls.Add(strip,0,5);form.SetColumnSpan(strip,4);
         panel.Controls.Add(form);middle.Controls.Add(panel,1,0);
         return middle;
     }
@@ -409,7 +404,7 @@ internal sealed class WorkerForm:Form {
         logHead.ColumnStyles.Add(new(SizeType.Absolute,180));logHead.ColumnStyles.Add(new(SizeType.Absolute,160));logHead.ColumnStyles.Add(new(SizeType.Percent,100));
         logHead.Controls.Add(new Label{Text="زمان",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft},0,0);
         logHead.Controls.Add(new Label{Text="وضعیت",Font=Theme.Bold,ForeColor=Theme.Dim,BackColor=Color.Transparent,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter,RightToLeft=RightToLeft.Yes},1,0);
-        logHead.Controls.Add(Rtl("چه کاری انجام می‌شود؟",Theme.Bold,Theme.Dim),2,0);
+        logHead.Controls.Add(Rtl("چه کاری انجام می‌شود؟",Theme.Bold,Theme.Dim,ContentAlignment.MiddleLeft),2,0);
         return logHead;
     }
     void UpdateLogHead(){
@@ -471,7 +466,7 @@ internal sealed class WorkerForm:Form {
         AddLog("2026-12-19 14:32:10","انجام شد","انجام شد: بررسی وضعیت و مشخصات ماشین مجازی");
         AddLog("2026-12-19 14:31:52","خطا","اتصال یا کار ناموفق: تلاش مجدد (URLError)");
         AddLog("2026-12-19 14:31:12","در حال انجام","اتصال به درگاه برقرار شد");
-        origin.Text="https://lab.pooyangostaremari…";workspace.Text=@"C:\Users\LabUser\AppData\Local\MooryLabWorker\Workspace";key.Text=new string('•',24);
+        start.Enabled=false;stop.Enabled=true;origin.Text="https://lab.pooyangostaremari…";workspace.Text=@"C:\Users\LabUser\AppData\Local\MooryLabWorker\Workspace";key.Text=new string('•',24);
     }
     internal void CiValidateIndicator(){
         if(Environment.GetEnvironmentVariable("MOORY_CI_SELFTEST")!="1")throw new InvalidOperationException();
