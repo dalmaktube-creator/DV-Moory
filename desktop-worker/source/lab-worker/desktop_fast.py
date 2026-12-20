@@ -700,6 +700,14 @@ def element_action(token, action: str, text: str = "",
                                code="INVALID_REQUEST")
     screenshot = _check_bool("screenshot", screenshot)
     max_width = desktop_input._validate_max_width(max_width)
+    try:
+        import desktop_freeze
+        if desktop_freeze.controller.frozen:
+            raise FastDesktopError(
+                "FROZEN: owner took control of the VM; "
+                "input paused until resume", code="FROZEN")
+    except ImportError:
+        pass
     snapshot_id, index, snap, element = _resolve_token(token)
     started = time.monotonic()
     deadline = started + timeout

@@ -116,6 +116,7 @@ internal class StatusPill:RoundedPanel {
 // of the same fields; editing any field switches the preset to custom.
 internal sealed class DesktopSettings {
     public string preset="balanced", screenshot_mode="fit";
+    public bool freeze_enabled=true;
     public int screenshot_max_edge=1600, screenshot_quality=80, screenshot_max_kb=80,
         click_hold_ms=30, double_click_gap_ms=80, step_delay_ms=0, type_interval_ms=15,
         drag_ms_per_100px=0, drag_default_ms=300, chunk_size=32, chunk_pause_ms=25;
@@ -137,7 +138,7 @@ internal sealed class DesktopSettings {
         if(preset is not ("fast" or "balanced" or "precise" or "custom"))preset="custom";
         return this;
     }
-    public string ToJson()=>JsonSerializer.Serialize(new{version=1,preset,screenshot_mode,screenshot_max_edge,screenshot_quality,screenshot_max_kb,click_hold_ms,double_click_gap_ms,step_delay_ms,type_interval_ms,drag_ms_per_100px,drag_default_ms,chunk_size,chunk_pause_ms});
+    public string ToJson()=>JsonSerializer.Serialize(new{version=1,preset,screenshot_mode,screenshot_max_edge,screenshot_quality,screenshot_max_kb,click_hold_ms,double_click_gap_ms,step_delay_ms,type_interval_ms,drag_ms_per_100px,drag_default_ms,chunk_size,chunk_pause_ms,freeze_enabled});
     public static DesktopSettings FromJson(string json){
         var d=new DesktopSettings();
         try{using var doc=JsonDocument.Parse(json);var r=doc.RootElement;
@@ -150,6 +151,7 @@ internal sealed class DesktopSettings {
             d.type_interval_ms=Get("type_interval_ms",d.type_interval_ms);d.drag_ms_per_100px=Get("drag_ms_per_100px",d.drag_ms_per_100px);
             d.drag_default_ms=Get("drag_default_ms",d.drag_default_ms);d.chunk_size=Get("chunk_size",d.chunk_size);
             d.chunk_pause_ms=Get("chunk_pause_ms",d.chunk_pause_ms);
+            if(r.TryGetProperty("freeze_enabled",out var fz)&&(fz.ValueKind==JsonValueKind.True||fz.ValueKind==JsonValueKind.False))d.freeze_enabled=fz.ValueKind==JsonValueKind.True;
         }catch{}
         return d.Clamp();
     }
@@ -189,7 +191,7 @@ internal static class SelfTest {
         try{
             shortcut=Setup.Install(root);
             var checkInfo=new ProcessStartInfo(Path.Combine(root,"MooryLabWorker.exe")){UseShellExecute=false};checkInfo.ArgumentList.Add("--ci-indicator-selftest");using(var check=Process.Start(checkInfo)??throw new InvalidOperationException()){if(!check.WaitForExit(30000)||check.ExitCode!=0)throw new InvalidOperationException("Indicator selftest failed");}
-            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/desktop_input.py","lab-worker/desktop_fast.py","lab-worker/live_client.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
+            foreach(string f in new[]{"MooryLabWorker.exe","runtime/python.exe","lab-worker/desktop_agent.py","lab-worker/signed_exec.py","lab-worker/desktop_input.py","lab-worker/desktop_fast.py","lab-worker/live_client.py","lab-worker/desktop_freeze.py","lab-worker/controller-public.json","src/moory/lab_protocol.py"})
                 if(!File.Exists(Path.Combine(root,f.Replace('/',Path.DirectorySeparatorChar))))throw new FileNotFoundException(f);
             var info=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};info.ArgumentList.Add("-c");info.ArgumentList.Add("import ssl,sqlite3; print('RUNTIME_OK')");
             using var p=Process.Start(info)??throw new InvalidOperationException();string output=p.StandardOutput.ReadToEnd();string err=p.StandardError.ReadToEnd();if(!p.WaitForExit(30000)||p.ExitCode!=0||!output.Contains("RUNTIME_OK"))throw new InvalidOperationException("Bundled Python failed: "+err);
@@ -265,6 +267,8 @@ internal sealed class WorkerForm:Form {
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
     readonly StatusPill vmPill=new("VM: متوقف"), mcpPill=new("MCP: متوقف"), pingPill=new("پینگ: —");
     readonly GradientButton desktopSettingsButton=new(){Text="⚙ تنظیمات",From=Theme.Blue,To=Theme.BlueDark,Font=Theme.Bold,Height=34,Width=104,Margin=new Padding(5,0,5,0)};
+    readonly GradientButton resumeFreeze=new(){Text="ادامه بده",From=Theme.Green,To=Theme.GreenDark,Font=Theme.Bold,Height=36,Width=110,Visible=false,Margin=new Padding(6,4,2,4)};
+    bool frozen;
     string healthText="سلامت: هنوز داده‌ای نیست";
     readonly ToggleSwitch autoRestart=new(){Checked=true,Size=new Size(46,26),BackColor=Theme.Bg};
     bool vmHealthy,mcpHealthy,manualStop,restarting,autoRestartGaveUp; long unhealthySince; int restartAttempts; string restartKey="";
@@ -311,6 +315,7 @@ internal sealed class WorkerForm:Form {
         autoRestart.CheckedChanged+=(_,_)=>{unhealthySince=0;autoRestartGaveUp=false;restartAttempts=0;try{SaveConfig();}catch{}};
         security.Click+=(_,_)=>{ShowSecurity();RefreshBanner();};
         desktopSettingsButton.Click+=(_,_)=>ShowDesktopSettings();
+        resumeFreeze.Click+=async (_,_)=>await SendControl(new{command="freeze_resume"});
         FormClosing+=OnClosing;
     }
     // Largest client size that still fits the screen working area at the
@@ -369,6 +374,7 @@ internal sealed class WorkerForm:Form {
     }
     void BrowseWorkspace(){using var d=new FolderBrowserDialog{Description="پوشهٔ کار ورکر در VM",UseDescriptionForTitle=true};if(d.ShowDialog()==DialogResult.OK)workspace.Text=d.SelectedPath;}
     void RefreshBanner(){
+        if(frozen)return;
         if(jobRunning||currentJob.Text.StartsWith("✕"))return;
         currentJob.Text=allowSignedExec?"✓ اجرای امضاشده فعال است":"کاری در حال اجرا نیست";
         currentJob.ForeColor=Theme.Accent;
@@ -448,7 +454,11 @@ internal sealed class WorkerForm:Form {
         var actions=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Margin=new Padding(0,4,6,4)};
         for(int i=0;i<4;i++)actions.RowStyles.Add(new(SizeType.Percent,25));
         var banner=new RoundedPanel{Fill=Color.FromArgb(8,47,43),Stroke=Theme.GreenDark,Radius=11,Dock=DockStyle.Fill,Margin=new Padding(2,6,2,6),Padding=new Padding(10,4,10,4)};
-        banner.Controls.Add(currentJob);actions.Controls.Add(banner,0,0);
+        var bannerRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(0)};
+        bannerRow.RowStyles.Add(new(SizeType.Percent,100));
+        bannerRow.ColumnStyles.Add(new(SizeType.Percent,100));bannerRow.ColumnStyles.Add(new(SizeType.AutoSize));
+        bannerRow.Controls.Add(currentJob,0,0);bannerRow.Controls.Add(resumeFreeze,1,0);
+        banner.Controls.Add(bannerRow);actions.Controls.Add(banner,0,0);
         foreach(var (btn,row) in new[]{(start,1),(stop,2),(security,3)}){btn.Dock=DockStyle.Fill;btn.Margin=new Padding(2,6,2,6);actions.Controls.Add(btn,0,row);}
         middle.Controls.Add(actions,0,0);
         // Connection settings (right, wide).
@@ -618,7 +628,8 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     }
     void TickLogTimers(){
         var running=entries.LastOrDefault(x=>x.Live&&x.Status=="در حال انجام"&&x.FinalSeconds==null&&x.StartedTick>0);
-        if(running!=null)currentJob.Text="▶ "+running.Message;
+        if(frozen){currentJob.Text="⏸ متوقف شد، کنترل دست توست";currentJob.ForeColor=Theme.Red;}
+        else if(running!=null)currentJob.Text="▶ "+running.Message;
         else if(currentJob.Text.StartsWith("▶"))RefreshBanner(); // self-heal a stale banner
         foreach(var e in entries)
             if(e.Live&&e.Status=="در حال انجام"&&e.FinalSeconds==null&&e.Item!=null&&log.Items.Contains(e.Item))
@@ -701,6 +712,11 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(entries.Last(x=>x.Title=="کار زنده قطع‌شده").Status!="ناتمام")throw new InvalidOperationException("duplicate finish must be ignored");
         if(!remember.Checked||!allowTests.Checked||!allowSignedExec||!liveEnabled)throw new InvalidOperationException("permissions must default on");
         if(!autoRestart.Checked)throw new InvalidOperationException("auto-restart must default on");
+        if(!new DesktopSettings().freeze_enabled)throw new InvalidOperationException("freeze must default on");
+        using var freezeOn=JsonDocument.Parse("{\"kind\":\"freeze\",\"value\":true}");ApplyEvent(freezeOn.RootElement);
+        if(!frozen||!resumeFreeze.Visible||!currentJob.Text.Contains("کنترل دست توست"))throw new InvalidOperationException("freeze banner");
+        using var freezeOff=JsonDocument.Parse("{\"kind\":\"freeze\",\"value\":false}");ApplyEvent(freezeOff.RootElement);
+        if(frozen||resumeFreeze.Visible)throw new InvalidOperationException("freeze resume banner");
         if(!ShouldAutoRestart(true,true,false,1000,21000,0,false,false,false))throw new InvalidOperationException("auto-restart after 20s unhealthy");
         if(ShouldAutoRestart(true,true,false,1000,20999,0,false,false,false))throw new InvalidOperationException("no auto-restart before 20s");
         if(ShouldAutoRestart(true,true,true,1000,99000,0,false,false,false))throw new InvalidOperationException("no auto-restart while healthy");
@@ -783,8 +799,12 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         AddField("مدت پیش‌فرض کشیدن (میلی‌ثانیه)",0,5000,d=>d.drag_default_ms,(d,v)=>d.drag_default_ms=v);
         AddField("اندازهٔ دسته (قدم، ۸ تا ۶۴)",8,64,d=>d.chunk_size,(d,v)=>d.chunk_size=v);
         AddField("مکث بین دسته‌ها (میلی‌ثانیه)",0,2000,d=>d.chunk_pause_ms,(d,v)=>d.chunk_pause_ms=v);
+        var freezeBox=new CheckBox{Text="توقف فوری با اولین کلیک یا کلید من هنگام کار (Freeze)",Checked=current.freeze_enabled,AutoSize=true,ForeColor=Theme.Text,Font=Theme.Body,Margin=new Padding(0,10,0,4)};
+        freezeBox.CheckedChanged+=(_,_)=>{if(!loading)presetBox.SelectedIndex=3;};
+        flow.Controls.Add(freezeBox);
+        flow.Controls.Add(Theme.Label("با کلیک شما کار متوقف می‌شود و آن کلیک به برنامه‌ها نمی‌رسد؛ ادامه با دکمه «ادامه بده» یا Ctrl+Alt+F.",Theme.Small,Theme.Dim));
         DesktopSettings Collect(){
-            var d=new DesktopSettings{preset=presetNames[Math.Max(0,presetBox.SelectedIndex)],screenshot_mode=modeBox.SelectedIndex==1?"fixed":"fit"};
+            var d=new DesktopSettings{preset=presetNames[Math.Max(0,presetBox.SelectedIndex)],screenshot_mode=modeBox.SelectedIndex==1?"fixed":"fit",freeze_enabled=freezeBox.Checked};
             foreach(var f in fields)f.Set(d,(int)f.Box.Value);
             return d.Clamp();
         }
@@ -793,6 +813,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
             presetBox.SelectedIndex=Math.Max(0,Array.IndexOf(presetNames,d.preset));
             modeBox.SelectedIndex=d.screenshot_mode=="fixed"?1:0;
             foreach(var f in fields)f.Box.Value=Math.Max(f.Box.Minimum,Math.Min(f.Box.Maximum,f.Get(d)));
+            freezeBox.Checked=d.freeze_enabled;
             loading=false;
         }
         presetBox.SelectedIndexChanged+=(_,_)=>{if(!loading&&presetBox.SelectedIndex<3)Fill(DesktopSettings.Preset(presetNames[presetBox.SelectedIndex]));};
@@ -967,6 +988,12 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         else if(kind=="adapter_history"){history.BeginUpdate();history.Items.Clear();foreach(var row in e.GetProperty("rows").EnumerateArray()){var item=new ListViewItem(SizeText(row.GetProperty("received").GetInt64()));item.SubItems.Add(SizeText(row.GetProperty("sent").GetInt64()));item.SubItems.Add(row.GetProperty("day").GetString()??"");history.Items.Add(item);}history.EndUpdate();}
         else if(kind=="ping"){double ms=e.TryGetProperty("ping_ewma_ms",out var pv)&&pv.TryGetDouble(out var pd)?pd:0;pingPill.Caption.Text="پینگ: "+ms.ToString("0",CultureInfo.InvariantCulture)+" ms";pingPill.Tint(Theme.Accent);headPanel?.PerformLayout();pillsPanel?.PerformLayout();}
         else if(kind=="health"){healthText=HealthText(e);}
+        else if(kind=="freeze"){
+            frozen=e.TryGetProperty("value",out var fv)&&fv.ValueKind==JsonValueKind.True;
+            resumeFreeze.Visible=frozen;
+            if(frozen){currentJob.Text="⏸ متوقف شد، کنترل دست توست";currentJob.ForeColor=Theme.Red;}
+            else RefreshBanner();
+        }
         else if(kind=="fatal"){SetStatus("خطا",Theme.Red);MessageBox.Show(e.GetProperty("message").GetString()??"خطای ورکر");}
     }
     static string SizeText(long n){double d=n;string[] u={"B","KiB","MiB","GiB","TiB"};int i=0;while(d>=1024&&i<u.Length-1){d/=1024;i++;}return i==0?d.ToString("0")+" "+u[i]:d.ToString("0.00")+" "+u[i];}

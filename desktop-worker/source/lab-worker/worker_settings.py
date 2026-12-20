@@ -38,6 +38,11 @@ INT_FIELDS = {
     "chunk_size": (32, 8, 64),
     "chunk_pause_ms": (25, 0, 2000),        # pause between chunks
 }
+BOOL_FIELDS = {
+    # Owner take-back: first physical click/key during a job freezes
+    # agent input (desktop_freeze.py).  Default on for safety.
+    "freeze_enabled": True,
+}
 CHOICE_FIELDS = {
     "preset": ("balanced", ("fast", "balanced", "precise", "custom")),
     # fit = shrink quality/edge until under max_kb; fixed = encode at the
@@ -70,6 +75,7 @@ PRESETS = {
 def defaults() -> dict:
     out = {name: spec[0] for name, spec in INT_FIELDS.items()}
     out.update({name: spec[0] for name, spec in CHOICE_FIELDS.items()})
+    out.update(BOOL_FIELDS)
     out["version"] = SETTINGS_VERSION
     return out
 
@@ -85,6 +91,9 @@ def clamp(raw) -> dict:
             out[name] = max(lo, min(hi, value))
     for name, (_, choices) in CHOICE_FIELDS.items():
         if raw.get(name) in choices:
+            out[name] = raw[name]
+    for name in BOOL_FIELDS:
+        if type(raw.get(name)) is bool:
             out[name] = raw[name]
     return out
 
@@ -118,7 +127,8 @@ def load(state_dir=None) -> dict:
         return defaults()
     if isinstance(raw, dict) and raw.get("version") not in (None, SETTINGS_VERSION):
         # Unknown future version: keep only fields we understand, clamped.
-        raw = {k: v for k, v in raw.items() if k in INT_FIELDS or k in CHOICE_FIELDS}
+        raw = {k: v for k, v in raw.items()
+               if k in INT_FIELDS or k in CHOICE_FIELDS or k in BOOL_FIELDS}
     return clamp(raw)
 
 

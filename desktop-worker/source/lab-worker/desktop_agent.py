@@ -14,6 +14,7 @@ import secrets
 import signed_exec
 import live_client
 import worker_settings
+import desktop_freeze
 
 stop=threading.Event()
 sample_lock=threading.Lock()
@@ -153,15 +154,26 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
     if not isinstance(job,dict) or not isinstance(job.get('id'),str) or not isinstance(lease,str):raise ValueError('invalid claim')
     return execute_claim(origin,key,root,stats,allow_tests,exec_config,job,lease,lane)
 
+def _is_cancel_job(job):
+    try:
+        return json.loads(job.get('payload','')).get('kind')=='cancel'
+    except (ValueError,AttributeError):
+        return False
+
 def execute_claim(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,deliver=None):
     # One job at a time per lane, whichever transport claimed it; the
     # control lane (cancel/desktop) still runs beside a normal job.
     with lane_locks[lane]:
         with lane_running_lock:lane_running[lane]=job['id']
         if live is not None:live.send_busy(lane,job['id'])
+        # Owner take-back is armed for every job except cancel itself:
+        # the owner's first physical click/key freezes agent input.
+        armed=not _is_cancel_job(job)
+        if armed:desktop_freeze.controller.begin_job()
         try:
             return _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,deliver)
         finally:
+            if armed:desktop_freeze.controller.end_job()
             with lane_running_lock:lane_running.pop(lane,None)
             if live is not None:live.send_idle(lane)
 
@@ -227,6 +239,9 @@ def _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,leas
                         result['control_lane']=True
                         result['live_enabled']=bool(exec_config.get('live_enabled',True))
                         result['live_connected']=bool(live is not None and live.connected.is_set())
+                        result['freeze_enabled']=bool(settings_store.get().get('freeze_enabled',True))
+                        result['frozen']=bool(desktop_freeze.controller.frozen)
+                        result['freeze_hook_error']=desktop_freeze.controller.hook_error
                     output={'ok':True,'data':result}
                 succeeded=output.get('ok') is True
             except (WorkerError,OSError,ValueError,TypeError):
@@ -296,7 +311,9 @@ def listen():
             message=json.loads(line);command=message.get('command')
             if command=='stop':stop.set();sample_ready.set();return
             if command=='reload_settings':
-                settings_store.reload();emit('settings_reloaded',**settings_store.get())
+                settings_store.reload();desktop_freeze.controller.set_enabled(bool(settings_store.get().get('freeze_enabled',True)));emit('settings_reloaded',**settings_store.get())
+            if command=='freeze_resume':
+                desktop_freeze.controller.resume('button')
             if command=='adapter_sample':
                 with sample_lock:latest_sample=message
                 sample_ready.set()
@@ -368,6 +385,11 @@ def run(config,require_vm=True):
     live_enabled=bool(config.get('live_enabled',True))
     exec_config['live_enabled']=live_enabled
     adapter=config.get('network_adapter','');stats=Stats(state/'worker-history.sqlite3');stats.snapshot();stats.event('info','ورکر شروع شد؛ منتظر اتصال')
+    def on_freeze_change(frozen):
+        emit('freeze',value=bool(frozen))
+        stats.event('error' if frozen else 'success','متوقف شد، کنترل دست توست؛ برای ادامه دکمه ادامه بده را بزن' if frozen else 'کنترل به ورکر برگشت؛ ادامه کار ممکن است')
+    desktop_freeze.configure(enabled=bool(settings_store.get().get('freeze_enabled',True)),on_change=on_freeze_change)
+    if desktop_freeze.controller.hook_error:stats.event('error','هوک توقف فوری فعال نشد؛ کلیک مالک کار را متوقف نمی‌کند')
     network=threading.Thread(target=network_monitor,args=(state/'worker-history.sqlite3',adapter),daemon=True);network.start()
     mcp=threading.Thread(target=mcp_monitor,args=(origin,),daemon=True);mcp.start()
     if exec_config['enabled']:stats.event('info','اجرای امضاشده توسط کنترلگر مورد اعتماد فعال است')
@@ -421,7 +443,7 @@ def run(config,require_vm=True):
     try:
         while not stop.is_set():stop.wait(1)
     finally:
-        stop.set();sample_ready.set();network.join(timeout=5);mcp.join(timeout=6)
+        stop.set();sample_ready.set();desktop_freeze.shutdown();network.join(timeout=5);mcp.join(timeout=6)
         stats.event('info','ورکر متوقف شد');emit('status',value='stopped');stats.close()
 
 def main():

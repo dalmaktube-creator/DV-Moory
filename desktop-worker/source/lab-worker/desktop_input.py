@@ -134,7 +134,7 @@ def _resolve_settings(settings) -> dict:
                 "double_click_gap_ms": 80, "step_delay_ms": 0,
                 "type_interval_ms": 15, "drag_ms_per_100px": 0,
                 "drag_default_ms": 300, "chunk_size": 32,
-                "chunk_pause_ms": 25, "version": 1}
+                "chunk_pause_ms": 25, "freeze_enabled": True, "version": 1}
 
 
 def chunk_ranges(total: int, chunk_size: int) -> list[tuple[int, int]]:
@@ -1330,6 +1330,29 @@ def capture_screenshot(region=None, max_width: int = 0,
 # Execution
 # --------------------------------------------------------------------------
 
+def _freeze_check() -> None:
+    """Raise FROZEN if the owner took control mid-batch."""
+    try:
+        import desktop_freeze
+    except Exception:
+        return
+    if desktop_freeze.controller.frozen:
+        raise DesktopInputError(
+            "FROZEN: owner took control of the VM; input paused until resume",
+            code="FROZEN")
+
+
+def _sleep_interruptible(seconds: float) -> None:
+    """Sleep in slices so Freeze stops long drags/waits promptly."""
+    deadline = time.monotonic() + seconds
+    while True:
+        _freeze_check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.02, remaining))
+
+
 def _execute(user32, action: dict, virt, cfg: dict) -> None:
     kind = action["type"]
     if kind == "move":
@@ -1361,7 +1384,7 @@ def _execute(user32, action: dict, virt, cfg: dict) -> None:
                 y = round(action["y1"] + (action["y2"] - action["y1"]) * step / steps)
                 _send(user32, [_move_event(x, y, virt)])
                 if duration:
-                    time.sleep(duration / steps / 1000)
+                    _sleep_interruptible(duration / steps / 1000)
         finally:
             # Always release the button, at the exact end point.
             try:
@@ -1380,13 +1403,14 @@ def _execute(user32, action: dict, virt, cfg: dict) -> None:
         # so one Python character per batch keeps the pair together.
         text = action["text"]
         for i, ch in enumerate(text):
+            _freeze_check()
             _send(user32, _type_events(ch))
             if i + 1 < len(text):
                 time.sleep(cfg["type_interval_ms"] / 1000)
     elif kind == "key":
         _send(user32, _combo_events(action["keys"]))
     elif kind == "wait":
-        time.sleep(action["ms"] / 1000)
+        _sleep_interruptible(action["ms"] / 1000)
 
 
 def _action_points(action: dict) -> list[tuple[int, int]]:
@@ -1440,6 +1464,21 @@ def perform(actions, screenshot: bool = True, region=None,
         _check_inside(region["x"] + region["width"] - 1,
                       region["y"] + region["height"] - 1, virt, "region corner")
 
+    # Owner take-back: input actions are refused while frozen (a
+    # screenshot-only call still works), and Freeze is armed for the
+    # whole batch so the owner's first physical click/key stops it at
+    # the next safe point between actions.
+    has_input = any(a["type"] != "wait" for a in normalized)
+    if has_input:
+        _freeze_check()
+    freeze = None
+    if has_input:
+        try:
+            import desktop_freeze
+            freeze = desktop_freeze.controller
+            freeze.begin_job()
+        except Exception:
+            freeze = None
     completed = 0
     chunks = chunk_ranges(len(normalized), cfg["chunk_size"])
     try:
@@ -1450,6 +1489,8 @@ def perform(actions, screenshot: bool = True, region=None,
             if chunk_index and cfg["chunk_pause_ms"]:
                 time.sleep(cfg["chunk_pause_ms"] / 1000)
             for offset in range(lo, hi):
+                if normalized[offset]["type"] != "wait":
+                    _freeze_check()
                 _execute(user32, normalized[offset], virt, cfg)
                 completed += 1
                 if delay and offset + 1 < len(normalized):
@@ -1457,6 +1498,9 @@ def perform(actions, screenshot: bool = True, region=None,
     except DesktopInputError as exc:
         exc.completed = completed
         raise
+    finally:
+        if freeze is not None:
+            freeze.end_job()
 
     shot, shot_error = None, None
     if screenshot:
