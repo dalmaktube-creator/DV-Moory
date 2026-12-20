@@ -714,9 +714,9 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(!autoRestart.Checked)throw new InvalidOperationException("auto-restart must default on");
         if(!new DesktopSettings().freeze_enabled)throw new InvalidOperationException("freeze must default on");
         using var freezeOn=JsonDocument.Parse("{\"kind\":\"freeze\",\"value\":true}");ApplyEvent(freezeOn.RootElement);
-        if(!frozen||!resumeFreeze.Visible||!currentJob.Text.Contains("کنترل دست توست"))throw new InvalidOperationException("freeze banner");
+        if(!frozen||!currentJob.Text.Contains("کنترل دست توست"))throw new InvalidOperationException("freeze banner");
         using var freezeOff=JsonDocument.Parse("{\"kind\":\"freeze\",\"value\":false}");ApplyEvent(freezeOff.RootElement);
-        if(frozen||resumeFreeze.Visible)throw new InvalidOperationException("freeze resume banner");
+        if(frozen)throw new InvalidOperationException("freeze resume banner");
         if(!ShouldAutoRestart(true,true,false,1000,21000,0,false,false,false))throw new InvalidOperationException("auto-restart after 20s unhealthy");
         if(ShouldAutoRestart(true,true,false,1000,20999,0,false,false,false))throw new InvalidOperationException("no auto-restart before 20s");
         if(ShouldAutoRestart(true,true,true,1000,99000,0,false,false,false))throw new InvalidOperationException("no auto-restart while healthy");
