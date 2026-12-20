@@ -113,7 +113,8 @@ Typed text is never logged or echoed; element values are never returned.
   screenshot budget (KB, enforced inside the Worker), fit vs
   fixed-quality mode, click hold / double-click gap / step delay /
   type interval (ms), drag speed (ms per 100 px; 0 = fixed default
-  duration), chunk size (8..64, default 32) and chunk pause (ms).
+  duration), chunk size (0..256, default 32; 0 behaves as 1) and
+  chunk pause (ms).
   Values are clamped on both sides; a corrupt file falls back to
   balanced defaults. The popup's live test captures once with the
   candidate settings and shows dimensions/KB/quality/encode ms; the

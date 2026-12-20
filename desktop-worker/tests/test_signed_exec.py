@@ -144,7 +144,7 @@ class SignedExecution(unittest.TestCase):
   stored=self.db.execute('SELECT result FROM signed_receipts').fetchone()[0]
   self.assertNotIn('SECRET_IMAGE',stored);self.assertNotIn('سلام',stored)
  def test_fast_desktop_validation_caps(self):
-  bad=[self.fast('list_windows',limit=101),self.fast('window_state',max_elements=501),self.fast('window_state',hwnd=-1),self.fast('element_action',token='bad'),self.fast('element_action',action='click',text='x'),self.fast('element_action',text='x'*2001),self.fast('run_steps',steps=[]),self.fast('run_steps',steps=[{'type':'wait','ms':0}]*65),self.fast('run_steps',observe='everything'),self.fast('run_steps',delay_ms=2001),self.fast('run_steps',timeout=56)]
+  bad=[self.fast('list_windows',limit=101),self.fast('window_state',max_elements=501),self.fast('window_state',hwnd=-1),self.fast('element_action',token='bad'),self.fast('element_action',action='click',text='x'),self.fast('element_action',text='x'*2001),self.fast('run_steps',steps=[]),self.fast('run_steps',steps=[{'type':'wait','ms':0}]*257),self.fast('run_steps',observe='everything'),self.fast('run_steps',delay_ms=2001),self.fast('run_steps',timeout=56)]
   for job in bad:
    with self.assertRaises(signed_exec.SignedExecError):
     signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
