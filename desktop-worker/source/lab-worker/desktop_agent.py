@@ -13,6 +13,7 @@ from moory.lab_protocol import sign_request, MAX_MESSAGE_BYTES
 import secrets
 import signed_exec
 import live_client
+import worker_settings
 
 stop=threading.Event()
 sample_lock=threading.Lock()
@@ -26,6 +27,8 @@ interactive_until=0.0
 # Live channel (stage 4): one outbound WebSocket accelerator over the
 # same queue.  Polling stays as fallback and pauses while live is up.
 live=None
+settings_store=worker_settings.SettingsStore()
+last_health={}
 lane_locks={'normal':threading.Lock(),'control':threading.Lock()}
 lane_running={}
 lane_running_lock=threading.Lock()
@@ -118,6 +121,29 @@ def _signed_db(stats):
     db.execute('PRAGMA busy_timeout=5000')
     return db
 
+def _emit_health(output,elapsed_ms):
+    # Health split for the popup: network ping (live EWMA), job
+    # execution time, and screenshot encode time/size stay separate.
+    # Only metadata is emitted; image data never reaches the GUI log.
+    global last_health
+    shot=None
+    def walk(value):
+        nonlocal shot
+        if shot is not None:return
+        if isinstance(value,dict):
+            if value.get('format')=='jpeg' and 'encode_ms' in value:shot=value;return
+            for item in value.values():walk(item)
+        elif isinstance(value,list):
+            for item in value:walk(item)
+    walk(output)
+    health={'exec_ms':elapsed_ms}
+    if live is not None:health.update(live.ping.snapshot())
+    if shot is not None:
+        for key in ('width','height','bytes','kb','quality','max_edge','max_kb','mode','preset','scale','capture_ms','encode_ms','encode_attempts','capped','unchanged'):
+            if key in shot:health['shot_'+key]=shot[key]
+    last_health=health
+    emit('health',**health)
+
 def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal'):
     response=send(origin,key,'/lab/v1/poll',{'lane':lane} if lane=='control' else {},stats)
     claim=response.get('claim')
@@ -186,10 +212,10 @@ def _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,leas
                                 interactive_until=time.monotonic()+120
                                 if obj['kind']=='desktop':
                                     import desktop_input
-                                    return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'],unchanged_since=obj.get('unchanged_since'))
+                                    return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'],unchanged_since=obj.get('unchanged_since'),settings=settings_store.get(),cancel_event=cancel_event)
                                 if obj['kind'] in ('list_windows','window_state','element_action','run_steps'):
                                     import desktop_fast
-                                    return desktop_fast.handle(obj)
+                                    return desktop_fast.handle(obj,settings=settings_store.get(),cancel_event=cancel_event)
                                 raise ValueError('invalid control kind')
                             output=signed_exec.execute_control(db,job,exec_config['public'],exec_config['recipient'],handler)
                     finally:db.close()
@@ -205,6 +231,7 @@ def _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,leas
                 succeeded=output.get('ok') is True
             except (WorkerError,OSError,ValueError,TypeError):
                 output={'ok':False,'error':'workspace operation failed'};succeeded=False
+            _emit_health(output,round((time.monotonic()-started)*1000))
             # Screenshots must not be retained for result resend.
             if action!='desktop_signed':
                 with pending_lock:stats.pending_results[job['id']]=(identity,output)
@@ -268,6 +295,8 @@ def listen():
         try:
             message=json.loads(line);command=message.get('command')
             if command=='stop':stop.set();sample_ready.set();return
+            if command=='reload_settings':
+                settings_store.reload();emit('settings_reloaded',**settings_store.get())
             if command=='adapter_sample':
                 with sample_lock:latest_sample=message
                 sample_ready.set()
@@ -328,6 +357,7 @@ def run(config,require_vm=True):
     installed=Path(__file__).resolve().parent.parent
     if root==state or state.is_relative_to(root) or root==installed or installed.is_relative_to(root) or root.is_relative_to(installed):
         raise ValueError('workspace overlaps protected program or settings')
+    global settings_store;settings_store=worker_settings.SettingsStore(state)
     recipient=config.get('recipient','')
     if not isinstance(recipient,str) or not signed_exec._ID.fullmatch(recipient):raise ValueError('invalid installation identity')
     exec_config={'recipient':recipient,'enabled':bool(config.get('allow_signed_exec',False))}
@@ -352,7 +382,8 @@ def run(config,require_vm=True):
         live=live_client.LiveClient(
             origin,key,recipient,
             on_job=lambda job,lease,lane:live_queues[lane].put((job,lease)),
-            busy_lanes=busy_lanes,on_state=on_live_state)
+            busy_lanes=busy_lanes,on_state=on_live_state,
+            on_ping=lambda snap:emit('ping',**snap))
         for lane in ('normal','control'):
             threading.Thread(target=live_executor,args=(lane,origin,key,root,stats,bool(config.get('allow_tests',False)),exec_config),daemon=True).start()
         threading.Thread(target=live.run_forever,args=(stop,),daemon=True).start()

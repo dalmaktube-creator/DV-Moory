@@ -66,9 +66,18 @@ MAX_DEPTH = 32
 SNAPSHOT_TTL_SECONDS = 120
 MAX_SNAPSHOTS = 8
 MAX_DELAY_MS = 2_000
-# With a ~107k-char screenshot in the same result, cap returned elements
-# so the whole result stays inside the 262144-byte transport limit.
+# With a screenshot in the same result, cap returned elements so the
+# whole result stays inside the 262144-byte transport limit.  The cap
+# shrinks as the owner screenshot budget grows (see _element_cap).
 MAX_ELEMENTS_WITH_SCREENSHOT = 300
+
+
+def _element_cap(settings) -> int:
+    cfg = desktop_input._resolve_settings(settings)
+    # ~107k base64 chars at the 80 KiB default -> 300 elements; scale
+    # the element allowance down for larger screenshot budgets.
+    over = max(0, cfg["screenshot_max_kb"] - 80)
+    return max(50, MAX_ELEMENTS_WITH_SCREENSHOT - over * 2)
 _TOKEN = re.compile(r"s([0-9a-f]{8}):([0-9]{1,4})\Z")
 _ELEMENT_ACTIONS = ("click", "type", "focus")
 _OBSERVE_MODES = ("none", "screenshot", "window_state", "both")
@@ -217,7 +226,7 @@ def _validate_element_step(index, step):
     return out
 
 
-def validate_steps(steps) -> list[dict]:
+def validate_steps(steps, settings=None) -> list[dict]:
     """Validate every step before anything runs; return normalized copy.
 
     Coordinate steps reuse desktop_input.validate_actions (same limits,
@@ -244,7 +253,7 @@ def validate_steps(steps) -> list[dict]:
     if plain:
         try:
             checked = desktop_input.validate_actions(
-                [action for _, action in plain])
+                [action for _, action in plain], settings=settings)
         except desktop_input.DesktopInputError as exc:
             raise FastDesktopError(str(exc),
                                    code="INVALID_REQUEST") from None
@@ -546,7 +555,8 @@ def _clip_region(bounds, screen):
     return {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}
 
 
-def _screenshot(region, max_width, hwnd=None, unchanged_since=None):
+def _screenshot(region, max_width, hwnd=None, unchanged_since=None,
+                settings=None):
     """Best-effort screenshot; returns (shot_or_None, reason_or_None).
 
     The shot carries frame_id/scale/quality/method; with
@@ -557,7 +567,7 @@ def _screenshot(region, max_width, hwnd=None, unchanged_since=None):
     try:
         return desktop_input.capture_screenshot(
             region=region, max_width=max_width, hwnd=hwnd,
-            unchanged_since=unchanged_since), None
+            unchanged_since=unchanged_since, settings=settings), None
     except Exception as exc:  # screenshot must not sink the observation
         return None, f"{type(exc).__name__}: {str(exc)[:160]}"
 
@@ -592,8 +602,9 @@ def _window_state_raw(hwnd, max_elements, max_depth, deadline):
 
 def window_state(hwnd=None, max_elements: int = DEFAULT_MAX_ELEMENTS,
                  max_depth: int = DEFAULT_MAX_DEPTH, screenshot: bool = True,
-                 max_width: int = 1600, timeout: float = 20,
-                 _mint: bool = True, unchanged_since=None) -> dict:
+                 max_width: int = 0, timeout: float = 20,
+                 _mint: bool = True, unchanged_since=None,
+                 settings=None) -> dict:
     hwnd = _check_hwnd(hwnd)
     max_elements = _check_int("max_elements", max_elements, 1, MAX_ELEMENTS)
     max_depth = _check_int("max_depth", max_depth, 0, MAX_DEPTH)
@@ -613,8 +624,9 @@ def window_state(hwnd=None, max_elements: int = DEFAULT_MAX_ELEMENTS,
             element["patterns"] = []
     partial = bool(raw.get("partial"))
     partial_reason = raw.get("partial_reason") or None
-    if screenshot and len(elements) > MAX_ELEMENTS_WITH_SCREENSHOT:
-        elements = elements[:MAX_ELEMENTS_WITH_SCREENSHOT]
+    cap = _element_cap(settings)
+    if screenshot and len(elements) > cap:
+        elements = elements[:cap]
         partial, partial_reason = True, "result_budget"
     snapshot_id = None
     if _mint:
@@ -630,7 +642,7 @@ def window_state(hwnd=None, max_elements: int = DEFAULT_MAX_ELEMENTS,
         else:
             shot, shot_error = _screenshot(
                 region, max_width, hwnd=window.get("hwnd"),
-                unchanged_since=unchanged_since)
+                unchanged_since=unchanged_since, settings=settings)
     return {
         "ok": True, "window": window, "screen": raw.get("screen"),
         "snapshot_id": (f"s{snapshot_id:08x}" if snapshot_id else None),
@@ -674,9 +686,9 @@ def _reread_element(snap, index, deadline):
 
 
 def element_action(token, action: str, text: str = "",
-                   screenshot: bool = False, max_width: int = 1600,
+                   screenshot: bool = False, max_width: int = 0,
                    timeout: float = 20, _invalidate: bool = True,
-                   unchanged_since=None) -> dict:
+                   unchanged_since=None, settings=None) -> dict:
     if action not in _ELEMENT_ACTIONS:
         raise FastDesktopError(
             f"action must be one of {', '.join(_ELEMENT_ACTIONS)}",
@@ -709,12 +721,12 @@ def element_action(token, action: str, text: str = "",
         if method == "pointer_needed" and action == "click":
             desktop_input.perform(
                 [{"type": "click", "x": center["x"], "y": center["y"]}],
-                screenshot=False)
+                screenshot=False, settings=settings)
             method = "pointer"
         elif method == "pointer_needed" and action == "focus":
             desktop_input.perform(
                 [{"type": "click", "x": center["x"], "y": center["y"]}],
-                screenshot=False)
+                screenshot=False, settings=settings)
             method = "pointer_focus"
         elif method == "keyboard_needed":
             # Replace semantics, same as the ValuePattern path: select all,
@@ -727,7 +739,7 @@ def element_action(token, action: str, text: str = "",
                                 "y": center["y"]})
             actions += [{"type": "key", "keys": ["ctrl", "a"]},
                         {"type": "type", "text": text}]
-            desktop_input.perform(actions, screenshot=False)
+            desktop_input.perform(actions, screenshot=False, settings=settings)
             method = "keyboard"
     time.sleep(0.05)
     after = raw.get("after")
@@ -750,7 +762,7 @@ def element_action(token, action: str, text: str = "",
         else:
             shot, shot_error = _screenshot(
                 region, max_width, hwnd=snap["hwnd"],
-                unchanged_since=unchanged_since)
+                unchanged_since=unchanged_since, settings=settings)
     return {
         "ok": True, "action": action, "method": method,
         "token": token, "element": _public_element(element),
@@ -828,21 +840,35 @@ def _diff_summary(before_elements, after_elements):
 
 def run_steps(steps, observe: str = "both", hwnd=None,
               max_elements: int = DEFAULT_MAX_ELEMENTS,
-              max_depth: int = DEFAULT_MAX_DEPTH, max_width: int = 1600,
+              max_depth: int = DEFAULT_MAX_DEPTH, max_width: int = 0,
               delay_ms: int = 0, timeout: float = 50,
-              unchanged_since=None) -> dict:
+              unchanged_since=None, settings=None,
+              cancel_event=None) -> dict:
+    """Run at most 64 steps, chunked inside the Worker.
+
+    Consecutive plain steps execute as one chunk of ``chunk_size``
+    (8..64, default 32) via a single desktop_input.perform call, with
+    ``chunk_pause_ms`` between chunks and a cancellation/deadline check
+    before every chunk -- a 64-click batch is two default chunks, never
+    one uninterruptible block.  Every step gets a numbered result;
+    execution stops at the first failure and the partial report says
+    exactly how far it got.  A failing final observation/screenshot is
+    reported separately and never flips successful steps to failed.
+    """
     if observe not in _OBSERVE_MODES:
         raise FastDesktopError(
             f"observe must be one of {', '.join(_OBSERVE_MODES)}",
             code="INVALID_REQUEST")
+    cfg = desktop_input._resolve_settings(settings)
     hwnd = _check_hwnd(hwnd)
     max_elements = _check_int("max_elements", max_elements, 1, MAX_ELEMENTS)
     max_depth = _check_int("max_depth", max_depth, 0, MAX_DEPTH)
     delay_ms = _check_int("delay_ms", delay_ms, 0, MAX_DELAY_MS)
+    # Request delay and owner step delay: the larger pause wins, so the
+    # popup setting always has an effect and a caller can only slow down.
+    step_delay = max(delay_ms, cfg["step_delay_ms"])
     max_width = desktop_input._validate_max_width(max_width)
-    normalized = validate_steps(steps)  # ALL steps validated up front
-    # Token liveness is also checked up front, so a batch that cannot run
-    # fails before its first step instead of halfway through.
+    normalized = validate_steps(steps, settings=cfg)
     token_snapshots = set()
     for step in normalized:
         if step["type"].startswith("element_"):
@@ -858,49 +884,91 @@ def run_steps(steps, observe: str = "both", hwnd=None,
             baseline = window_state(
                 hwnd=hwnd, max_elements=max_elements, max_depth=max_depth,
                 screenshot=False, timeout=max(1.0, deadline - time.monotonic()),
-                _mint=False)["elements"]
+                _mint=False, settings=cfg)["elements"]
         except FastDesktopError:
-            baseline = None  # diff is best-effort; steps still run
+            baseline = None
     results = []
     failed_step = None
-    for i, step in enumerate(normalized):
+    chunks_run = 0
+    i = 0
+    while i < len(normalized) and failed_step is None:
+        if cancel_event is not None and cancel_event.is_set():
+            failed_step = i
+            results.append({"index": i, "type": normalized[i]["type"],
+                            "ok": False, "error_code": "CANCELLED",
+                            "error": "cancelled before chunk"})
+            break
         if time.monotonic() >= deadline:
             failed_step = i
-            results.append({"index": i, "type": step["type"], "ok": False,
-                            "error_code": "DEADLINE",
+            results.append({"index": i, "type": normalized[i]["type"],
+                            "ok": False, "error_code": "DEADLINE",
                             "error": "batch deadline exceeded"})
             break
-        step_started = time.monotonic()
-        try:
-            if step["type"].startswith("element_"):
-                action = step["type"].removeprefix("element_")
+        if chunks_run and cfg["chunk_pause_ms"]:
+            time.sleep(cfg["chunk_pause_ms"] / 1000)
+        step = normalized[i]
+        if step["type"].startswith("element_"):
+            step_started = time.monotonic()
+            try:
                 outcome = element_action(
-                    step["token"], action, text=step.get("text", ""),
-                    screenshot=False, max_width=max_width,
+                    step["token"], step["type"].removeprefix("element_"),
+                    text=step.get("text", ""), screenshot=False,
+                    max_width=max_width,
                     timeout=max(1.0, deadline - time.monotonic()),
-                    _invalidate=False)
-                detail = {"method": outcome["method"],
-                          "verification": outcome["verification"]}
-            else:
-                desktop_input.perform([step], screenshot=False)
-                detail = {}
-            results.append({
-                "index": i, "type": step["type"], "ok": True,
-                "elapsed_ms": round((time.monotonic() - step_started) * 1000),
-                **detail})
+                    _invalidate=False, settings=cfg)
+                results.append({
+                    "index": i, "type": step["type"], "ok": True,
+                    "elapsed_ms": round((time.monotonic() - step_started) * 1000),
+                    "method": outcome["method"],
+                    "verification": outcome["verification"]})
+                i += 1
+            except Exception as exc:
+                failed_step = i
+                results.append({
+                    "index": i, "type": step["type"], "ok": False,
+                    "elapsed_ms": round((time.monotonic() - step_started) * 1000),
+                    "error_code": getattr(exc, "code", type(exc).__name__),
+                    "error": str(exc)[:240]})
+            chunks_run += 1
+            continue
+        # Plain chunk: consecutive non-element steps, one perform call.
+        j = i
+        while (j < len(normalized) and j - i < cfg["chunk_size"]
+               and not normalized[j]["type"].startswith("element_")):
+            j += 1
+        chunk_started = time.monotonic()
+        try:
+            desktop_input.perform(
+                normalized[i:j], screenshot=False, settings=cfg,
+                cancel_event=cancel_event, step_delay_ms=step_delay)
+            elapsed = round((time.monotonic() - chunk_started) * 1000)
+            for k in range(i, j):
+                results.append({"index": k, "type": normalized[k]["type"],
+                                "ok": True, "chunk": chunks_run,
+                                "elapsed_ms": elapsed if k == i else 0})
+            i = j
         except Exception as exc:
-            failed_step = i
-            results.append({
-                "index": i, "type": step["type"], "ok": False,
-                "elapsed_ms": round((time.monotonic() - step_started) * 1000),
-                "error_code": getattr(exc, "code", type(exc).__name__),
-                "error": str(exc)[:240]})
-            break  # stop at the first failure; never continue blind
-        if delay_ms and i + 1 < len(normalized):
-            time.sleep(delay_ms / 1000)
+            done = getattr(exc, "completed", 0) or 0
+            done = max(0, min(done, j - i))
+            elapsed = round((time.monotonic() - chunk_started) * 1000)
+            for k in range(i, i + done):
+                results.append({"index": k, "type": normalized[k]["type"],
+                                "ok": True, "chunk": chunks_run,
+                                "elapsed_ms": elapsed if k == i else 0})
+            failed_step = i + done
+            if failed_step < len(normalized):
+                results.append({
+                    "index": failed_step,
+                    "type": normalized[failed_step]["type"], "ok": False,
+                    "chunk": chunks_run, "elapsed_ms": elapsed,
+                    "error_code": getattr(exc, "code", type(exc).__name__),
+                    "error": str(exc)[:240]})
+            i = failed_step
+        chunks_run += 1
     for snapshot_id in token_snapshots:
         _store.invalidate(snapshot_id)
     observation = None
+    observation_error = None
     diff = None
     if observe != "none":
         observation = {}
@@ -911,25 +979,35 @@ def run_steps(steps, observe: str = "both", hwnd=None,
                     max_depth=max_depth,
                     screenshot=(observe == "both"), max_width=max_width,
                     timeout=max(1.0, deadline - time.monotonic()),
-                    unchanged_since=unchanged_since)
+                    unchanged_since=unchanged_since, settings=cfg)
                 observation["window_state"] = state
+                if state.get("screenshot_error"):
+                    observation_error = state["screenshot_error"]
                 if baseline is not None:
                     diff = _diff_summary(baseline, state["elements"])
             except FastDesktopError as exc:
                 observation["window_state_error"] = (
                     f"{exc.code}: {str(exc)[:200]}")
+                observation_error = observation["window_state_error"]
         if observe == "screenshot":
             shot, shot_error = _screenshot(
-                None, max_width, unchanged_since=unchanged_since)
+                None, max_width, unchanged_since=unchanged_since,
+                settings=cfg)
             observation["screenshot"] = shot
             observation["screenshot_error"] = shot_error
+            observation_error = shot_error
     return {
         "ok": failed_step is None,
         "steps_total": len(normalized),
         "steps_completed": sum(1 for r in results if r["ok"]),
         "failed_step": failed_step,
+        "partial": failed_step is not None,
+        "chunks": chunks_run,
+        "chunk_size": cfg["chunk_size"],
         "results": results,
         "observation": observation,
+        "observation_ok": observation_error is None,
+        "observation_error": observation_error,
         "diff": diff,
         "elapsed_ms": round((time.monotonic() - started) * 1000),
     }
@@ -939,7 +1017,7 @@ def run_steps(steps, observe: str = "both", hwnd=None,
 # Signed-payload dispatch (called by desktop_agent's control handler)
 # --------------------------------------------------------------------------
 
-def handle(obj: dict) -> dict:
+def handle(obj: dict, settings=None, cancel_event=None) -> dict:
     """Dispatch one verified signed fast-desktop request.
 
     ``obj`` is the already signature/recipient/expiry/anti-replay checked
@@ -954,17 +1032,19 @@ def handle(obj: dict) -> dict:
             hwnd=obj["hwnd"], max_elements=obj["max_elements"],
             max_depth=obj["max_depth"], screenshot=obj["screenshot"],
             max_width=obj["max_width"], timeout=timeout,
-            unchanged_since=obj.get("unchanged_since"))
+            unchanged_since=obj.get("unchanged_since"), settings=settings)
     if kind == "element_action":
         return element_action(
             obj["token"], obj["action"], text=obj["text"],
             screenshot=obj["screenshot"], max_width=obj["max_width"],
-            timeout=timeout, unchanged_since=obj.get("unchanged_since"))
+            timeout=timeout, unchanged_since=obj.get("unchanged_since"),
+            settings=settings)
     if kind == "run_steps":
         return run_steps(
             obj["steps"], observe=obj["observe"], hwnd=obj["hwnd"],
             max_elements=obj["max_elements"], max_depth=obj["max_depth"],
             max_width=obj["max_width"], delay_ms=obj["delay_ms"],
-            timeout=timeout, unchanged_since=obj.get("unchanged_since"))
+            timeout=timeout, unchanged_since=obj.get("unchanged_since"),
+            settings=settings, cancel_event=cancel_event)
     raise FastDesktopError(f"unknown fast desktop kind {kind!r}",
                            code="INVALID_REQUEST")

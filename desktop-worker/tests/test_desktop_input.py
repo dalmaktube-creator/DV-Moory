@@ -303,21 +303,34 @@ class FastScreenshotTests(unittest.TestCase):
             calls.append(quality)
             return b"x" * int(2000 * quality)
 
-        data, quality = di._choose_jpeg(encode, 80250, 80)
+        data, quality, attempts = di._choose_jpeg(encode, 80250, 80)
         self.assertLessEqual(len(data), 80250)
-        self.assertLessEqual(len(calls), 4)
-        # Far under budget: one extra attempt raises quality for text.
-        data, quality = di._choose_jpeg(lambda q: b"x" * 1000, 80250, 80)
+        self.assertLessEqual(attempts, 3)
+        self.assertLessEqual(len(calls), 3)
+        # Far under budget: one extra attempt raises quality for text,
+        # still within the 3-encode budget.
+        data, quality, attempts = di._choose_jpeg(
+            lambda q: b"x" * 1000, 80250, 80)
         self.assertEqual(quality, 88)
+        self.assertLessEqual(attempts, 3)
+        # Fixed quality: exact quality first, hard cap still wins.
+        data, quality, attempts = di._choose_jpeg(
+            lambda q: b"x" * int(2000 * q), 80250, 90, fixed_quality=True)
+        self.assertLessEqual(len(data), 80250)
+        self.assertLess(quality, 90)
+        self.assertLessEqual(attempts, 3)
         # Never fits: caller shrinks width instead.
         self.assertIsNone(di._choose_jpeg(
             lambda q: b"x" * 200000, 80250, 80))
 
     def test_initial_quality_by_size_and_memory(self):
-        self.assertEqual(di._initial_quality(400_000, None), 88)
-        self.assertEqual(di._initial_quality(1_000_000, None), 84)
+        # Owner ceiling is authoritative; remembered quality is reused.
+        self.assertEqual(di._initial_quality(400_000, None), 80)
+        self.assertEqual(di._initial_quality(400_000, None, ceiling=88), 88)
+        self.assertEqual(di._initial_quality(1_000_000, None, ceiling=88), 84)
         self.assertEqual(di._initial_quality(2_000_000, None), 80)
         self.assertEqual(di._initial_quality(2_000_000, 62), 62)
+        self.assertEqual(di._initial_quality(2_000_000, 90), 80)
 
     def test_capture_ladder_order(self):
         self.assertEqual(di._capture_ladder(None),
@@ -337,8 +350,9 @@ class FastScreenshotTests(unittest.TestCase):
         def read(gdi32, mem_dc, bitmap, width, height):
             return pixels_by_method[calls[-1]]
 
-        def encode(gdiplus, ole32, kernel32, bitmap, max_width):
-            return b"\xff\xd8jpeg", 100, 50, 80
+        def encode(gdiplus, ole32, kernel32, bitmap, max_edge, settings):
+            assert len(b"\xff\xd8jpeg") <= settings["screenshot_max_kb"] * 1024
+            return b"\xff\xd8jpeg", 100, 50, 80, 1, False
 
         saved = (di._grab_bitmap, di._read_pixels,
                  di._encode_jpeg_budgeted, di._release_bitmap,
@@ -364,9 +378,9 @@ class FastScreenshotTests(unittest.TestCase):
             calls.append(method)
             return object(), object(), object(), object()
 
-        def encode(gdiplus, ole32, kernel32, bitmap, max_width):
+        def encode(gdiplus, ole32, kernel32, bitmap, max_edge, settings):
             encodes.append(1)
-            return b"\xff\xd8jpeg", 100, 50, 80
+            return b"\xff\xd8jpeg", 100, 50, 80, 1, False
 
         saved = (di._grab_bitmap, di._read_pixels,
                  di._encode_jpeg_budgeted, di._release_bitmap,
@@ -385,6 +399,11 @@ class FastScreenshotTests(unittest.TestCase):
              di._release_bitmap, di._last_frame) = saved
         self.assertFalse(first["unchanged"])
         self.assertEqual(first["scale"], 1.0)
+        for key in ("max_edge", "quality", "bytes", "kb", "max_kb", "mode",
+                    "preset", "source_width", "source_height",
+                    "encode_attempts", "capped"):
+            self.assertIn(key, first)
+        self.assertLessEqual(first["bytes"], first["max_kb"] * 1024)
         self.assertTrue(second["unchanged"])
         self.assertIsNone(second["data"])
         self.assertEqual(second["bytes"], 0)

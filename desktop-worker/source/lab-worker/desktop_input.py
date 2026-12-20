@@ -112,11 +112,43 @@ MAX_SCROLL_NOTCHES = 100
 MAX_KEYS_PER_COMBO = 6
 _COORD_MIN, _COORD_MAX = -65_536, 65_535
 
-SCREENSHOT_MAX_B64 = 107_000  # base64 chars; JPEG stays ~80 KB and readable
+SCREENSHOT_MAX_B64 = 107_000  # legacy name; default budget is settings-driven
 _JPEG_MAX_BYTES = SCREENSHOT_MAX_B64 * 3 // 4
 _MIN_SCREENSHOT_WIDTH = 240
+# Outer batch cap shared with signed_exec/helper: never above 64 steps.
+MAX_BATCH_STEPS = 64
 
 _BUTTONS = ("left", "right", "middle")
+
+
+def _resolve_settings(settings) -> dict:
+    """Clamp caller/worker settings; None means balanced defaults."""
+    try:
+        import worker_settings
+        return worker_settings.clamp(settings) if settings else worker_settings.defaults()
+    except Exception:
+        # Standalone copy without the settings module: safe defaults.
+        return {"screenshot_max_edge": 1600, "screenshot_quality": 80,
+                "screenshot_max_kb": 80, "screenshot_mode": "fit",
+                "preset": "balanced", "click_hold_ms": 30,
+                "double_click_gap_ms": 80, "step_delay_ms": 0,
+                "type_interval_ms": 15, "drag_ms_per_100px": 0,
+                "drag_default_ms": 300, "chunk_size": 32,
+                "chunk_pause_ms": 25, "version": 1}
+
+
+def chunk_ranges(total: int, chunk_size: int) -> list[tuple[int, int]]:
+    """[start, end) ranges for chunked execution (pure, testable)."""
+    size = max(1, min(MAX_BATCH_STEPS, int(chunk_size)))
+    return [(i, min(total, i + size)) for i in range(0, total, size)]
+
+
+def effective_max_edge(max_width, settings: dict) -> int:
+    """Worker max_edge wins; a caller cap only lowers it. 0 = no cap."""
+    edge = settings["screenshot_max_edge"]
+    if type(max_width) is int and max_width > 0:
+        edge = min(edge, max_width)
+    return edge
 
 
 class DesktopInputError(ValueError):
@@ -261,7 +293,7 @@ def _check_keys(index: int, value) -> list[str]:
     return normalized
 
 
-def validate_actions(actions) -> list[dict]:
+def validate_actions(actions, settings=None) -> list[dict]:
     """Validate ``actions`` strictly; return a normalized copy.
 
     Defaults are filled in, key/button names normalized. The input is not
@@ -274,6 +306,7 @@ def validate_actions(actions) -> list[dict]:
     if len(actions) > MAX_ACTIONS:
         raise DesktopInputError(f"at most {MAX_ACTIONS} actions per call")
 
+    cfg = _resolve_settings(settings)
     normalized: list[dict] = []
     total_text = 0
     total_wait_ms = 0
@@ -305,6 +338,16 @@ def validate_actions(actions) -> list[dict]:
         if kind == "drag":
             for field in ("x1", "y1", "x2", "y2"):
                 out[field] = _check_coord(i, field, action[field])
+            if "duration_ms" not in action:
+                # No explicit duration: owner drag speed (ms per 100 px)
+                # or the configured default duration decides.
+                if cfg["drag_ms_per_100px"]:
+                    dist = ((out["x2"] - out["x1"]) ** 2
+                            + (out["y2"] - out["y1"]) ** 2) ** 0.5
+                    out["duration_ms"] = round(
+                        dist / 100 * cfg["drag_ms_per_100px"])
+                else:
+                    out["duration_ms"] = cfg["drag_default_ms"]
             out["duration_ms"] = _check_int(
                 i, "duration_ms", out["duration_ms"], 0, MAX_DRAG_MS)
             total_wait_ms += out["duration_ms"]
@@ -363,8 +406,11 @@ def _validate_region(region) -> dict | None:
 
 
 def _validate_max_width(max_width) -> int:
-    if type(max_width) is not int or not 160 <= max_width <= 3840:
-        raise DesktopInputError("max_width must be an integer 160..3840")
+    # 0 means "worker settings decide" (owner popup is authoritative);
+    # a positive value is an extra caller cap on the longest edge.
+    if type(max_width) is not int or not (max_width == 0
+                                          or 160 <= max_width <= 3840):
+        raise DesktopInputError("max_width must be 0 or an integer 160..3840")
     return max_width
 
 
@@ -424,46 +470,57 @@ def _is_black_frame(pixels: bytes) -> bool:
     return count == 0 or total / (count * 3) <= 4.0
 
 
-def _initial_quality(pixel_count: int, last_quality) -> int:
-    """Adaptive JPEG start quality: remember what fit last time at this
-    size; small crops start high (readable text), full frames at 80."""
-    if type(last_quality) is int and 16 <= last_quality <= 88:
+def _initial_quality(pixel_count: int, last_quality, ceiling: int = 80) -> int:
+    """Start quality: last quality that fit at this size, never above
+    the owner ceiling; small crops may start at the ceiling."""
+    ceiling = max(16, min(95, ceiling))
+    if type(last_quality) is int and 16 <= last_quality <= ceiling:
         return last_quality
     if pixel_count <= 500_000:
-        return 88
+        return ceiling
     if pixel_count <= 1_200_000:
-        return 84
-    return 80
+        return max(16, ceiling - 4) if ceiling > 84 else ceiling
+    return ceiling
 
 
-def _choose_jpeg(encode, budget: int, start_quality: int):
-    """Encode with at most a few attempts, landing near the byte budget.
+def _choose_jpeg(encode, budget: int, start_quality: int,
+                 fixed_quality: bool = False):
+    """Encode under a hard byte budget with at most 3 encodes.
 
-    ``encode(quality) -> bytes``.  Returns (data, quality) or None when
-    even the lowest quality overflows (caller then shrinks the width).
-    The old ladder encoded at 88, 80, 72, ... until one fit; this jumps
-    by the measured overflow ratio and spends one extra attempt to
-    raise quality again when the first try lands far under budget, so
-    a full 1600px frame stays readable at ~80 KB.
+    ``encode(quality) -> bytes``.  Returns (data, quality, attempts) or
+    None when even the lowest quality overflows at this size (caller
+    then shrinks the edge and retries once).  Fit mode starts at the
+    remembered/ceiling quality and jumps by the measured overflow
+    ratio; fixed mode encodes exactly at the chosen quality first and
+    only lowers quality when the hard budget would be broken.
     """
-    quality = start_quality
+    quality = max(16, min(95, start_quality))
     best = None
-    for _ in range(4):
+    attempts = 0
+    raised = False
+    for _ in range(3):
         data = encode(quality)
+        attempts += 1
         if len(data) <= budget:
             if best is None or quality > best[1]:
                 best = (data, quality)
-            if len(data) < budget * 0.55 and quality < 88:
-                quality = min(88, quality + 8)
+            if (not fixed_quality and not raised
+                    and len(data) < budget * 0.55
+                    and quality < 95 and attempts < 3):
+                raised = True
+                quality = min(95, quality + 8)
                 continue
-            return best
+            return best[0], best[1], attempts
         if quality <= 16:
-            return best
-        # JPEG size grows roughly with quality^1.25 here; invert that
-        # instead of walking the old fixed ladder one rung at a time.
+            break
+        # 0.92 safety factor: land under budget within the attempt
+        # budget instead of grazing it and needing a fourth encode.
         quality = max(16, min(quality - 6,
-                              int(quality * (budget / len(data)) ** 0.8)))
-    return best
+                              int(quality * (budget / len(data)) ** 0.8
+                                  * 0.92)))
+    if best is not None:
+        return best[0], best[1], attempts
+    return None
 
 
 def _capture_ladder(hwnd) -> tuple:
@@ -997,13 +1054,21 @@ def _read_pixels(gdi32, mem_dc, bitmap, width: int, height: int) -> bytes:
 
 
 def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
-                          max_width: int) -> tuple[bytes, int, int, int]:
-    """Encode HBITMAP as JPEG <= ~80 KB; returns (jpeg, w, h, quality).
+                          max_edge: int, settings: dict):
+    """Encode HBITMAP under the Worker hard budget.
 
-    Adaptive quality (see _choose_jpeg) with the last quality that fit
-    at this size as the start; width shrinks only when quality alone
-    cannot fit the budget.
+    Returns (jpeg, w, h, quality, attempts, capped).  The longest edge
+    is at most ``max_edge`` and the JPEG at most
+    ``screenshot_max_kb`` KiB -- both enforced here in the Worker, not
+    left to the server.  Normally at most 3 encodes (see _choose_jpeg,
+    starting from the last quality that fit); the edge only shrinks
+    further when even quality 16 overflows, so the hard cap always
+    holds.  ``capped`` is True when fixed-quality mode had to lower
+    quality or edge to respect the byte cap.
     """
+    budget = settings["screenshot_max_kb"] * 1024
+    ceiling = settings["screenshot_quality"]
+    fixed = settings["screenshot_mode"] == "fixed"
     clsid = _ensure_gdiplus(gdiplus)
     image = ctypes.c_void_p()
     try:
@@ -1015,13 +1080,15 @@ def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
         gdiplus.GdipGetImageHeight(image, ctypes.byref(src_h))
         if not src_w.value or not src_h.value:
             raise DesktopInputError("captured bitmap has zero size")
-        size_key = (src_w.value, src_h.value, max_width)
-        target_w = min(src_w.value, max_width)
+        size_key = (src_w.value, src_h.value, max_edge, budget, ceiling, fixed)
+        scale = min(1.0, max_edge / max(src_w.value, src_h.value))
+        target_w = max(1, round(src_w.value * scale))
+        attempts_total = 0
         while True:
             target_h = max(1, round(src_h.value * target_w / src_w.value))
             scaled = None
             try:
-                if target_w == src_w.value:
+                if target_w == src_w.value and target_h == src_h.value:
                     encode_image = image
                 else:
                     scaled = ctypes.c_void_p()
@@ -1048,25 +1115,29 @@ def _encode_jpeg_budgeted(gdiplus, ole32, kernel32, hbitmap,
                         if graphics:
                             gdiplus.GdipDeleteGraphics(graphics)
                     encode_image = scaled
-                start = _initial_quality(
-                    target_w * target_h, _last_quality.get(size_key))
+                start = (ceiling if fixed else _initial_quality(
+                    target_w * target_h, _last_quality.get(size_key), ceiling))
                 chosen = _choose_jpeg(
                     lambda q: _save_jpeg(gdiplus, ole32, kernel32,
                                          encode_image, clsid, q),
-                    _JPEG_MAX_BYTES, start)
+                    budget, start, fixed_quality=fixed)
                 if chosen is not None:
-                    data, quality = chosen
+                    data, quality, attempts = chosen
+                    attempts_total += attempts
                     _last_quality[size_key] = quality
                     if len(_last_quality) > 16:
                         _last_quality.pop(next(iter(_last_quality)))
-                    return data, target_w, target_h, quality
+                    capped = bool(fixed and quality < ceiling)
+                    return (data, target_w, target_h, quality,
+                            attempts_total, capped)
+                attempts_total += 3
             finally:
                 if scaled:
                     gdiplus.GdipDisposeImage(scaled)
             if target_w <= _MIN_SCREENSHOT_WIDTH:
                 raise DesktopInputError(
                     "screenshot could not be compressed under the size budget")
-            target_w = max(_MIN_SCREENSHOT_WIDTH, int(target_w * 0.85))
+            target_w = max(_MIN_SCREENSHOT_WIDTH, int(target_w * 0.7))
     finally:
         if image:
             gdiplus.GdipDisposeImage(image)
@@ -1134,8 +1205,21 @@ def _release_bitmap(win, mem_dc, bitmap, old_object, screen_dc) -> None:
     user32.ReleaseDC(None, screen_dc)
 
 
+def _shot_meta(settings, max_edge, width, height, out_w, out_h, quality,
+               byte_count, scale):
+    return {"max_edge": max_edge, "quality": quality,
+            "bytes": byte_count, "kb": round(byte_count / 1024, 1),
+            "max_kb": settings["screenshot_max_kb"],
+            "mode": settings["screenshot_mode"],
+            "preset": settings["preset"],
+            "source_width": width, "source_height": height,
+            "width": out_w, "height": out_h, "scale": scale}
+
+
 def _capture(win, region: dict, max_width: int, hwnd=None,
-             unchanged_since=None) -> dict:
+             unchanged_since=None, settings=None) -> dict:
+    cfg = _resolve_settings(settings)
+    max_edge = effective_max_edge(max_width, cfg)
     global _last_frame
     user32, gdi32, gdiplus, ole32, kernel32 = win
     width, height = region["width"], region["height"]
@@ -1165,42 +1249,49 @@ def _capture(win, region: dict, max_width: int, hwnd=None,
                         and _last_frame is not None \
                         and _last_frame["frame_id"] == frame_id \
                         and _last_frame["region"] == region \
-                        and _last_frame["max_width"] == max_width:
+                        and _last_frame.get("meta_key") == (
+                            max_edge, cfg["screenshot_max_kb"],
+                            cfg["screenshot_quality"], cfg["screenshot_mode"]):
                     # No encode, no transfer: the caller already has
                     # this exact frame; scale/size repeat for reference.
+                    meta = dict(_last_frame["meta"])
+                    meta["bytes"] = 0
+                    meta["kb"] = 0
                     return {
                         "format": "jpeg", "mime": "image/jpeg",
                         "encoding": "base64", "data": None,
                         "unchanged": True, "frame_id": frame_id,
-                        "width": _last_frame["width"],
-                        "height": _last_frame["height"],
-                        "bytes": 0, "region": dict(region),
-                        "scale": _last_frame["scale"],
-                        "quality": _last_frame["quality"],
+                        "region": dict(region),
                         "method": method, "capture_ms": capture_ms,
-                        "encode_ms": 0,
+                        "encode_ms": 0, "encode_attempts": 0,
+                        "capped": _last_frame.get("capped", False),
+                        **meta,
                     }
                 encode_started = time.monotonic()
-                jpeg, out_w, out_h, quality = _encode_jpeg_budgeted(
-                    gdiplus, ole32, kernel32, bitmap, max_width)
+                jpeg, out_w, out_h, quality, attempts, capped = \
+                    _encode_jpeg_budgeted(
+                        gdiplus, ole32, kernel32, bitmap, max_edge, cfg)
                 encode_ms = round(
                     (time.monotonic() - encode_started) * 1000)
                 scale = round(out_w / width, 4)
+                meta = _shot_meta(cfg, max_edge, width, height,
+                                  out_w, out_h, quality, len(jpeg), scale)
                 _last_frame = {
                     "frame_id": frame_id, "region": dict(region),
-                    "max_width": max_width, "width": out_w,
-                    "height": out_h, "scale": scale, "quality": quality,
+                    "meta_key": (max_edge, cfg["screenshot_max_kb"],
+                                 cfg["screenshot_quality"],
+                                 cfg["screenshot_mode"]),
+                    "meta": meta, "capped": capped,
                 }
                 return {
                     "format": "jpeg", "mime": "image/jpeg",
                     "encoding": "base64",
                     "data": base64.b64encode(jpeg).decode("ascii"),
                     "unchanged": False, "frame_id": frame_id,
-                    "width": out_w, "height": out_h,
-                    "bytes": len(jpeg), "region": dict(region),
-                    "scale": scale, "quality": quality,
+                    "region": dict(region),
                     "method": method, "capture_ms": capture_ms,
-                    "encode_ms": encode_ms,
+                    "encode_ms": encode_ms, "encode_attempts": attempts,
+                    "capped": capped, **meta,
                 }
             finally:
                 _release_bitmap(win, mem_dc, bitmap, old_object, screen_dc)
@@ -1208,8 +1299,8 @@ def _capture(win, region: dict, max_width: int, hwnd=None,
 
 
 
-def capture_screenshot(region=None, max_width: int = 1600,
-                       unchanged_since=None, hwnd=None) -> dict:
+def capture_screenshot(region=None, max_width: int = 0,
+                       unchanged_since=None, hwnd=None, settings=None) -> dict:
     """Capture the full virtual screen or ``region`` as budgeted JPEG.
 
     With unchanged_since=<previous frame_id> an identical frame returns
@@ -1232,14 +1323,14 @@ def capture_screenshot(region=None, max_width: int = 1600,
                       region["y"] + region["height"] - 1,
                       (vx, vy, vw, vh), "region corner")
     return _capture(win, region, max_width, hwnd=hwnd,
-                    unchanged_since=unchanged_since)
+                    unchanged_since=unchanged_since, settings=settings)
 
 
 # --------------------------------------------------------------------------
 # Execution
 # --------------------------------------------------------------------------
 
-def _execute(user32, action: dict, virt) -> None:
+def _execute(user32, action: dict, virt, cfg: dict) -> None:
     kind = action["type"]
     if kind == "move":
         _move_to(user32, action["x"], action["y"], virt)
@@ -1248,14 +1339,14 @@ def _execute(user32, action: dict, virt) -> None:
         down, up = _button_events(action["button"])
         _send(user32, [down])
         try:
-            time.sleep(0.03)
+            time.sleep(cfg["click_hold_ms"] / 1000)
         finally:
             _send(user32, [up])
         if kind == "double_click":
-            time.sleep(0.08)  # well inside the system double-click time
+            time.sleep(cfg["double_click_gap_ms"] / 1000)
             _send(user32, [down])
             try:
-                time.sleep(0.03)
+                time.sleep(cfg["click_hold_ms"] / 1000)
             finally:
                 _send(user32, [up])
     elif kind == "drag":
@@ -1291,7 +1382,7 @@ def _execute(user32, action: dict, virt) -> None:
         for i, ch in enumerate(text):
             _send(user32, _type_events(ch))
             if i + 1 < len(text):
-                time.sleep(0.015)
+                time.sleep(cfg["type_interval_ms"] / 1000)
     elif kind == "key":
         _send(user32, _combo_events(action["keys"]))
     elif kind == "wait":
@@ -1308,20 +1399,28 @@ def _action_points(action: dict) -> list[tuple[int, int]]:
 
 
 def perform(actions, screenshot: bool = True, region=None,
-            max_width: int = 1600, unchanged_since=None) -> dict:
-    """Execute ``actions`` on the Windows desktop, then screenshot.
+            max_width: int = 0, unchanged_since=None, settings=None,
+            cancel_event=None, step_delay_ms=None) -> dict:
+    """Execute ``actions`` chunked inside the Worker, then screenshot.
 
-    All coordinates and the region are bounds-checked against the virtual
-    screen before anything runs. On a mid-sequence failure the raised
-    DesktopInputError.completed counts the actions that already ran
-    (including when only the final screenshot fails).
+    Chunks of ``chunk_size`` (8..64, default 32) run back to back with
+    ``chunk_pause_ms`` between them and a cancellation check before
+    every chunk, so a 64-click batch never runs as one uninterruptible
+    block.  All coordinates are bounds-checked before anything runs.
+    A mid-sequence failure raises DesktopInputError with ``completed``
+    set; a failing final screenshot does NOT sink successful actions:
+    it returns ``screenshot=None`` plus ``screenshot_error``.
     """
-    normalized = validate_actions(actions)
+    cfg = _resolve_settings(settings)
+    normalized = validate_actions(actions, settings=cfg)
     if type(screenshot) is not bool:
         raise DesktopInputError("screenshot must be a bool")
     region = _validate_region(region)
     max_width = _validate_max_width(max_width)
     unchanged_since = _validate_unchanged_since(unchanged_since)
+    delay = cfg["step_delay_ms"] if step_delay_ms is None else step_delay_ms
+    if type(delay) is not int or not 0 <= delay <= 2000:
+        raise DesktopInputError("step_delay_ms must be an integer 0..2000")
 
     win = _load_win()  # raises a clear error off Windows
     user32 = win[0]
@@ -1342,22 +1441,39 @@ def perform(actions, screenshot: bool = True, region=None,
                       region["y"] + region["height"] - 1, virt, "region corner")
 
     completed = 0
+    chunks = chunk_ranges(len(normalized), cfg["chunk_size"])
     try:
-        for action in normalized:
-            _execute(user32, action, virt)
-            completed += 1
-        shot = None
-        if screenshot:
-            capture_region = region or {"x": vx, "y": vy, "width": vw, "height": vh}
-            shot = _capture(win, capture_region, max_width,
-                            unchanged_since=unchanged_since)
+        for chunk_index, (lo, hi) in enumerate(chunks):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DesktopInputError("cancelled", completed=completed,
+                                        code="CANCELLED")
+            if chunk_index and cfg["chunk_pause_ms"]:
+                time.sleep(cfg["chunk_pause_ms"] / 1000)
+            for offset in range(lo, hi):
+                _execute(user32, normalized[offset], virt, cfg)
+                completed += 1
+                if delay and offset + 1 < len(normalized):
+                    time.sleep(delay / 1000)
     except DesktopInputError as exc:
         exc.completed = completed
         raise
 
+    shot, shot_error = None, None
+    if screenshot:
+        capture_region = region or {"x": vx, "y": vy, "width": vw, "height": vh}
+        try:
+            shot = _capture(win, capture_region, max_width,
+                            unchanged_since=unchanged_since, settings=cfg)
+        except Exception as exc:  # actions already succeeded; report apart
+            if not normalized:
+                raise  # screenshot-only call: the shot IS the job
+            shot_error = f"{getattr(exc, 'code', type(exc).__name__)}: {str(exc)[:200]}"
     return {
         "ok": True,
         "actions_performed": completed,
+        "chunks": len(chunks),
+        "chunk_size": cfg["chunk_size"],
         "screen": {"x": vx, "y": vy, "width": vw, "height": vh},
         "screenshot": shot,
+        "screenshot_error": shot_error,
     }

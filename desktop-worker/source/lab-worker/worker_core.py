@@ -7,7 +7,7 @@ transport and resource limits have been reviewed.
 from __future__ import annotations
 import hashlib
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import platform
 import stat
 import subprocess

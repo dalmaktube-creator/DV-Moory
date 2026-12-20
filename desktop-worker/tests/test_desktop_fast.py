@@ -310,9 +310,11 @@ class Stage3RunStepsTests(FastDesktopTestCase):
         self.assertEqual(out["diff"]["after_count"], 6)
 
     def test_stops_at_first_failure_and_still_observes(self):
-        self.perform.side_effect = [ {"ok": True},
-                                     RuntimeError("input blocked"),
-                                     {"ok": True}]
+        # One chunk of 3; the chunk reports 1 completed before failing,
+        # so the partial report names step 1 and step 2 never runs.
+        failure = df.desktop_input.DesktopInputError(
+            "input blocked", completed=1)
+        self.perform.side_effect = [failure]
         out = df.run_steps([
             {"type": "click", "x": 1, "y": 1},
             {"type": "click", "x": 2, "y": 2},
@@ -322,6 +324,8 @@ class Stage3RunStepsTests(FastDesktopTestCase):
         self.assertEqual(out["failed_step"], 1)
         self.assertEqual(out["steps_completed"], 1)
         self.assertEqual(len(out["results"]), 2)  # third never ran
+        self.assertTrue(out["partial"])
+        self.assertEqual([r["index"] for r in out["results"]], [0, 1])
         self.assertIn("window_state", out["observation"])
 
     def test_observe_none_and_screenshot_only(self):
@@ -330,7 +334,9 @@ class Stage3RunStepsTests(FastDesktopTestCase):
         out = df.run_steps([{"type": "wait", "ms": 0}],
                            observe="screenshot")
         self.assertIsNotNone(out["observation"]["screenshot"])
-        self.capture.assert_called_with(region=None, max_width=1600, hwnd=None, unchanged_since=None)
+        args, kwargs = self.capture.call_args
+        self.assertEqual(kwargs["max_width"], 0)  # worker settings decide
+        self.assertEqual(kwargs["settings"]["screenshot_max_edge"], 1600)
 
 
 @unittest.skipUnless(sys.platform == "win32", "real UIA needs Windows")

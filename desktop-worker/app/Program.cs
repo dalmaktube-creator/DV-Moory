@@ -110,6 +110,50 @@ internal class StatusPill:RoundedPanel {
         Invalidate();
     }
 }
+
+// Owner desktop settings: same versioned file the Python worker reads
+// (desktop-settings.json in the state folder). Presets are named bundles
+// of the same fields; editing any field switches the preset to custom.
+internal sealed class DesktopSettings {
+    public string preset="balanced", screenshot_mode="fit";
+    public int screenshot_max_edge=1600, screenshot_quality=80, screenshot_max_kb=80,
+        click_hold_ms=30, double_click_gap_ms=80, step_delay_ms=0, type_interval_ms=15,
+        drag_ms_per_100px=0, drag_default_ms=300, chunk_size=32, chunk_pause_ms=25;
+    public static DesktopSettings Preset(string name){
+        var d=new DesktopSettings{preset=name};
+        if(name=="fast"){d.screenshot_max_edge=1280;d.screenshot_quality=70;d.screenshot_max_kb=48;d.click_hold_ms=15;d.double_click_gap_ms=60;d.type_interval_ms=8;d.drag_ms_per_100px=40;d.drag_default_ms=150;d.chunk_size=64;d.chunk_pause_ms=0;}
+        else if(name=="precise"){d.screenshot_max_edge=1920;d.screenshot_quality=88;d.screenshot_max_kb=120;d.click_hold_ms=50;d.double_click_gap_ms=100;d.step_delay_ms=20;d.type_interval_ms=25;d.drag_ms_per_100px=120;d.drag_default_ms=500;d.chunk_size=16;d.chunk_pause_ms=50;}
+        else if(name!="balanced")d.preset="custom";
+        return d.Clamp();
+    }
+    static int C(int v,int lo,int hi)=>Math.Max(lo,Math.Min(hi,v));
+    public DesktopSettings Clamp(){
+        screenshot_max_edge=C(screenshot_max_edge,320,2560);screenshot_quality=C(screenshot_quality,16,95);
+        screenshot_max_kb=C(screenshot_max_kb,16,150);click_hold_ms=C(click_hold_ms,0,500);
+        double_click_gap_ms=C(double_click_gap_ms,10,400);step_delay_ms=C(step_delay_ms,0,2000);
+        type_interval_ms=C(type_interval_ms,0,200);drag_ms_per_100px=C(drag_ms_per_100px,0,2000);
+        drag_default_ms=C(drag_default_ms,0,5000);chunk_size=C(chunk_size,8,64);chunk_pause_ms=C(chunk_pause_ms,0,2000);
+        if(screenshot_mode!="fixed")screenshot_mode="fit";
+        if(preset is not ("fast" or "balanced" or "precise" or "custom"))preset="custom";
+        return this;
+    }
+    public string ToJson()=>JsonSerializer.Serialize(new{version=1,preset,screenshot_mode,screenshot_max_edge,screenshot_quality,screenshot_max_kb,click_hold_ms,double_click_gap_ms,step_delay_ms,type_interval_ms,drag_ms_per_100px,drag_default_ms,chunk_size,chunk_pause_ms});
+    public static DesktopSettings FromJson(string json){
+        var d=new DesktopSettings();
+        try{using var doc=JsonDocument.Parse(json);var r=doc.RootElement;
+            int Get(string n,int fallback)=>r.TryGetProperty(n,out var v)&&v.TryGetInt32(out var i)?i:fallback;
+            string GetS(string n,string fallback)=>r.TryGetProperty(n,out var v)?v.GetString()??fallback:fallback;
+            d.preset=GetS("preset",d.preset);d.screenshot_mode=GetS("screenshot_mode",d.screenshot_mode);
+            d.screenshot_max_edge=Get("screenshot_max_edge",d.screenshot_max_edge);d.screenshot_quality=Get("screenshot_quality",d.screenshot_quality);
+            d.screenshot_max_kb=Get("screenshot_max_kb",d.screenshot_max_kb);d.click_hold_ms=Get("click_hold_ms",d.click_hold_ms);
+            d.double_click_gap_ms=Get("double_click_gap_ms",d.double_click_gap_ms);d.step_delay_ms=Get("step_delay_ms",d.step_delay_ms);
+            d.type_interval_ms=Get("type_interval_ms",d.type_interval_ms);d.drag_ms_per_100px=Get("drag_ms_per_100px",d.drag_ms_per_100px);
+            d.drag_default_ms=Get("drag_default_ms",d.drag_default_ms);d.chunk_size=Get("chunk_size",d.chunk_size);
+            d.chunk_pause_ms=Get("chunk_pause_ms",d.chunk_pause_ms);
+        }catch{}
+        return d.Clamp();
+    }
+}
 internal sealed class InstallForm:Form {
     readonly TextBox folder=Theme.Field(); readonly Label message=Theme.Label("برای نصب روی ماشین مجازی اختصاصی، مسیر را انتخاب کنید.",null,Theme.Dim);
     readonly CheckBox confirm=new(){Text="تأیید می‌کنم این دستگاه یک VM اختصاصی است.",AutoSize=true,ForeColor=Theme.Text};
@@ -219,7 +263,9 @@ internal sealed class WorkerForm:Form {
     readonly ListView log=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
     readonly Label currentJob=new(){Text="کاری در حال اجرا نیست",Font=new Font("Segoe UI",12.5f,FontStyle.Bold),ForeColor=Theme.Accent,BackColor=Color.Transparent,TextAlign=ContentAlignment.MiddleCenter,Dock=DockStyle.Fill,AutoEllipsis=true,RightToLeft=RightToLeft.Yes};
     readonly ListView history=new(){View=View.Details,FullRowSelect=true,HeaderStyle=ColumnHeaderStyle.None,Dock=DockStyle.Fill,BorderStyle=BorderStyle.None,BackColor=Theme.Surface,ForeColor=Theme.Text,Font=Theme.LogFont,OwnerDraw=true,RightToLeft=RightToLeft.No};
-    readonly StatusPill vmPill=new("VM: متوقف"), mcpPill=new("MCP: متوقف");
+    readonly StatusPill vmPill=new("VM: متوقف"), mcpPill=new("MCP: متوقف"), pingPill=new("پینگ: —");
+    readonly GradientButton desktopSettingsButton=new(){Text="⚙ تنظیمات",From=Theme.Blue,To=Theme.BlueDark,Font=Theme.Bold,Height=34,Width=104,Margin=new Padding(5,0,5,0)};
+    string healthText="سلامت: هنوز داده‌ای نیست";
     readonly ToggleSwitch autoRestart=new(){Checked=true,Size=new Size(46,26),BackColor=Theme.Bg};
     bool vmHealthy,mcpHealthy,manualStop,restarting,autoRestartGaveUp; long unhealthySince; int restartAttempts; string restartKey="";
     internal static bool ShouldAutoRestart(bool enabled,bool started,bool healthy,long unhealthySince,long now,int attempts,bool manual,bool restarting,bool jobRunning)
@@ -264,6 +310,7 @@ internal sealed class WorkerForm:Form {
         stop.Click+=async (_,_)=>{manualStop=true;restartKey="";await StopWorker();};
         autoRestart.CheckedChanged+=(_,_)=>{unhealthySince=0;autoRestartGaveUp=false;restartAttempts=0;try{SaveConfig();}catch{}};
         security.Click+=(_,_)=>{ShowSecurity();RefreshBanner();};
+        desktopSettingsButton.Click+=(_,_)=>ShowDesktopSettings();
         FormClosing+=OnClosing;
     }
     // Largest client size that still fits the screen working area at the
@@ -347,7 +394,7 @@ internal sealed class WorkerForm:Form {
         autoRestart.Margin=new Padding(0,4,10,0);
         new ToolTip().SetToolTip(autoRestart,"اگر ارتباط ۲۰ ثانیه قطع بماند، خودش توقف و دوباره شروع می‌کند");
         pills.Controls.Add(autoLabel);pills.Controls.Add(autoRestart);
-        pills.Controls.Add(vmPill);pills.Controls.Add(mcpPill);pillsPanel=pills;head.Controls.Add(pills,1,0);
+        pills.Controls.Add(vmPill);pills.Controls.Add(mcpPill);pills.Controls.Add(pingPill);pills.Controls.Add(desktopSettingsButton);pillsPanel=pills;head.Controls.Add(pills,1,0);
         return head;
     }
     Control Cluster(string caption,Label value){
@@ -613,6 +660,11 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         lastContactTick=Environment.TickCount64-21000;CheckContactFreshness();if(connectionCard.Text!="VM: نامشخص"||connectionDot.ForeColor!=Theme.Gold)throw new InvalidOperationException("stale indicator");
         using var err=JsonDocument.Parse("{\"kind\":\"status\",\"value\":\"retrying\"}");ApplyEvent(err.RootElement);if(connectionCard.Text!="VM: قطع"||connectionDot.ForeColor!=Theme.Red)throw new InvalidOperationException("failed indicator");
         using var ok=JsonDocument.Parse("{\"kind\":\"mcp_status\",\"value\":\"available\"}");ApplyEvent(ok.RootElement);if(mcpCard.Text!="MCP: در دسترس"||mcpDot.ForeColor!=Theme.Accent)throw new InvalidOperationException("MCP indicator");
+        using var ping=JsonDocument.Parse("{\"kind\":\"ping\",\"ping_ewma_ms\":42.4}");ApplyEvent(ping.RootElement);
+        if(pingPill.Caption.Text!="پینگ: 42 ms")throw new InvalidOperationException("ping pill: "+pingPill.Caption.Text);
+        var fast=DesktopSettings.Preset("fast");if(fast.chunk_size!=64||fast.screenshot_max_kb!=48)throw new InvalidOperationException("fast preset");
+        var clamped=DesktopSettings.FromJson("{\"chunk_size\":999,\"screenshot_max_kb\":1,\"preset\":\"x\"}");
+        if(clamped.chunk_size!=64||clamped.screenshot_max_kb!=16||clamped.preset!="custom")throw new InvalidOperationException("settings clamp");
         lastMcpTick=Environment.TickCount64-31000;CheckContactFreshness();if(mcpCard.Text!="MCP: نامشخص"||mcpDot.ForeColor!=Theme.Gold)throw new InvalidOperationException("MCP stale indicator");
         int before=entries.Count;
         using var raw=JsonDocument.Parse("{\"kind\":\"process_output\",\"message\":\"1234567890 repeated download progress\"}");ApplyEvent(raw.RootElement);
@@ -689,6 +741,103 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         string id=Guid.NewGuid().ToString("N");using(var f=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))using(var w=new StreamWriter(f,Encoding.ASCII))w.Write(id);return id;
     }
     void EnsurePublicKey(){string dest=Path.Combine(data,"controller-public.json");if(!File.Exists(dest))File.Copy(Path.Combine(AppContext.BaseDirectory,"lab-worker","controller-public.json"),dest,false);}
+
+    string DesktopSettingsPath=>Path.Combine(data,"desktop-settings.json");
+    DesktopSettings LoadDesktopSettings()=>File.Exists(DesktopSettingsPath)?DesktopSettings.FromJson(File.ReadAllText(DesktopSettingsPath)):new DesktopSettings();
+    static string HealthText(JsonElement e){
+        string Num(string n,string unit)=>e.TryGetProperty(n,out var v)&&v.TryGetDouble(out var d)?d.ToString("0.#",CultureInfo.InvariantCulture)+unit:"—";
+        return "سلامت — پینگ شبکه: "+Num("ping_ewma_ms"," ms")+" | اجرای کار: "+Num("exec_ms"," ms")+" | انکد اسکرین‌شات: "+Num("shot_encode_ms"," ms")+" | حجم: "+Num("shot_kb"," KB")+" | کیفیت: "+Num("shot_quality","")+" | ابعاد: "+Num("shot_width","")+"×"+Num("shot_height","");
+    }
+    void ShowDesktopSettings(){
+        var current=LoadDesktopSettings();
+        using var dialog=new Form{Text="تنظیمات دسکتاپ",ClientSize=new Size(760,720),MinimumSize=new Size(760,640)};Theme.Apply(dialog);dialog.RightToLeft=RightToLeft.Yes;
+        var flow=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,Padding=new Padding(22),AutoScroll=true};dialog.Controls.Add(flow);
+        flow.Controls.Add(Theme.Label("تنظیمات اسکرین‌شات و سرعت",Theme.Title));
+        var health=Theme.Label(healthText,Theme.Small,Theme.Dim);health.MaximumSize=new Size(690,0);flow.Controls.Add(health);
+        var presetBox=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=260,Font=Theme.Body,BackColor=Theme.FieldBg,ForeColor=Theme.Text};
+        presetBox.Items.AddRange(new object[]{"سریع","متعادل","دقیق","سفارشی"});
+        string[] presetNames={"fast","balanced","precise","custom"};
+        presetBox.SelectedIndex=Math.Max(0,Array.IndexOf(presetNames,current.preset));
+        var presetRow=new FlowLayoutPanel{AutoSize=true,WrapContents=false};presetRow.Controls.Add(Theme.Label("پریست"));presetRow.Controls.Add(presetBox);flow.Controls.Add(presetRow);
+        var modeBox=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=320,Font=Theme.Body,BackColor=Theme.FieldBg,ForeColor=Theme.Text};
+        modeBox.Items.AddRange(new object[]{"جا شدن در حجم (کیفیت تا سقف حجم کم می‌شود)","کیفیت ثابت (سقف حجم باز هم سخت است)"});
+        modeBox.SelectedIndex=current.screenshot_mode=="fixed"?1:0;
+        var modeRow=new FlowLayoutPanel{AutoSize=true,WrapContents=false};modeRow.Controls.Add(Theme.Label("حالت اسکرین‌شات"));modeRow.Controls.Add(modeBox);flow.Controls.Add(modeRow);
+        var fields=new List<(string Label,NumericUpDown Box,Func<DesktopSettings,int> Get,Action<DesktopSettings,int> Set)>();
+        bool loading=true;
+        void AddField(string label,int lo,int hi,Func<DesktopSettings,int> get,Action<DesktopSettings,int> set){
+            var box=new NumericUpDown{Minimum=lo,Maximum=hi,Width=130,Font=Theme.Body,BackColor=Theme.FieldBg,ForeColor=Theme.Text,Value=Math.Max(lo,Math.Min(hi,get(current)))};
+            box.ValueChanged+=(_,_)=>{if(!loading)presetBox.SelectedIndex=3;};
+            var row=new FlowLayoutPanel{AutoSize=true,WrapContents=false,Margin=new Padding(0,3,0,3)};
+            var caption=Theme.Label(label);caption.AutoSize=false;caption.Width=470;caption.Height=28;row.Controls.Add(caption);row.Controls.Add(box);flow.Controls.Add(row);
+            fields.Add((label,box,get,set));
+        }
+        AddField("بزرگ‌ترین ضلع اسکرین‌شات (پیکسل)",320,2560,d=>d.screenshot_max_edge,(d,v)=>d.screenshot_max_edge=v);
+        AddField("کیفیت JPEG (درصد)",16,95,d=>d.screenshot_quality,(d,v)=>d.screenshot_quality=v);
+        AddField("سقف سخت حجم اسکرین‌شات (KB)",16,150,d=>d.screenshot_max_kb,(d,v)=>d.screenshot_max_kb=v);
+        AddField("مکث نگه‌داشتن کلیک (میلی‌ثانیه)",0,500,d=>d.click_hold_ms,(d,v)=>d.click_hold_ms=v);
+        AddField("فاصلهٔ دو کلیک (میلی‌ثانیه)",10,400,d=>d.double_click_gap_ms,(d,v)=>d.double_click_gap_ms=v);
+        AddField("مکث بین قدم‌ها (میلی‌ثانیه)",0,2000,d=>d.step_delay_ms,(d,v)=>d.step_delay_ms=v);
+        AddField("مکث بین حرف‌های تایپ (میلی‌ثانیه)",0,200,d=>d.type_interval_ms,(d,v)=>d.type_interval_ms=v);
+        AddField("سرعت کشیدن (میلی‌ثانیه به ازای هر ۱۰۰ پیکسل؛ ۰ = مدت ثابت)",0,2000,d=>d.drag_ms_per_100px,(d,v)=>d.drag_ms_per_100px=v);
+        AddField("مدت پیش‌فرض کشیدن (میلی‌ثانیه)",0,5000,d=>d.drag_default_ms,(d,v)=>d.drag_default_ms=v);
+        AddField("اندازهٔ دسته (قدم، ۸ تا ۶۴)",8,64,d=>d.chunk_size,(d,v)=>d.chunk_size=v);
+        AddField("مکث بین دسته‌ها (میلی‌ثانیه)",0,2000,d=>d.chunk_pause_ms,(d,v)=>d.chunk_pause_ms=v);
+        DesktopSettings Collect(){
+            var d=new DesktopSettings{preset=presetNames[Math.Max(0,presetBox.SelectedIndex)],screenshot_mode=modeBox.SelectedIndex==1?"fixed":"fit"};
+            foreach(var f in fields)f.Set(d,(int)f.Box.Value);
+            return d.Clamp();
+        }
+        void Fill(DesktopSettings d){
+            loading=true;current=d;
+            presetBox.SelectedIndex=Math.Max(0,Array.IndexOf(presetNames,d.preset));
+            modeBox.SelectedIndex=d.screenshot_mode=="fixed"?1:0;
+            foreach(var f in fields)f.Box.Value=Math.Max(f.Box.Minimum,Math.Min(f.Box.Maximum,f.Get(d)));
+            loading=false;
+        }
+        presetBox.SelectedIndexChanged+=(_,_)=>{if(!loading&&presetBox.SelectedIndex<3)Fill(DesktopSettings.Preset(presetNames[presetBox.SelectedIndex]));};
+        modeBox.SelectedIndexChanged+=(_,_)=>{if(!loading)presetBox.SelectedIndex=3;};
+        loading=false;
+        var result=Theme.Label("",Theme.Body,Theme.Accent);result.MaximumSize=new Size(690,0);
+        var buttons=new FlowLayoutPanel{AutoSize=true,WrapContents=false,Margin=new Padding(0,12,0,0)};
+        var save=Theme.Button("ذخیره",Theme.Green);var reset=Theme.Button("بازنشانی به متعادل",Theme.Gold);
+        var test=Theme.Button("تست زندهٔ حجم (بدون ذخیره)",Theme.Blue);var cancel=Theme.Button("انصراف",Theme.Blue);
+        buttons.Controls.Add(save);buttons.Controls.Add(reset);buttons.Controls.Add(test);buttons.Controls.Add(cancel);
+        flow.Controls.Add(buttons);flow.Controls.Add(result);
+        reset.Click+=(_,_)=>Fill(DesktopSettings.Preset("balanced"));
+        save.Click+=async (_,_)=>{
+            try{Directory.CreateDirectory(data);string temp=DesktopSettingsPath+".tmp";File.WriteAllText(temp,Collect().ToJson());File.Move(temp,DesktopSettingsPath,true);
+                await SendControl(new{command="reload_settings"});dialog.DialogResult=DialogResult.OK;dialog.Close();}
+            catch{MessageBox.Show("ذخیرهٔ تنظیمات ناموفق بود.");}
+        };
+        test.Click+=async (_,_)=>{
+            test.Enabled=false;result.Text="در حال تست…";
+            try{result.Text=await TestScreenshotLive(Collect());}
+            catch(Exception ex){result.Text="تست ناموفق: "+ex.GetType().Name;}
+            finally{test.Enabled=true;}
+        };
+        cancel.Click+=(_,_)=>dialog.Close();
+        dialog.ShowDialog(this);
+    }
+    // One-shot capture with candidate settings: metadata only comes back,
+    // the JPEG itself is discarded in Python and never written to disk.
+    async Task<string> TestScreenshotLive(DesktopSettings candidate){
+        string root=AppContext.BaseDirectory,py=Path.Combine(root,"runtime","python.exe");
+        if(!File.Exists(py))return "پایتون داخلی پیدا نشد.";
+        var info=new ProcessStartInfo(py){UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true,WorkingDirectory=root,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
+        info.ArgumentList.Add("-u");info.ArgumentList.Add("-c");
+        info.ArgumentList.Add("import sys,json;sys.path.insert(0,'lab-worker');import desktop_input,worker_settings;cfg=worker_settings.clamp(json.loads(sys.stdin.read()));shot=desktop_input.capture_screenshot(settings=cfg);shot.pop('data',None);print(json.dumps(shot))");
+        info.Environment.Remove("PYTHONPATH");info.Environment.Remove("PYTHONHOME");info.Environment["PYTHONNOUSERSITE"]="1";info.Environment["PYTHONUTF8"]="1";
+        using var p=Process.Start(info)??throw new InvalidOperationException();
+        await p.StandardInput.WriteAsync(candidate.ToJson());p.StandardInput.Close();
+        string output=await p.StandardOutput.ReadToEndAsync();await p.WaitForExitAsync();
+        if(p.ExitCode!=0||output.Trim().Length==0)return "اسکرین‌شات تست گرفته نشد.";
+        using var doc=JsonDocument.Parse(output.Trim().Split('\n').Last());var r=doc.RootElement;
+        return "تست زنده: "+r.GetProperty("width").GetInt32()+"×"+r.GetProperty("height").GetInt32()
+            +" | حجم "+r.GetProperty("kb").GetDouble().ToString("0.#",CultureInfo.InvariantCulture)+" KB از سقف "+candidate.screenshot_max_kb+" KB"
+            +" | کیفیت "+r.GetProperty("quality").GetInt32()+" | انکد "+r.GetProperty("encode_ms").GetInt32()+" ms"
+            +" | تلاش انکد "+r.GetProperty("encode_attempts").GetInt32();
+    }
     void ShowSecurity(){
         string publicPath=Path.Combine(data,"controller-public.json");
         string fingerprint=File.Exists(publicPath)?Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(publicPath))).Substring(0,24):"ناموجود";
@@ -816,6 +965,8 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
             else AddLog(at,level=="success"?"انجام شد":level=="error"?"خطا":"در حال انجام",msg);
         }
         else if(kind=="adapter_history"){history.BeginUpdate();history.Items.Clear();foreach(var row in e.GetProperty("rows").EnumerateArray()){var item=new ListViewItem(SizeText(row.GetProperty("received").GetInt64()));item.SubItems.Add(SizeText(row.GetProperty("sent").GetInt64()));item.SubItems.Add(row.GetProperty("day").GetString()??"");history.Items.Add(item);}history.EndUpdate();}
+        else if(kind=="ping"){double ms=e.TryGetProperty("ping_ewma_ms",out var pv)&&pv.TryGetDouble(out var pd)?pd:0;pingPill.Caption.Text="پینگ: "+ms.ToString("0",CultureInfo.InvariantCulture)+" ms";pingPill.Tint(Theme.Accent);headPanel?.PerformLayout();pillsPanel?.PerformLayout();}
+        else if(kind=="health"){healthText=HealthText(e);}
         else if(kind=="fatal"){SetStatus("خطا",Theme.Red);MessageBox.Show(e.GetProperty("message").GetString()??"خطای ورکر");}
     }
     static string SizeText(long n){double d=n;string[] u={"B","KiB","MiB","GiB","TiB"};int i=0;while(d>=1024&&i<u.Length-1){d/=1024;i++;}return i==0?d.ToString("0")+" "+u[i]:d.ToString("0.00")+" "+u[i];}

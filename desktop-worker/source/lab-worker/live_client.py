@@ -45,7 +45,42 @@ from moory.lab_protocol import (
     transfer_announcement,
 )
 
-WORKER_VERSION = "live-1"
+WORKER_VERSION = "live-2"
+
+
+class PingTracker:
+    """Round-trip ping with EWMA smoothing (pure, unit-testable).
+
+    ``sample(rtt_ms)`` returns the snapshot dict the GUI displays:
+    last, EWMA (alpha 0.2), min, max and sample count.  Network ping
+    is kept separate from job execution / screenshot encode time,
+    which the agent reports in its health event.
+    """
+
+    def __init__(self, alpha: float = 0.2):
+        self.alpha = alpha
+        self.last = None
+        self.ewma = None
+        self.minimum = None
+        self.maximum = None
+        self.count = 0
+
+    def sample(self, rtt_ms: float) -> dict:
+        rtt = max(0.0, float(rtt_ms))
+        self.last = rtt
+        self.ewma = rtt if self.ewma is None else (
+            self.alpha * rtt + (1 - self.alpha) * self.ewma)
+        self.minimum = rtt if self.minimum is None else min(self.minimum, rtt)
+        self.maximum = rtt if self.maximum is None else max(self.maximum, rtt)
+        self.count += 1
+        return self.snapshot()
+
+    def snapshot(self) -> dict:
+        def rnd(value):
+            return None if value is None else round(value, 1)
+        return {"ping_ms": rnd(self.last), "ping_ewma_ms": rnd(self.ewma),
+                "ping_min_ms": rnd(self.minimum),
+                "ping_max_ms": rnd(self.maximum), "ping_samples": self.count}
 _PRIO_CONTROL = 0
 _PRIO_RESULT = 1
 _PRIO_SCREENSHOT = 2
@@ -139,7 +174,7 @@ class LiveClient:
     """
 
     def __init__(self, origin: str, key: bytes, instance_id: str, *,
-                 on_job, busy_lanes, on_state=None,
+                 on_job, busy_lanes, on_state=None, on_ping=None,
                  heartbeat_seconds: float = LIVE_HEARTBEAT_SECONDS,
                  timeout_seconds: float = LIVE_TIMEOUT_SECONDS,
                  allow_insecure_localhost: bool = False):
@@ -149,6 +184,9 @@ class LiveClient:
         self.on_job = on_job
         self.busy_lanes = busy_lanes
         self.on_state = on_state or (lambda connected: None)
+        self.on_ping = on_ping or (lambda snapshot: None)
+        self.ping = PingTracker()
+        self._ping_sent_at = None
         self.heartbeat_seconds = heartbeat_seconds
         self.timeout_seconds = timeout_seconds
         self.allow_insecure_localhost = allow_insecure_localhost
@@ -329,6 +367,7 @@ class LiveClient:
         conn.put_text(_PRIO_CONTROL, hello)
         decoder = WSFrameDecoder(expect_masked=False)
         last_heartbeat = time.monotonic()
+        last_ping = 0.0
         conn.sock.settimeout(1.0)
         pending = getattr(conn, "leftover", b"")
         try:
@@ -361,6 +400,12 @@ class LiveClient:
                     conn.put_text(_PRIO_CONTROL, {
                         "type": "heartbeat",
                         "busy_lanes": sorted(self.busy_lanes())})
+                if now - last_ping >= 5:
+                    # WebSocket ping every 5 s; the gateway answers pong
+                    # ahead of queued chunks, so this is network RTT.
+                    last_ping = now
+                    self._ping_sent_at = time.monotonic()
+                    conn.put(_PRIO_CONTROL, 9, b"moory-ping")
                 self._expire_assemblies(now)
         finally:
             conn.close()
@@ -377,7 +422,14 @@ class LiveClient:
         if opcode == 9:
             conn.put(_PRIO_CONTROL, 10, payload)
             return True
-        if opcode == 10:
+        if opcode == 10:  # pong: round-trip proof for the ping above
+            if self._ping_sent_at is not None:
+                rtt_ms = (time.monotonic() - self._ping_sent_at) * 1000
+                self._ping_sent_at = None
+                try:
+                    self.on_ping(self.ping.sample(rtt_ms))
+                except Exception:
+                    pass  # display callback must never kill the channel
             return True
         if opcode == 8:
             return False

@@ -11,7 +11,7 @@ Typed text is never logged or echoed; element values are never returned.
   class, pid, bounds, minimized/visible/foreground), foreground hwnd,
   virtual screen.
 - `{"kind": "window_state", "hwnd": null, "max_elements": 250,
-  "max_depth": 12, "screenshot": true, "max_width": 1600}` -> one window
+  "max_depth": 12, "screenshot": true, "max_width": 0}` -> one window
   (foreground when `hwnd` is null): UIA tree elements with `token`
   (`s<snapshot>:<index>`), role, name, automation id, bounds, patterns and
   state; `partial` + `partial_reason` (`budget`/`depth`/`deadline`/
@@ -22,7 +22,7 @@ Typed text is never logged or echoed; element values are never returned.
 ## Stage 2: element action by token
 
 - `{"kind": "element_action", "token": "s00000001:2", "action": "click",
-  "text": "", "screenshot": false, "max_width": 1600}` with `action` one
+  "text": "", "screenshot": false, "max_width": 0}` with `action` one
   of `click`, `type` (replace semantics; `text` 1..2000 chars), `focus`.
 - The element fingerprint (role, name, automation id, bounds) is
   re-verified against a fresh walk before acting. A spent, superseded,
@@ -35,7 +35,7 @@ Typed text is never logged or echoed; element values are never returned.
 ## Stage 3: run_steps batch
 
 - `{"kind": "run_steps", "steps": [...], "observe": "both", "hwnd": null,
-  "max_elements": 250, "max_depth": 12, "max_width": 1600,
+  "max_elements": 250, "max_depth": 12, "max_width": 0,
   "delay_ms": 0}` with 1..64 steps. Steps are the existing desktop
   actions (move/click/double_click/drag/scroll/type/key/wait) plus
   `element_click` / `element_type` / `element_focus` with a `token`.
@@ -102,3 +102,37 @@ Typed text is never logged or echoed; element values are never returned.
   `SCREENSHOT_BLACK` (locked/secure desktop or protected content)
   instead of returning a black picture. Desktop Duplication is
   deliberately not used; the optimized BitBlt path is the contract.
+
+## Worker settings, chunked batches, ping (owner popup)
+
+- The Worker **⚙ تنظیمات** popup owns screenshot and speed settings,
+  stored versioned in `desktop-settings.json` in the Worker state
+  folder and reloaded live on save. Presets: fast / balanced (the
+  previous defaults) / precise / custom; reset returns to balanced.
+  Fields: screenshot longest edge (px), JPEG quality (%), hard
+  screenshot budget (KB, enforced inside the Worker), fit vs
+  fixed-quality mode, click hold / double-click gap / step delay /
+  type interval (ms), drag speed (ms per 100 px; 0 = fixed default
+  duration), chunk size (8..64, default 32) and chunk pause (ms).
+  Values are clamped on both sides; a corrupt file falls back to
+  balanced defaults. The popup's live test captures once with the
+  candidate settings and shows dimensions/KB/quality/encode ms; the
+  JPEG is discarded in Python and never written to disk.
+- `max_width: 0` means the popup settings decide the screenshot edge;
+  a positive value is only an extra caller cap. Every screenshot
+  carries `width`, `height`, `source_width`, `source_height`,
+  `max_edge`, `quality`, `bytes`, `kb`, `max_kb`, `mode`, `preset`,
+  `scale`, `encode_attempts` (at most 3 normally, starting from the
+  last quality that fit) and `capped`. The server result cap stays as
+  a backstop; results are still deleted after being read.
+- Batches (desktop actions and `run_steps`, outer cap 64) execute
+  chunked inside the Worker: chunk pause and a cancellation check
+  between chunks, numbered per-step results, `partial` +
+  `failed_step` on failure. A failing final screenshot/observation
+  is reported in `screenshot_error` / `observation_error` and never
+  flips successful steps to failed. (The old 50-action cap in
+  signed validation is why 64-click batches failed while 32 worked.)
+- The Worker sends a WebSocket ping every 5 s on the live channel;
+  the GUI shows the EWMA round-trip beside the connection status,
+  and the settings popup health line separates network ping, job
+  execution time and screenshot encode time/size.

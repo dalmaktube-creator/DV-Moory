@@ -90,10 +90,12 @@ def validate(payload,signature,public,recipient,now=None):
             if not isinstance(obj['stdin'],str) or len(obj['stdin'])>MAX_STDIN_CHARS:raise SignedExecError('invalid stdin')
             _validate_env(obj['env'])
     elif kind=='desktop':
-        if not isinstance(obj['actions'],list) or len(obj['actions'])>50:raise SignedExecError('invalid desktop actions')
+        # Outer batch cap is 64 everywhere (helper, run_steps, desktop);
+        # the old 50 cap here is why 64-click batches failed while 32 worked.
+        if not isinstance(obj['actions'],list) or len(obj['actions'])>64:raise SignedExecError('invalid desktop actions')
         if type(obj['screenshot']) is not bool:raise SignedExecError('invalid desktop screenshot')
         if obj['region'] is not None and (not isinstance(obj['region'],dict) or set(obj['region'])!={'x','y','width','height'} or any(type(obj['region'][k]) is not int for k in obj['region'])):raise SignedExecError('invalid desktop region')
-        if type(obj['max_width']) is not int or not 320<=obj['max_width']<=1920:raise SignedExecError('invalid desktop width')
+        if type(obj['max_width']) is not int or not (obj['max_width']==0 or 320<=obj['max_width']<=1920):raise SignedExecError('invalid desktop width')
     elif kind=='cancel':
         if not isinstance(obj['target_job_id'],str) or not _ID.fullmatch(obj['target_job_id']):raise SignedExecError('invalid cancel target')
     elif kind in ('list_windows','window_state','element_action','run_steps'):
@@ -106,19 +108,22 @@ def validate(payload,signature,public,recipient,now=None):
             if obj['hwnd'] is not None and (type(obj['hwnd']) is not int or not 0<obj['hwnd']<2**63):raise SignedExecError('invalid fast desktop hwnd')
         if kind=='list_windows':_int('limit',1,100)
         elif kind=='window_state':
-            _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',320,1920)
+            _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',0,1920)
+            if 0<obj['max_width']<320:raise SignedExecError('invalid fast desktop field')
             if type(obj['screenshot']) is not bool:raise SignedExecError('invalid fast desktop screenshot')
         elif kind=='element_action':
             if not isinstance(obj['token'],str) or not re.fullmatch(r's[0-9a-f]{8}:[0-9]{1,4}',obj['token']):raise SignedExecError('invalid element token')
             if obj['action'] not in ('click','type','focus'):raise SignedExecError('invalid element action')
             if not isinstance(obj['text'],str) or len(obj['text'])>2000:raise SignedExecError('invalid element text')
             if obj['action']!='type' and obj['text']:raise SignedExecError('invalid element text')
-            _int('max_width',320,1920)
+            _int('max_width',0,1920)
+            if 0<obj['max_width']<320:raise SignedExecError('invalid fast desktop field')
             if type(obj['screenshot']) is not bool:raise SignedExecError('invalid fast desktop screenshot')
         else:
             if not isinstance(obj['steps'],list) or not 1<=len(obj['steps'])<=64:raise SignedExecError('invalid run_steps steps')
             if obj['observe'] not in ('none','screenshot','window_state','both'):raise SignedExecError('invalid run_steps observe')
-            _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',320,1920);_int('delay_ms',0,2000)
+            _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',0,1920)
+            if 0<obj['max_width']<320:raise SignedExecError('invalid fast desktop field');_int('delay_ms',0,2000)
     return obj
 
 def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None,cancel_event=None):
