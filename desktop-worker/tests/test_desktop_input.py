@@ -72,7 +72,9 @@ class ValidateInvalidTests(unittest.TestCase):
         self.assert_invalid("move", "list")
 
     def test_too_many_actions(self):
-        self.assert_invalid([{"type": "wait", "ms": 0}] * 101, "100")
+        self.assertEqual(len(di.validate_actions(
+            [{"type": "wait", "ms": 0}] * 256)), 256)
+        self.assert_invalid([{"type": "wait", "ms": 0}] * 257, "256")
 
     def test_unknown_type_and_non_dict(self):
         self.assert_invalid([{"type": "teleport", "x": 1, "y": 2}], "actions[0]")

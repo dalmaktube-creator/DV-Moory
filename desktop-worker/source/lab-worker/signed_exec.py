@@ -90,9 +90,8 @@ def validate(payload,signature,public,recipient,now=None):
             if not isinstance(obj['stdin'],str) or len(obj['stdin'])>MAX_STDIN_CHARS:raise SignedExecError('invalid stdin')
             _validate_env(obj['env'])
     elif kind=='desktop':
-        # Outer batch cap is 64 everywhere (helper, run_steps, desktop);
-        # the old 50 cap here is why 64-click batches failed while 32 worked.
-        if not isinstance(obj['actions'],list) or len(obj['actions'])>64:raise SignedExecError('invalid desktop actions')
+        # Outer batch cap is 256 everywhere (helper, run_steps, desktop).
+        if not isinstance(obj['actions'],list) or len(obj['actions'])>256:raise SignedExecError('invalid desktop actions')
         if type(obj['screenshot']) is not bool:raise SignedExecError('invalid desktop screenshot')
         if obj['region'] is not None and (not isinstance(obj['region'],dict) or set(obj['region'])!={'x','y','width','height'} or any(type(obj['region'][k]) is not int for k in obj['region'])):raise SignedExecError('invalid desktop region')
         if type(obj['max_width']) is not int or not (obj['max_width']==0 or 320<=obj['max_width']<=1920):raise SignedExecError('invalid desktop width')
@@ -120,7 +119,7 @@ def validate(payload,signature,public,recipient,now=None):
             if 0<obj['max_width']<320:raise SignedExecError('invalid fast desktop field')
             if type(obj['screenshot']) is not bool:raise SignedExecError('invalid fast desktop screenshot')
         else:
-            if not isinstance(obj['steps'],list) or not 1<=len(obj['steps'])<=64:raise SignedExecError('invalid run_steps steps')
+            if not isinstance(obj['steps'],list) or not 1<=len(obj['steps'])<=256:raise SignedExecError('invalid run_steps steps')
             if obj['observe'] not in ('none','screenshot','window_state','both'):raise SignedExecError('invalid run_steps observe')
             _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',0,1920)
             if 0<obj['max_width']<320:raise SignedExecError('invalid fast desktop field')

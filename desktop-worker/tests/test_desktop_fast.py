@@ -265,7 +265,9 @@ class Stage3RunStepsTests(FastDesktopTestCase):
     def test_validate_steps_caps_and_shapes(self):
         self.assertEqual(len(df.validate_steps(
             [{"type": "wait", "ms": 0}] * 64)), 64)
-        for bad in ([], [{"type": "wait", "ms": 0}] * 65,
+        self.assertEqual(len(df.validate_steps(
+            [{"type": "wait", "ms": 0}] * 256)), 256)
+        for bad in ([], [{"type": "wait", "ms": 0}] * 257,
                     [{"type": "teleport"}],
                     [{"type": "element_click"}],
                     [{"type": "element_click", "token": "bad"}],

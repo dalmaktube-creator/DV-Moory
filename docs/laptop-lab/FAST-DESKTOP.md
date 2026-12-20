@@ -36,7 +36,7 @@ Typed text is never logged or echoed; element values are never returned.
 
 - `{"kind": "run_steps", "steps": [...], "observe": "both", "hwnd": null,
   "max_elements": 250, "max_depth": 12, "max_width": 0,
-  "delay_ms": 0}` with 1..64 steps. Steps are the existing desktop
+  "delay_ms": 0}` with 1..256 steps. Steps are the existing desktop
   actions (move/click/double_click/drag/scroll/type/key/wait) plus
   `element_click` / `element_type` / `element_focus` with a `token`.
 - Every step (and every token's liveness) is validated before anything
@@ -125,13 +125,12 @@ Typed text is never logged or echoed; element values are never returned.
   `scale`, `encode_attempts` (at most 3 normally, starting from the
   last quality that fit) and `capped`. The server result cap stays as
   a backstop; results are still deleted after being read.
-- Batches (desktop actions and `run_steps`, outer cap 64) execute
+- Batches (desktop actions and `run_steps`, outer cap 256) execute
   chunked inside the Worker: chunk pause and a cancellation check
   between chunks, numbered per-step results, `partial` +
   `failed_step` on failure. A failing final screenshot/observation
   is reported in `screenshot_error` / `observation_error` and never
-  flips successful steps to failed. (The old 50-action cap in
-  signed validation is why 64-click batches failed while 32 worked.)
+  flips successful steps to failed.
 - The Worker sends a WebSocket ping every 5 s on the live channel;
   the GUI shows the EWMA round-trip beside the connection status,
   and the settings popup health line separates network ping, job

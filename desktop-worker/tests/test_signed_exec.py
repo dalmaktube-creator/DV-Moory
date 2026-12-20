@@ -155,15 +155,18 @@ class SignedExecution(unittest.TestCase):
   for job in (self.control('desktop',unchanged_since='nope'),self.control('cancel',unchanged_since='a'*32)):
    with self.assertRaises(signed_exec.SignedExecError):
     signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
- def test_desktop_64_clicks_validate_65_rejected(self):
-  # Regression: the old 50-action cap failed 64-click batches while
-  # 32-click batches worked; the outer cap is 64 everywhere now.
-  clicks=[{'type':'click','x':i,'y':i} for i in range(64)]
-  job=self.control('desktop',actions=clicks,max_width=0)
-  obj=signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
-  self.assertEqual(len(obj['actions']),64)
+ def test_desktop_batch_cap_256(self):
+  # Outer cap is 256 everywhere: 64 and 256 validate, 257 is rejected.
+  for count in (64,256):
+   clicks=[{'type':'click','x':i,'y':i} for i in range(count)]
+   job=self.control('desktop',actions=clicks,max_width=0)
+   obj=signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
+   self.assertEqual(len(obj['actions']),count)
+   job=self.fast('run_steps',steps=[{'type':'wait','ms':0}]*count)
+   obj=signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
+   self.assertEqual(len(obj['steps']),count)
   with self.assertRaises(signed_exec.SignedExecError):
-   job=self.control('desktop',actions=clicks+[clicks[0]])
+   job=self.control('desktop',actions=[{'type':'click','x':0,'y':0}]*257)
    signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
  def test_cancel_event_kills_process(self):
   import threading

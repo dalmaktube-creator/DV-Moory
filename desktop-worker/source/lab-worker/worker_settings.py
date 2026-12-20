@@ -34,8 +34,8 @@ INT_FIELDS = {
     # per-action duration_ms (default 300 ms) exactly as before.
     "drag_ms_per_100px": (0, 0, 2000),
     "drag_default_ms": (300, 0, 5000),      # drag without duration_ms
-    # Chunked batch execution inside the Worker (outer cap stays 64).
-    "chunk_size": (32, 8, 64),
+    # Chunked batch execution inside the Worker (outer cap 256; 0 = 1).
+    "chunk_size": (32, 0, 256),
     "chunk_pause_ms": (25, 0, 2000),        # pause between chunks
 }
 BOOL_FIELDS = {

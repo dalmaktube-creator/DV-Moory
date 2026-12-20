@@ -67,7 +67,7 @@ region is None (whole virtual screen), a dict
 {"x": int, "y": int, "width": int, "height": int}, or a 4-tuple/list
 (x, y, width, height); it must lie fully inside the virtual screen.
 
-Limits (validation): at most 100 actions, 2000 chars per "type" action,
+Limits (validation): at most 256 actions, 2000 chars per "type" action,
 5000 typed chars total, wait <= 10s each and <= 30s of wait+drag total,
 scroll within +/-100 notches, at most 6 keys per combo.
 
@@ -102,7 +102,7 @@ __all__ = ["DesktopInputError", "validate_actions", "perform", "capture_screensh
 # Limits / constants
 # --------------------------------------------------------------------------
 
-MAX_ACTIONS = 100
+MAX_ACTIONS = 256
 MAX_TEXT_CHARS = 2000
 MAX_TOTAL_TEXT_CHARS = 5000
 MAX_WAIT_MS = 10_000
@@ -115,8 +115,8 @@ _COORD_MIN, _COORD_MAX = -65_536, 65_535
 SCREENSHOT_MAX_B64 = 107_000  # legacy name; default budget is settings-driven
 _JPEG_MAX_BYTES = SCREENSHOT_MAX_B64 * 3 // 4
 _MIN_SCREENSHOT_WIDTH = 240
-# Outer batch cap shared with signed_exec/helper: never above 64 steps.
-MAX_BATCH_STEPS = 64
+# Outer batch cap shared with signed_exec/helper: never above 256 steps.
+MAX_BATCH_STEPS = 256
 
 _BUTTONS = ("left", "right", "middle")
 
@@ -1427,9 +1427,10 @@ def perform(actions, screenshot: bool = True, region=None,
             cancel_event=None, step_delay_ms=None) -> dict:
     """Execute ``actions`` chunked inside the Worker, then screenshot.
 
-    Chunks of ``chunk_size`` (8..64, default 32) run back to back with
+    Chunks of ``chunk_size`` (0..256, default 32; 0 behaves as 1) run
+    back to back with
     ``chunk_pause_ms`` between them and a cancellation check before
-    every chunk, so a 64-click batch never runs as one uninterruptible
+    every chunk, so a large batch never runs as one uninterruptible
     block.  All coordinates are bounds-checked before anything runs.
     A mid-sequence failure raises DesktopInputError with ``completed``
     set; a failing final screenshot does NOT sink successful actions:

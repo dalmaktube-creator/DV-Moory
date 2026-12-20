@@ -10,7 +10,7 @@ read-back verification and a clear STALE error when the token's snapshot is
 gone, expired, superseded, or the element no longer matches its snapshot
 fingerprint. A stale token never acts on a different element.
 
-Stage 3: run_steps() -- at most 64 steps, every step validated before
+Stage 3: run_steps() -- at most 256 steps, every step validated before
 anything runs, execution stops at the first failure, and one final
 observation (window state and/or screenshot) plus a short diff summary is
 returned.
@@ -57,7 +57,7 @@ __all__ = [
     "MAX_STEPS", "SNAPSHOT_TTL_SECONDS",
 ]
 
-MAX_STEPS = 64
+MAX_STEPS = 256
 MAX_WINDOWS = 100
 DEFAULT_MAX_ELEMENTS = 250
 MAX_ELEMENTS = 500
@@ -852,12 +852,13 @@ def run_steps(steps, observe: str = "both", hwnd=None,
               delay_ms: int = 0, timeout: float = 50,
               unchanged_since=None, settings=None,
               cancel_event=None) -> dict:
-    """Run at most 64 steps, chunked inside the Worker.
+    """Run at most 256 steps, chunked inside the Worker.
 
     Consecutive plain steps execute as one chunk of ``chunk_size``
-    (8..64, default 32) via a single desktop_input.perform call, with
+    (0..256, default 32; 0 behaves as 1) via a single
+    desktop_input.perform call, with
     ``chunk_pause_ms`` between chunks and a cancellation/deadline check
-    before every chunk -- a 64-click batch is two default chunks, never
+    before every chunk -- a large batch is split by chunk_size, never
     one uninterruptible block.  Every step gets a numbered result;
     execution stops at the first failure and the partial report says
     exactly how far it got.  A failing final observation/screenshot is
@@ -941,7 +942,8 @@ def run_steps(steps, observe: str = "both", hwnd=None,
             continue
         # Plain chunk: consecutive non-element steps, one perform call.
         j = i
-        while (j < len(normalized) and j - i < cfg["chunk_size"]
+        chunk_size = max(1, min(MAX_STEPS, cfg["chunk_size"]))
+        while (j < len(normalized) and j - i < chunk_size
                and not normalized[j]["type"].startswith("element_")):
             j += 1
         chunk_started = time.monotonic()

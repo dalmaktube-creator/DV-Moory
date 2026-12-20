@@ -133,7 +133,7 @@ internal sealed class DesktopSettings {
         screenshot_max_kb=C(screenshot_max_kb,16,150);click_hold_ms=C(click_hold_ms,0,500);
         double_click_gap_ms=C(double_click_gap_ms,10,400);step_delay_ms=C(step_delay_ms,0,2000);
         type_interval_ms=C(type_interval_ms,0,200);drag_ms_per_100px=C(drag_ms_per_100px,0,2000);
-        drag_default_ms=C(drag_default_ms,0,5000);chunk_size=C(chunk_size,8,64);chunk_pause_ms=C(chunk_pause_ms,0,2000);
+        drag_default_ms=C(drag_default_ms,0,5000);chunk_size=C(chunk_size,0,256);chunk_pause_ms=C(chunk_pause_ms,0,2000);
         if(screenshot_mode!="fixed")screenshot_mode="fit";
         if(preset is not ("fast" or "balanced" or "precise" or "custom"))preset="custom";
         return this;
@@ -675,7 +675,9 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         if(pingPill.Caption.Text!="پینگ: 42 ms")throw new InvalidOperationException("ping pill: "+pingPill.Caption.Text);
         var fast=DesktopSettings.Preset("fast");if(fast.chunk_size!=64||fast.screenshot_max_kb!=48)throw new InvalidOperationException("fast preset");
         var clamped=DesktopSettings.FromJson("{\"chunk_size\":999,\"screenshot_max_kb\":1,\"preset\":\"x\"}");
-        if(clamped.chunk_size!=64||clamped.screenshot_max_kb!=16||clamped.preset!="custom")throw new InvalidOperationException("settings clamp");
+        if(clamped.chunk_size!=256||clamped.screenshot_max_kb!=16||clamped.preset!="custom")throw new InvalidOperationException("settings clamp");
+        if(DesktopSettings.FromJson("{\"chunk_size\":0}").chunk_size!=0)throw new InvalidOperationException("chunk zero");
+        if(DesktopSettings.FromJson("{\"chunk_size\":64}").chunk_size!=64)throw new InvalidOperationException("chunk 64");
         lastMcpTick=Environment.TickCount64-31000;CheckContactFreshness();if(mcpCard.Text!="MCP: نامشخص"||mcpDot.ForeColor!=Theme.Gold)throw new InvalidOperationException("MCP stale indicator");
         int before=entries.Count;
         using var raw=JsonDocument.Parse("{\"kind\":\"process_output\",\"message\":\"1234567890 repeated download progress\"}");ApplyEvent(raw.RootElement);
@@ -797,7 +799,7 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
         AddField("مکث بین حرف‌های تایپ (میلی‌ثانیه)",0,200,d=>d.type_interval_ms,(d,v)=>d.type_interval_ms=v);
         AddField("سرعت کشیدن (میلی‌ثانیه به ازای هر ۱۰۰ پیکسل؛ ۰ = مدت ثابت)",0,2000,d=>d.drag_ms_per_100px,(d,v)=>d.drag_ms_per_100px=v);
         AddField("مدت پیش‌فرض کشیدن (میلی‌ثانیه)",0,5000,d=>d.drag_default_ms,(d,v)=>d.drag_default_ms=v);
-        AddField("اندازهٔ دسته (قدم، ۸ تا ۶۴)",8,64,d=>d.chunk_size,(d,v)=>d.chunk_size=v);
+        AddField("اندازهٔ دسته (قدم، ۰ تا ۲۵۶)",0,256,d=>d.chunk_size,(d,v)=>d.chunk_size=v);
         AddField("مکث بین دسته‌ها (میلی‌ثانیه)",0,2000,d=>d.chunk_pause_ms,(d,v)=>d.chunk_pause_ms=v);
         var freezeBox=new CheckBox{Text="توقف فوری با اولین کلیک یا کلید من هنگام کار (Freeze)",Checked=current.freeze_enabled,AutoSize=true,ForeColor=Theme.Text,Font=Theme.Body,Margin=new Padding(0,10,0,4)};
         freezeBox.CheckedChanged+=(_,_)=>{if(!loading)presetBox.SelectedIndex=3;};

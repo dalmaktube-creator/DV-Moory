@@ -36,11 +36,16 @@ class SettingsTests(unittest.TestCase):
         clamped = ws.clamp({"chunk_size": 999, "screenshot_max_kb": 1,
                             "click_hold_ms": True, "preset": "bogus",
                             "screenshot_mode": "bogus", "unknown": 5})
-        self.assertEqual(clamped["chunk_size"], 64)
+        self.assertEqual(clamped["chunk_size"], 256)
         self.assertEqual(clamped["screenshot_max_kb"], 16)
         self.assertEqual(clamped["click_hold_ms"], 30)  # bool rejected
         self.assertEqual(clamped["preset"], "balanced")
         self.assertEqual(clamped["screenshot_mode"], "fit")
+        for value in (0, 64, 256):
+            self.assertEqual(
+                ws.clamp({"chunk_size": value})["chunk_size"], value)
+        self.assertEqual(ws.clamp({"chunk_size": 257})["chunk_size"], 256)
+        self.assertEqual(ws.clamp({"chunk_size": -1})["chunk_size"], 0)
 
     def test_file_roundtrip_and_corrupt_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,6 +82,9 @@ class SpeedTests(unittest.TestCase):
     def test_chunk_ranges(self):
         self.assertEqual(di.chunk_ranges(64, 32), [(0, 32), (32, 64)])
         self.assertEqual(di.chunk_ranges(64, 64), [(0, 64)])
+        self.assertEqual(di.chunk_ranges(256, 256), [(0, 256)])
+        self.assertEqual(di.chunk_ranges(3, 0), [(0, 1), (1, 2), (2, 3)])
+        self.assertEqual(di.chunk_ranges(300, 257), [(0, 256), (256, 300)])
         self.assertEqual(di.chunk_ranges(10, 8), [(0, 8), (8, 10)])
         self.assertEqual(di.chunk_ranges(0, 32), [])
 
