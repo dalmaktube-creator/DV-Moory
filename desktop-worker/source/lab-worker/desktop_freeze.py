@@ -133,6 +133,19 @@ class FreezeController:
         with self._lock:
             self._active += 1
 
+    def note_synthetic_move(self, x: int, y: int) -> None:
+        """Record where the Worker is about to move the cursor.
+
+        The executor calls this *before* SendInput so the jitter
+        anchor is already at the target even if the hook thread has
+        not processed the injected move event yet; without it a fast
+        batch leaves the anchor far behind and a small physical-
+        looking correction event can cross the threshold and freeze
+        the Worker's own job.
+        """
+        with self._lock:
+            self._worker_pos = (x, y)
+
     def end_job(self) -> None:
         with self._lock:
             self._active = max(0, self._active - 1)

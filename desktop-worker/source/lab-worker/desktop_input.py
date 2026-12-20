@@ -868,17 +868,62 @@ def _send(user32, events: list[_INPUT]) -> None:
             "process is blocking input (UIPI).")
 
 
-def _move_to(user32, x: int, y: int, virt) -> None:
-    """Move via SendInput, then verify/correct to the exact pixel."""
-    _send(user32, [_move_event(x, y, virt)])
+def _note_synthetic_move(x: int, y: int) -> None:
+    try:
+        import desktop_freeze
+        desktop_freeze.controller.note_synthetic_move(x, y)
+    except Exception:
+        pass
+
+
+def _cursor_pos(user32):
     point = _POINT()
-    if user32.GetCursorPos(ctypes.byref(point)) and (point.x, point.y) != (x, y):
-        user32.SetCursorPos(x, y)
-        if user32.GetCursorPos(ctypes.byref(point)) and (point.x, point.y) != (x, y):
-            raise DesktopInputError(
-                f"cursor did not land on ({x}, {y}); it is at "
-                f"({point.x}, {point.y}) - another process may be clipping "
-                "or moving the cursor.")
+    if user32.GetCursorPos(ctypes.byref(point)):
+        return point.x, point.y
+    return None
+
+
+def _move_to(user32, x: int, y: int, virt) -> None:
+    """Move via injected SendInput only, landing on the exact pixel.
+
+    Never use SetCursorPos here: it generates a WM_MOUSEMOVE without
+    the injected flag, which the Freeze hook cannot tell apart from
+    the owner's physical mouse.  In a fast batch the correction event
+    lands far from the hook's last known Worker position, crosses the
+    jitter threshold and freezes the Worker's own job (the 256-move
+    false-freeze).  Absolute SendInput can land a pixel off from
+    0..65535 normalization and GetCursorPos can read a stale position
+    before the input is processed, so wait briefly for the cursor to
+    settle and correct any remaining offset with a relative injected
+    move, which carries the injected flag like every other Worker
+    event.
+    """
+    _note_synthetic_move(x, y)
+    _send(user32, [_move_event(x, y, virt)])
+    for _attempt in range(4):
+        pos = None
+        stable = 0
+        for _poll in range(30):
+            current = _cursor_pos(user32)
+            if current == (x, y):
+                return
+            stable = stable + 1 if current == pos else 0
+            pos = current
+            if stable >= 3:
+                break  # cursor settled off-target; correct it below
+            time.sleep(0.001)
+        if pos is None:
+            return  # cannot verify; the injected move was sent
+        dx, dy = x - pos[0], y - pos[1]
+        if dx == 0 and dy == 0:
+            return
+        _send(user32, [_mouse_event(_MOUSEEVENTF_MOVE, dx, dy)])
+    pos = _cursor_pos(user32)
+    if pos is not None and pos != (x, y):
+        raise DesktopInputError(
+            f"cursor did not land on ({x}, {y}); it is at "
+            f"({pos[0]}, {pos[1]}) - another process may be clipping "
+            "or moving the cursor.")
 
 
 # --------------------------------------------------------------------------
@@ -1382,13 +1427,14 @@ def _execute(user32, action: dict, virt, cfg: dict) -> None:
             for step in range(1, steps + 1):
                 x = round(action["x1"] + (action["x2"] - action["x1"]) * step / steps)
                 y = round(action["y1"] + (action["y2"] - action["y1"]) * step / steps)
+                _note_synthetic_move(x, y)
                 _send(user32, [_move_event(x, y, virt)])
                 if duration:
                     _sleep_interruptible(duration / steps / 1000)
         finally:
             # Always release the button, at the exact end point.
             try:
-                _send(user32, [_move_event(action["x2"], action["y2"], virt)])
+                _move_to(user32, action["x2"], action["y2"], virt)
             finally:
                 _send(user32, [up])
     elif kind == "scroll":

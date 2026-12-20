@@ -183,6 +183,21 @@ class PhysicalMoveTests(unittest.TestCase):
         self.assertEqual(self.releases, [1])
         self.c.end_job()
 
+    def test_noted_synthetic_target_anchors_before_hook_event(self):
+        # Fast batch: executor notes each target before SendInput, so
+        # even if the hook has not seen the injected move yet, jitter
+        # around the real target does not freeze and a real owner
+        # move far from it still does.
+        self.c.begin_job()
+        for x in range(280, 280 + 8 * 256, 8):
+            self.c.note_synthetic_move(x, 300)
+        self.assertFalse(self.c.frozen)
+        self.assertTrue(self.c.handle_mouse(MOUSEMOVE, 0, 2322, 301))
+        self.assertFalse(self.c.frozen)
+        self.assertTrue(self.c.handle_mouse(MOUSEMOVE, 0, 120, 900))
+        self.assertTrue(self.c.frozen)
+        self.c.end_job()
+
     def test_click_freeze_also_releases_buttons_once(self):
         self.c.begin_job()
         self.assertTrue(self.c.handle_mouse(LBUTTONDOWN, 0, 700, 300))
