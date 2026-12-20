@@ -123,7 +123,8 @@ def validate(payload,signature,public,recipient,now=None):
             if not isinstance(obj['steps'],list) or not 1<=len(obj['steps'])<=64:raise SignedExecError('invalid run_steps steps')
             if obj['observe'] not in ('none','screenshot','window_state','both'):raise SignedExecError('invalid run_steps observe')
             _hwnd();_int('max_elements',1,500);_int('max_depth',0,32);_int('max_width',0,1920)
-            if 0<obj['max_width']<320:raise SignedExecError('invalid fast desktop field');_int('delay_ms',0,2000)
+            if 0<obj['max_width']<320:raise SignedExecError('invalid fast desktop field')
+            _int('delay_ms',0,2000)
     return obj
 
 def run_process(argv,cwd,timeout,on_output=None,stdin='',env=None,cancel_event=None):

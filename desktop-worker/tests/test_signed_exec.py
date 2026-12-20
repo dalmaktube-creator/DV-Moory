@@ -159,10 +159,12 @@ class SignedExecution(unittest.TestCase):
   # Regression: the old 50-action cap failed 64-click batches while
   # 32-click batches worked; the outer cap is 64 everywhere now.
   clicks=[{'type':'click','x':i,'y':i} for i in range(64)]
-  obj=signed_exec.validate(*[self.control('desktop',actions=clicks,max_width=0)[k] for k in ('payload','signature')],self.public,self.recipient)
+  job=self.control('desktop',actions=clicks,max_width=0)
+  obj=signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
   self.assertEqual(len(obj['actions']),64)
   with self.assertRaises(signed_exec.SignedExecError):
-   signed_exec.validate(*[self.control('desktop',actions=clicks+[clicks[0]])[k] for k in ('payload','signature')],self.public,self.recipient)
+   job=self.control('desktop',actions=clicks+[clicks[0]])
+   signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)
  def test_cancel_event_kills_process(self):
   import threading
   event=threading.Event();threading.Timer(0.3,event.set).start()
