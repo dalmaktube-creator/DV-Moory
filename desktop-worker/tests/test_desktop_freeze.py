@@ -50,7 +50,6 @@ class FreezeStateTests(unittest.TestCase):
 
     def test_physical_click_freezes_and_is_swallowed(self):
         self.c.begin_job()
-        self.assertFalse(self.c.handle_mouse(MOUSEMOVE, 0))  # move is safe
         self.assertTrue(self.c.handle_mouse(LBUTTONDOWN, 0))  # swallowed
         self.assertTrue(self.c.frozen)
         self.assertEqual(self.events, [True])
@@ -125,6 +124,70 @@ class FreezeStateTests(unittest.TestCase):
         self.assertTrue(self.c.handle_mouse(LBUTTONDOWN, 0))
         self.c.end_job()
         self.assertEqual(self.c.active, 0)
+
+
+class PhysicalMoveTests(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.releases = []
+        self.c = fz.FreezeController(
+            on_change=self.events.append,
+            release_buttons=lambda: self.releases.append(1))
+
+    def test_idle_physical_move_passes(self):
+        self.assertFalse(self.c.handle_mouse(MOUSEMOVE, 0, 500, 400))
+        self.assertFalse(self.c.frozen)
+
+    def test_physical_move_during_job_freezes_swallows_releases(self):
+        self.c.begin_job()
+        # Worker cursor last seen at (700, 300) via injected move.
+        self.assertFalse(self.c.handle_mouse(
+            MOUSEMOVE, fz.LLMHF_INJECTED, 700, 300))
+        # Owner cursor enters the VM window far away: freeze at once.
+        self.assertTrue(self.c.handle_mouse(MOUSEMOVE, 0, 120, 900))
+        self.assertTrue(self.c.frozen)
+        self.assertEqual(self.events, [True])
+        self.assertEqual(self.releases, [1])  # drag button released
+        # While frozen owner moves pass through untouched.
+        self.assertFalse(self.c.handle_mouse(MOUSEMOVE, 0, 200, 800))
+        self.c.end_job()
+
+    def test_jitter_move_swallowed_without_freeze_then_real_move(self):
+        self.c.begin_job()
+        self.c.handle_mouse(MOUSEMOVE, fz.LLMHF_INJECTED, 700, 300)
+        # Within threshold: swallowed so cursor cannot jump, no freeze.
+        self.assertTrue(self.c.handle_mouse(MOUSEMOVE, 0, 702, 301))
+        self.assertFalse(self.c.frozen)
+        self.assertEqual(self.releases, [])
+        # Cumulative real movement away from Worker cursor freezes.
+        self.assertTrue(self.c.handle_mouse(MOUSEMOVE, 0, 720, 300))
+        self.assertTrue(self.c.frozen)
+        self.assertEqual(self.releases, [1])
+        self.c.end_job()
+
+    def test_injected_moves_never_freeze_and_update_anchor(self):
+        self.c.begin_job()
+        for x in range(0, 1000, 50):
+            self.assertFalse(self.c.handle_mouse(
+                MOUSEMOVE, fz.LLMHF_INJECTED, x, 300))
+        self.assertFalse(self.c.frozen)
+        # Anchor followed the Worker to (950, 300): jitter there is safe.
+        self.assertTrue(self.c.handle_mouse(MOUSEMOVE, 0, 951, 300))
+        self.assertFalse(self.c.frozen)
+        self.c.end_job()
+
+    def test_physical_move_without_known_cursor_freezes(self):
+        self.c.begin_job()
+        self.assertTrue(self.c.handle_mouse(MOUSEMOVE, 0, 10, 10))
+        self.assertTrue(self.c.frozen)
+        self.assertEqual(self.releases, [1])
+        self.c.end_job()
+
+    def test_click_freeze_also_releases_buttons_once(self):
+        self.c.begin_job()
+        self.assertTrue(self.c.handle_mouse(LBUTTONDOWN, 0, 700, 300))
+        self.assertEqual(self.releases, [1])
+        self.c.end_job()
 
 
 class SettingsTests(unittest.TestCase):

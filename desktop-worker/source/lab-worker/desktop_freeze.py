@@ -1,8 +1,11 @@
 """Owner take-back (Freeze) for the Moory Desktop worker.
 
-While a job is running, the owner's first physical mouse click or key
-press inside the VM freezes agent input: that first event is swallowed
-so it cannot damage whatever the agent was doing (the incident that
+While a job is running, the owner's first physical mouse move, click
+or key press inside the VM freezes agent input: that first event is
+swallowed and any held mouse button is released immediately, so an
+in-progress drag stroke ends instead of following the owner's cursor
+to wherever it entered the VM window, so it cannot damage whatever
+the agent was doing (the incident that
 created this feature was a stray rectangle dropped on a painting), the
 running batch stops at the next safe point between actions, and later
 input jobs fail with a clear ``FROZEN`` error until the owner resumes
@@ -13,7 +16,7 @@ Physical vs synthetic input is distinguished with the Windows injected
 flags on low-level hooks: ``LLMHF_INJECTED`` (WH_MOUSE_LL) and
 ``LLKHF_INJECTED`` (WH_KEYBOARD_LL).  The Worker's own SendInput events
 carry the flag; input arriving through the VM console should not.
-That last assumption is only proven by a live owner click in the VM.
+That last assumption is only proven by live owner input in the VM.
 
 Hook callbacks do the minimum possible work (classify, flip state,
 queue a notification) because Windows silently removes low-level hooks
@@ -34,7 +37,13 @@ WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
+WM_MOUSEMOVE = 0x0200
 WM_MOUSEWHEEL = 0x020A
+# Physical-move jitter guard: owner moves within this many pixels of
+# the Worker's last known cursor position are swallowed (the cursor
+# must not jump mid-drag) but do not freeze; real entry movement is
+# far larger and freezes on the first such move.
+MOVE_THRESHOLD_PX = 4
 WM_MOUSEHWHEEL = 0x020E
 _MOUSE_DOWN = frozenset({0x0201, 0x0204, 0x0207, 0x020B})  # L/R/M/X down
 LLMHF_INJECTED = 0x00000001
@@ -71,7 +80,8 @@ class FreezeController:
     do I/O, and are safe to call from a low-level hook callback.
     """
 
-    def __init__(self, enabled: bool = True, on_change=None):
+    def __init__(self, enabled: bool = True, on_change=None,
+                 release_buttons=None):
         self._lock = threading.Lock()
         self._enabled = bool(enabled)
         self._frozen = False
@@ -83,6 +93,10 @@ class FreezeController:
         # pressing Ctrl+Alt+F to freeze cannot instantly resume.
         self._resume_armed = True
         self._on_change = on_change
+        # Called once on every freeze transition to force-release any
+        # mouse button the agent is holding (drag stroke ends at once).
+        self._release_buttons = release_buttons
+        self._worker_pos = None     # last injected cursor position
         self.hook_error = None      # set by the hook thread on failure
 
     # -- state ---------------------------------------------------------
@@ -139,6 +153,11 @@ class FreezeController:
     def _notify(self, frozen) -> None:
         if frozen is None:
             return
+        if frozen and self._release_buttons is not None:
+            try:
+                self._release_buttons()
+            except Exception:
+                pass  # release must never break input handling
         callback = self._on_change
         if callback is not None:
             try:
@@ -152,18 +171,43 @@ class FreezeController:
         return True
 
     # -- event classification (hook callbacks) -------------------------
-    def handle_mouse(self, message: int, flags: int) -> bool:
+    def handle_mouse(self, message: int, flags: int,
+                     x: int = None, y: int = None) -> bool:
         """True = swallow this mouse event."""
         if is_injected_mouse(flags):
+            if message == WM_MOUSEMOVE and x is not None and y is not None:
+                with self._lock:
+                    self._worker_pos = (x, y)
             return False
         notify = None
         with self._lock:
-            if (not self._enabled or self._frozen or self._active <= 0
-                    or (message not in _MOUSE_DOWN
-                        and message not in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL))):
+            if not self._enabled or self._frozen or self._active <= 0:
+                if message == WM_MOUSEMOVE and x is not None and y is not None:
+                    self._worker_pos = (x, y)
                 return False
-            swallow = self._freeze_locked()
-            notify = True
+            if message == WM_MOUSEMOVE:
+                # Owner cursor entering/moving in the VM window while a
+                # job runs would yank the shared guest cursor away
+                # mid-drag.  Swallow every physical move; freeze once
+                # it is real movement, not jitter around the Worker's
+                # last known cursor position.
+                if x is None or y is None or self._worker_pos is None:
+                    swallow = self._freeze_locked()
+                    notify = True
+                else:
+                    dx = x - self._worker_pos[0]
+                    dy = y - self._worker_pos[1]
+                    if dx * dx + dy * dy > MOVE_THRESHOLD_PX ** 2:
+                        swallow = self._freeze_locked()
+                        notify = True
+                    else:
+                        return True  # jitter: swallow, do not freeze
+            elif (message in _MOUSE_DOWN
+                    or message in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL)):
+                swallow = self._freeze_locked()
+                notify = True
+            else:
+                return False
         self._notify(notify)
         return swallow
 
@@ -254,7 +298,8 @@ class _HookThread(threading.Thread):
             if n_code >= 0:
                 info = ctypes.cast(
                     l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                if ctrl.handle_mouse(int(w_param), int(info.flags)):
+                if ctrl.handle_mouse(int(w_param), int(info.flags),
+                                     int(info.pt.x), int(info.pt.y)):
                     return 1  # swallow: never reaches applications
             return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
@@ -295,6 +340,38 @@ class _HookThread(threading.Thread):
                 self._thread_id, 0x0012, 0, 0)  # WM_QUIT
 
 
+def _release_all_buttons():  # pragma: no cover - Windows only
+    """Force-release every mouse button via injected button-up events.
+
+    Runs on the freeze transition so a drag stroke the agent was
+    holding ends immediately instead of following the owner's cursor.
+    The events are injected, so the hook never treats them as owner
+    input.  Four tiny SendInput events stay far inside the hook
+    callback timeout.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("mi", MOUSEINPUT)]
+
+    # LEFTUP, RIGHTUP, MIDDLEUP, XUP (X buttons 1 and 2).
+    ups = [(0x0004, 0), (0x0010, 0), (0x0040, 0),
+           (0x0100, 0x0001), (0x0100, 0x0002)]
+    events = (INPUT * len(ups))(*[
+        INPUT(0, MOUSEINPUT(0, 0, data, flags, 0, 0))
+        for flags, data in ups])
+    ctypes.WinDLL("user32").SendInput(
+        len(ups), ctypes.byref(events), ctypes.sizeof(INPUT))
+
+
 _hook_thread = None
 _notify_queue: "queue.Queue[bool]" = queue.Queue()
 
@@ -329,6 +406,8 @@ def configure(enabled: bool = True, on_change=None) -> FreezeController:
         _notifier_started = True
         threading.Thread(target=_notifier_loop, name="moory-freeze-notify",
                          daemon=True).start()
+    if os.name == "nt":
+        controller._release_buttons = _release_all_buttons
     if os.name == "nt" and (_hook_thread is None
                             or not _hook_thread.is_alive()):
         _hook_thread = _HookThread(controller)
