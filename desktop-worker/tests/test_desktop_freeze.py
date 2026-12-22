@@ -205,6 +205,68 @@ class PhysicalMoveTests(unittest.TestCase):
         self.c.end_job()
 
 
+class ScopeTests(unittest.TestCase):
+    """Freeze arms only for mouse/keyboard/UI-control jobs."""
+
+    def test_control_kinds_that_arm(self):
+        self.assertTrue(fz.control_job_needs_freeze(
+            {"kind": "element_action", "action": "click"}))
+        self.assertTrue(fz.control_job_needs_freeze(
+            {"kind": "desktop", "actions": [{"type": "click", "x": 1, "y": 2}]}))
+        self.assertTrue(fz.control_job_needs_freeze(
+            {"kind": "desktop", "actions": [{"type": "key", "keys": ["a"]}]}))
+        self.assertTrue(fz.control_job_needs_freeze(
+            {"kind": "run_steps", "steps": [{"type": "element_click"}]}))
+        self.assertTrue(fz.control_job_needs_freeze(
+            {"kind": "run_steps",
+             "steps": [{"type": "wait"}, {"type": "move", "x": 1, "y": 2}]}))
+
+    def test_read_only_and_non_control_kinds_never_arm(self):
+        for obj in (
+                {"kind": "cancel"},
+                {"kind": "list_windows"},
+                {"kind": "window_state"},
+                {"kind": "desktop", "actions": []},          # screenshot only
+                {"kind": "desktop", "actions": [{"type": "wait"}]},
+                {"kind": "run_steps", "steps": [{"type": "wait"}]},
+                {"kind": "exec"},                              # PowerShell/CI
+                {"kind": "run_tests"},
+                {"kind": "write_text"},
+                {},
+                None,
+                "desktop",
+        ):
+            self.assertFalse(fz.control_job_needs_freeze(obj), obj)
+
+    def test_scope_physical_input_only_freezes_ui_job(self):
+        c = fz.FreezeController()
+        # PowerShell/CI-shaped job: physical input passes, no freeze.
+        with fz.freeze_scope({"kind": "exec"}, ctrl=c) as armed:
+            self.assertFalse(armed)
+            self.assertEqual(c.active, 0)
+            self.assertFalse(c.handle_mouse(LBUTTONDOWN, 0))
+            self.assertFalse(c.handle_key(KEYDOWN, VK_A, 0))
+            self.assertFalse(c.frozen)
+        # UI-control job: first physical input freezes and is swallowed.
+        with fz.freeze_scope({"kind": "element_action"}, ctrl=c) as armed:
+            self.assertTrue(armed)
+            self.assertEqual(c.active, 1)
+            self.assertTrue(c.handle_mouse(LBUTTONDOWN, 0))
+            self.assertTrue(c.frozen)
+        self.assertEqual(c.active, 0)
+
+    def test_agent_does_not_arm_freeze_for_every_job(self):
+        # Regression guard for the over-trigger: execute_claim (the
+        # PowerShell/file/CI path) must not arm Freeze; only the
+        # verified desktop-control handler may, via freeze_scope.
+        agent = (BASE / "lab-worker" / "desktop_agent.py").read_text(
+            encoding="utf-8")
+        claim = agent.split("def execute_claim", 1)[1].split(
+            "def _execute_claim_locked", 1)[0]
+        self.assertNotIn("begin_job", claim)
+        self.assertIn("desktop_freeze.freeze_scope(obj)", agent)
+
+
 class SettingsTests(unittest.TestCase):
     def test_freeze_enabled_defaults_on_and_clamps(self):
         self.assertIs(ws.defaults()["freeze_enabled"], True)

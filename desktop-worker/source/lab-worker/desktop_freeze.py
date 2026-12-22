@@ -1,7 +1,8 @@
 """Owner take-back (Freeze) for the Moory Desktop worker.
 
-While a job is running, the owner's first physical mouse move, click
-or key press inside the VM freezes agent input: that first event is
+While a mouse/keyboard/UI-control job is running, the owner's first
+physical mouse move, click or key press inside the VM freezes agent
+input: that first event is
 swallowed and any held mouse button is released immediately, so an
 in-progress drag stroke ends instead of following the owner's cursor
 to wherever it entered the VM window, so it cannot damage whatever
@@ -25,12 +26,14 @@ on a notifier thread outside the callback.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
 import threading
 
 __all__ = ["FrozenError", "FreezeController", "controller",
-           "is_injected_mouse", "is_injected_key"]
+           "is_injected_mouse", "is_injected_key",
+           "control_job_needs_freeze", "freeze_scope"]
 
 # Win32 message / flag constants (also used by the pure-logic tests).
 WM_KEYDOWN = 0x0100
@@ -70,6 +73,47 @@ def is_injected_mouse(flags: int) -> bool:
 
 def is_injected_key(flags: int) -> bool:
     return bool(flags & LLKHF_INJECTED)
+
+
+def control_job_needs_freeze(obj) -> bool:
+    """True only for signed control jobs that drive mouse/keyboard/UI.
+
+    PowerShell, file, CI/test and other normal-lane jobs never reach
+    this classifier: the agent only calls it inside the verified
+    desktop-control handler.  Read-only control kinds (cancel,
+    list_windows, window_state, screenshot/wait-only batches) do not
+    arm Freeze either, so the owner's physical input can never pause
+    work that is not touching the desktop.
+    """
+    if not isinstance(obj, dict):
+        return False
+    kind = obj.get("kind")
+    if kind == "element_action":
+        return True
+    if kind == "desktop":
+        steps = obj.get("actions")
+    elif kind == "run_steps":
+        steps = obj.get("steps")
+    else:
+        return False
+    if not isinstance(steps, list):
+        return False
+    return any(isinstance(step, dict) and step.get("type") != "wait"
+               for step in steps)
+
+
+@contextlib.contextmanager
+def freeze_scope(obj, ctrl=None):
+    """Arm Freeze for one control job only when it drives the UI."""
+    active = controller if ctrl is None else ctrl
+    armed = control_job_needs_freeze(obj)
+    if armed:
+        active.begin_job()
+    try:
+        yield armed
+    finally:
+        if armed:
+            active.end_job()
 
 
 class FreezeController:

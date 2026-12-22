@@ -154,26 +154,19 @@ def serve_once(origin,key,root,stats,allow_tests,exec_config=None,lane='normal')
     if not isinstance(job,dict) or not isinstance(job.get('id'),str) or not isinstance(lease,str):raise ValueError('invalid claim')
     return execute_claim(origin,key,root,stats,allow_tests,exec_config,job,lease,lane)
 
-def _is_cancel_job(job):
-    try:
-        return json.loads(job.get('payload','')).get('kind')=='cancel'
-    except (ValueError,AttributeError):
-        return False
-
 def execute_claim(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,deliver=None):
     # One job at a time per lane, whichever transport claimed it; the
     # control lane (cancel/desktop) still runs beside a normal job.
+    # Freeze is deliberately NOT armed here: PowerShell/file/CI jobs
+    # must never pause on the owner's physical mouse/keyboard.  It is
+    # armed only inside the verified desktop-control handler below,
+    # and only for mouse/keyboard/UI-control kinds.
     with lane_locks[lane]:
         with lane_running_lock:lane_running[lane]=job['id']
         if live is not None:live.send_busy(lane,job['id'])
-        # Owner take-back is armed for every job except cancel itself:
-        # the owner's first physical click/key freezes agent input.
-        armed=not _is_cancel_job(job)
-        if armed:desktop_freeze.controller.begin_job()
         try:
             return _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,lease,lane,deliver)
         finally:
-            if armed:desktop_freeze.controller.end_job()
             with lane_running_lock:lane_running.pop(lane,None)
             if live is not None:live.send_idle(lane)
 
@@ -222,13 +215,14 @@ def _execute_claim_locked(origin,key,root,stats,allow_tests,exec_config,job,leas
                                     if event is not None:event.set()
                                     return {'cancel_target':target,'active':event is not None}
                                 interactive_until=time.monotonic()+120
-                                if obj['kind']=='desktop':
-                                    import desktop_input
-                                    return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'],unchanged_since=obj.get('unchanged_since'),settings=settings_store.get(),cancel_event=cancel_event)
-                                if obj['kind'] in ('list_windows','window_state','element_action','run_steps'):
-                                    import desktop_fast
-                                    return desktop_fast.handle(obj,settings=settings_store.get(),cancel_event=cancel_event)
-                                raise ValueError('invalid control kind')
+                                with desktop_freeze.freeze_scope(obj):
+                                    if obj['kind']=='desktop':
+                                        import desktop_input
+                                        return desktop_input.perform(obj['actions'],screenshot=obj['screenshot'],region=obj['region'],max_width=obj['max_width'],unchanged_since=obj.get('unchanged_since'),settings=settings_store.get(),cancel_event=cancel_event)
+                                    if obj['kind'] in ('list_windows','window_state','element_action','run_steps'):
+                                        import desktop_fast
+                                        return desktop_fast.handle(obj,settings=settings_store.get(),cancel_event=cancel_event)
+                                    raise ValueError('invalid control kind')
                             output=signed_exec.execute_control(db,job,exec_config['public'],exec_config['recipient'],handler)
                     finally:db.close()
                 else:
