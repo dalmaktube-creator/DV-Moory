@@ -12,9 +12,11 @@ from process_job import WindowsJob, kill_tree
 from moory.lab_protocol import _unique_pairs, clean_job_title, ProtocolError
 
 DOMAIN=b'moory-lab-exec-v1\n'
-MAX_PAYLOAD_BYTES=100000
+# Sized so one signed job carries a whole gzip+base64 patch (~340 KB of
+# diff) in stdin: no chunked transfer jobs, one worker-log row per sync.
+MAX_PAYLOAD_BYTES=500000
 MAX_OUTPUT_BYTES=100000
-MAX_STDIN_CHARS=60000
+MAX_STDIN_CHARS=450000
 MAX_ENV_ITEMS=32
 MAX_ENV_VALUE_CHARS=4000
 _ID=re.compile(r'[a-f0-9]{32}\Z')

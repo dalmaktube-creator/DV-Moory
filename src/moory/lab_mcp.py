@@ -92,7 +92,7 @@ def create_app(db_path: Path, token: str, public_domain: str = "localhost"):
         return {'ok':True,**result} if result else {'ok':False,'error':'Job not found'}
 
     security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['127.0.0.1:*','localhost:*',public_domain,public_domain+':443'], allowed_origins=['https://'+public_domain])
-    app=mcp.streamable_http_app(streamable_http_path='/mcp',stateless_http=True,json_response=True,max_request_body_size=150000,transport_security=security)
+    app=mcp.streamable_http_app(streamable_http_path='/mcp',stateless_http=True,json_response=True,max_request_body_size=650000,transport_security=security)
     class BearerOnly:
         async def __call__(self,scope,receive,send):
             if scope['type']=='lifespan': return await app(scope,receive,send)

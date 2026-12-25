@@ -48,6 +48,10 @@ from .lab_protocol import decode_job, ProtocolError
 
 MAX_RESULT = 262144
 MAX_JOBS = 1000
+# Byte budget alongside the job-count cap: payloads may now reach 500 KB,
+# so bound total queued request bytes instead of letting 1000 large jobs
+# fill the relay disk.
+MAX_QUEUE_BYTES = 64 * 1024 * 1024
 LEASE_SECONDS = 960  # Exceeds the 900 s signed-exec v2 timeout (and 120 s tests) plus result transfer/cleanup.
 CONTROL_LEASE_SECONDS = 60  # Emergency control must finish fast or be retried by a fresh claim.
 MAX_CONTROL_PENDING = 20
@@ -160,6 +164,10 @@ class LabQueue:
                 db.execute('BEGIN IMMEDIATE')
                 self._cleanup(db, created)
                 if db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] >= MAX_JOBS:
+                    raise ProtocolError('queue full')
+                queued = db.execute(
+                    "SELECT COALESCE(SUM(LENGTH(request)),0) FROM jobs WHERE state IN ('pending','leased')").fetchone()[0]
+                if queued + len(request) > MAX_QUEUE_BYTES:
                     raise ProtocolError('queue full')
                 if lane == 'control' and db.execute(
                         "SELECT COUNT(*) FROM jobs WHERE lane='control' AND state='pending'"

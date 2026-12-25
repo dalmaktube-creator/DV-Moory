@@ -15,7 +15,11 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-MAX_MESSAGE_BYTES = 262144
+# One signed job must carry a whole code patch/diff in a single transfer:
+# 1 MiB message budget, 500 KB signed payload (see signed_exec), so agents
+# never split a patch into dozens of tiny jobs that spam the worker log.
+MAX_MESSAGE_BYTES = 1048576
+MAX_PAYLOAD_BYTES = 500000
 MAX_CLOCK_SKEW_SECONDS = 60
 _ID = re.compile(r"[a-f0-9]{32}\Z")
 _HEX_MAC = re.compile(r"[a-f0-9]{64}\Z")
@@ -70,13 +74,13 @@ def decode_job(raw: bytes) -> dict[str, Any]:
     if action in ("list_files", "read_text", "write_text") and (not isinstance(job["path"], str) or len(job["path"]) > 512):
         raise ProtocolError("invalid path")
     if action == "write_text":
-        if not isinstance(job["text"], str) or len(job["text"].encode("utf-8")) > 100000:
+        if not isinstance(job["text"], str) or len(job["text"].encode("utf-8")) > MAX_PAYLOAD_BYTES:
             raise ProtocolError("invalid text")
         expected = job["expected_sha256"]
         if not isinstance(expected, str) or not (expected == "new" or _HEX_MAC.fullmatch(expected)):
             raise ProtocolError("invalid expected hash")
     if action in ("exec_signed", "desktop_signed"):
-        if not isinstance(job["payload"], str) or len(job["payload"].encode("utf-8")) > 100000:
+        if not isinstance(job["payload"], str) or len(job["payload"].encode("utf-8")) > MAX_PAYLOAD_BYTES:
             raise ProtocolError("invalid execution payload")
         if not isinstance(job["signature"], str) or not re.fullmatch(r"[a-f0-9]{768}", job["signature"]):
             raise ProtocolError("invalid execution signature")

@@ -280,8 +280,8 @@ internal sealed class WorkerForm:Form {
     // One row per job: the row is created when the job starts, its timer
     // ticks live beside the fixed Persian title, and the same row flips to
     // انجام شد / خطا with the timer frozen at the final duration.
-    sealed class LogEntry{public string Time="";public string Status="";public string Title="";public long StartedTick;public long? FinalSeconds;public bool Live;public ListViewItem? Item;
-        public string Message=>FinalSeconds is long f?Title+" ("+FormatDuration(f)+")":Status=="در حال انجام"&&StartedTick>0?Title+" ("+FormatDuration((Environment.TickCount64-StartedTick)/1000)+")":Title;}
+    sealed class LogEntry{public string Time="";public string Status="";public string Title="";public long StartedTick;public long? FinalSeconds;public bool Live;public ListViewItem? Item;public int Count=1;
+        public string Message=>(Count>1?Title+" ×"+Count:Title)+(FinalSeconds is long f?" ("+FormatDuration(f)+")":Status=="در حال انجام"&&StartedTick>0?" ("+FormatDuration((Environment.TickCount64-StartedTick)/1000)+")":"");}
     readonly List<LogEntry> entries=new();
     internal static string FormatDuration(long seconds){if(seconds<0)seconds=0;long m=seconds/60,sec=seconds%60;return m>0?m+"m "+sec+"s":sec+"s";}
     string logFilter="همه"; bool showHistory;
@@ -594,6 +594,17 @@ form.Controls.Add(FieldBox("◉",key,()=>key.UseSystemPasswordChar=!key.UseSyste
     // Job rows: created once at start; finish updates the same row.
     void StartJobRow(string time,string title,bool live=true){
         if(title.Length>180)title=title.Substring(0,180)+"…";
+        // Coalesce consecutive same-title jobs into one row with a ×N count:
+        // repeated transfer/sync jobs must never spam the log with dozens
+        // of identical rows.
+        var last=entries.Count>0?entries[^1]:null;
+        if(last!=null&&last.Title==title&&last.Status!="در حال انجام"){
+            last.Count++;last.Time=FormatLogTime(time);last.Status="در حال انجام";last.Live=live;
+            last.StartedTick=live?Environment.TickCount64:0;last.FinalSeconds=null;
+            if(last.Item!=null&&log.Items.Contains(last.Item)){last.Item.SubItems[0].Text=last.Time;last.Item.SubItems[1].Text=last.Status;last.Item.SubItems[2].Text=last.Message;last.Item.EnsureVisible();}
+            else ShowEntry(last);
+            return;
+        }
         var e=new LogEntry{Time=FormatLogTime(time),Status="در حال انجام",Title=title,Live=live,StartedTick=live?Environment.TickCount64:0};
         entries.Add(e);if(entries.Count>1200)entries.RemoveAt(0);
         ShowEntry(e);

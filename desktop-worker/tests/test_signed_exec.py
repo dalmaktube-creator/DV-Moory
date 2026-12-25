@@ -68,8 +68,10 @@ class SignedExecution(unittest.TestCase):
   self.assertIn('v2-env-value',a['data']['output']);self.assertIn(repr(stdin),a['data']['output'])
  def test_v2_large_stdin_and_output_do_not_deadlock(self):
   script='import sys;data=sys.stdin.read();sys.stdout.write(str(len(data))+":"+"x"*50000)'
-  a=signed_exec.execute(self.db,self.request(version=2,argv=[sys.executable,'-c',script],stdin='y'*60000,timeout=30),self.public,self.recipient)
-  self.assertTrue(a['ok'],a);self.assertTrue(a['data']['output'].startswith('60000:'));self.assertFalse(a['data']['truncated'])
+  # One job must carry a whole patch: 400k stdin chars in a single job.
+  a=signed_exec.execute(self.db,self.request(version=2,argv=[sys.executable,'-c',script],stdin='y'*400000,timeout=30),self.public,self.recipient)
+  self.assertTrue(a['ok'],a);self.assertTrue(a['data']['output'].startswith('400000:'));self.assertFalse(a['data']['truncated'])
+  self.assertEqual(signed_exec.MAX_PAYLOAD_BYTES,500000)
  def test_signed_title_inside_payload(self):
   job=self.request(version=2,title='نصب ابزار تست روی ماشین مجازی')
   self.assertEqual(signed_exec.validate(job['payload'],job['signature'],self.public,self.recipient)['title'],'نصب ابزار تست روی ماشین مجازی')
